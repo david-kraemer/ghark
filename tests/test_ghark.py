@@ -1859,6 +1859,412 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         for line in logs.output:
             self.assertIn("owner/repo#12", line)
 
+    async def test_observations_batches_idle_prs_into_one_graphql_and_zero_rest(
+        self,
+    ) -> None:
+        calls: list[httpx.Request] = []
+        updated_at = "2026-01-01T00:00:00Z"
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            body = json.loads(request.read())
+            self.assertEqual(request.url.path, "/graphql")
+            if "PullRequestBatch" in body["query"]:
+                data = {}
+                for i in range(3):
+                    number = body["variables"][f"number{i}"]
+                    data[f"pr{i}"] = {
+                        "pullRequest": _pr_payload(
+                            timeline_items={
+                                "nodes": [],
+                                "pageInfo": {
+                                    "hasNextPage": False,
+                                    "endCursor": f"c{number}",
+                                },
+                            },
+                            updated_at=updated_at,
+                        )
+                    }
+                return httpx.Response(
+                    200,
+                    headers={"Date": "Thu, 01 Jan 2026 00:05:00 GMT"},
+                    json={"data": data},
+                )
+            return httpx.Response(500)
+
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        prs = [ghark.models.PullRequestRef("owner", "repo", n) for n in (1, 2, 3)]
+        watches = [
+            ghark.models.Baseline(
+                _snapshot(), f"c{pr.number}", cursor, updated_at=updated_at
+            ).watch(pr)
+            for pr in prs
+        ]
+
+        client = await _mock_client(respond)
+        try:
+            self.assertEqual(await client.observations([]), {})
+            self.assertEqual(calls, [])
+
+            results = await client.observations(watches)
+            single_err = await client.observations([watches[0]])
+        finally:
+            await client.close()
+
+        self.assertEqual(len(calls), 2)
+        self.assertIn("PullRequestBatch", calls[0].read().decode())
+        self.assertIn("PullRequestEvents", calls[1].read().decode())
+        for pr in prs:
+            result = results[pr]
+            self.assertIsInstance(result, ghark.models.PollResult)
+            assert isinstance(result, ghark.models.PollResult)
+            self.assertEqual(result.timeline_cursor, f"c{pr.number}")
+            self.assertEqual(result.review_comments, ())
+            self.assertEqual(result.review_cursor, cursor)
+        self.assertIsInstance(single_err[prs[0]], ghark.github.GitHubError)
+
+    async def test_observations_paginates_only_busy_pr(self) -> None:
+        graphql_queries: list[tuple[str, dict[str, Any]]] = []
+        rest_paths: list[str] = []
+        updated_at = "2026-01-01T00:00:00Z"
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path != "/graphql":
+                rest_paths.append(request.url.path)
+                return httpx.Response(200, json=[])
+            body = json.loads(request.read())
+            query = body["query"]
+            variables = body["variables"]
+            if "PullRequestBatch" in query:
+                graphql_queries.append(("PullRequestBatch", variables))
+                return httpx.Response(
+                    200,
+                    headers={"Date": "Thu, 01 Jan 2026 00:05:00 GMT"},
+                    json={
+                        "data": {
+                            "pr0": {
+                                "pullRequest": _pr_payload(
+                                    timeline_items={
+                                        "nodes": [],
+                                        "pageInfo": {
+                                            "hasNextPage": False,
+                                            "endCursor": "idle-c0",
+                                        },
+                                    },
+                                    updated_at=updated_at,
+                                )
+                            },
+                            "pr1": {
+                                "pullRequest": _pr_payload(
+                                    timeline_items={
+                                        "nodes": [
+                                            {
+                                                "__typename": "IssueComment",
+                                                "fullDatabaseId": "1",
+                                                "body": "Page 1",
+                                                "url": "https://github.com/owner/repo/pull/2#issuecomment-1",
+                                                "author": {"login": "reviewer"},
+                                            }
+                                        ],
+                                        "pageInfo": {
+                                            "hasNextPage": True,
+                                            "endCursor": "busy-c1",
+                                        },
+                                    },
+                                    updated_at="2026-01-01T00:05:00Z",
+                                )
+                            },
+                        }
+                    },
+                )
+            graphql_queries.append(("PullRequestEvents", variables))
+            return httpx.Response(
+                200,
+                headers={"Date": "Thu, 01 Jan 2026 00:05:01 GMT"},
+                json={
+                    "data": {
+                        "repository": {
+                            "pullRequest": _pr_payload(
+                                timeline_items={
+                                    "nodes": [
+                                        {
+                                            "__typename": "IssueComment",
+                                            "fullDatabaseId": "2",
+                                            "body": "Page 2",
+                                            "url": "https://github.com/owner/repo/pull/2#issuecomment-2",
+                                            "author": {"login": "reviewer"},
+                                        }
+                                    ],
+                                    "pageInfo": {
+                                        "hasNextPage": False,
+                                        "endCursor": "busy-c2",
+                                    },
+                                },
+                                updated_at="2026-01-01T00:05:00Z",
+                            )
+                        }
+                    }
+                },
+            )
+
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        pr_idle = ghark.models.PullRequestRef("owner", "repo", 1)
+        pr_busy = ghark.models.PullRequestRef("owner", "repo", 2)
+        watches = [
+            ghark.models.Baseline(
+                _snapshot(), "idle-c0", cursor, updated_at=updated_at
+            ).watch(pr_idle),
+            ghark.models.Baseline(
+                _snapshot(), "busy-c0", cursor, updated_at=updated_at
+            ).watch(pr_busy),
+        ]
+
+        client = await _mock_client(respond)
+        try:
+            results = await client.observations(watches)
+        finally:
+            await client.close()
+
+        self.assertEqual(
+            [name for name, _ in graphql_queries],
+            [
+                "PullRequestBatch",
+                "PullRequestEvents",
+            ],
+        )
+        self.assertEqual(graphql_queries[1][1]["number"], 2)
+        self.assertEqual(graphql_queries[1][1]["after"], "busy-c1")
+        self.assertEqual(rest_paths, ["/repos/owner/repo/pulls/2/comments"])
+
+        idle_result = results[pr_idle]
+        busy_result = results[pr_busy]
+        assert isinstance(idle_result, ghark.models.PollResult)
+        assert isinstance(busy_result, ghark.models.PollResult)
+        self.assertEqual(idle_result.timeline_entries, ())
+        self.assertEqual(busy_result.timeline_cursor, "busy-c2")
+        self.assertEqual(
+            [entry.body for entry in busy_result.timeline_entries],
+            ["Page 1", "Page 2"],
+        )
+
+    async def test_observations_partial_graphql_error_isolation(self) -> None:
+        updated_at = "2026-01-01T00:00:00Z"
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path != "/graphql":
+                return httpx.Response(200, json=[])
+            return httpx.Response(
+                200,
+                headers={"Date": "Thu, 01 Jan 2026 00:05:00 GMT"},
+                json={
+                    "data": {
+                        "pr0": {
+                            "pullRequest": _pr_payload(
+                                timeline_items={
+                                    "nodes": [
+                                        {
+                                            "__typename": "IssueComment",
+                                            "fullDatabaseId": "10",
+                                            "body": "Please rename.",
+                                            "url": "https://github.com/owner/repo/pull/1#issuecomment-10",
+                                            "author": {"login": "reviewer"},
+                                        }
+                                    ],
+                                    "pageInfo": {
+                                        "hasNextPage": False,
+                                        "endCursor": "c1",
+                                    },
+                                },
+                                updated_at="2026-01-01T00:05:00Z",
+                            )
+                        },
+                        "pr1": None,
+                    },
+                    "errors": [
+                        {
+                            "message": "Could not resolve to a Repository",
+                            "path": ["pr1"],
+                        }
+                    ],
+                },
+            )
+
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        pr_ok = ghark.models.PullRequestRef("owner", "repo", 1)
+        pr_bad = ghark.models.PullRequestRef("owner", "repo", 2)
+        state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
+        state.subscribe(
+            pr_ok,
+            ghark.models.Baseline(_snapshot(), "c0", cursor, updated_at=updated_at),
+        )
+        state.subscribe(
+            pr_bad,
+            ghark.models.Baseline(_snapshot(), "c0", cursor, updated_at=updated_at),
+        )
+
+        client = await _mock_client(respond)
+        try:
+            direct = await client.observations(state.subscriptions())
+            self.assertIsInstance(direct[pr_ok], ghark.models.PollResult)
+            self.assertIsInstance(direct[pr_bad], ghark.github.GitHubError)
+            self.assertIn("Could not resolve to a Repository", str(direct[pr_bad]))
+
+            poller = ghark.watcher.PullRequestPoller(
+                github=client,
+                state=state,
+                channel=ghark.channel.ClaudeChannel(),
+                claude_session=None,
+                interval=30,
+                batch_window=0,
+            )
+            with self.assertLogs("ghark", "ERROR") as logs:
+                await poller.poll()
+        finally:
+            await client.close()
+
+        pending = state.flush_pending()
+        self.assertEqual([event.pr for event in pending.events], [pr_ok])
+        self.assertEqual(pending.events[0].body, "Please rename.")
+        self.assertIn("owner/repo#2", logs.output[0])
+        self.assertIn("Could not resolve to a Repository", logs.output[0])
+
+    async def test_observations_http_failure_and_untargeted_error_fallback(
+        self,
+    ) -> None:
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        pr0 = ghark.models.PullRequestRef("owner", "repo", 1)
+        pr1 = ghark.models.PullRequestRef("owner", "repo", 2)
+        updated_at = "2026-01-01T00:00:00Z"
+        watches = [
+            ghark.models.Baseline(
+                _snapshot(), "c0", cursor, updated_at=updated_at
+            ).watch(pr)
+            for pr in (pr0, pr1)
+        ]
+
+        # HTTP error on batch records GitHubError for all watches without N retries.
+        http_calls = 0
+
+        def fail_http(request: httpx.Request) -> httpx.Response:
+            nonlocal http_calls
+            http_calls += 1
+            return httpx.Response(503)
+
+        failing_client = await _mock_client(fail_http)
+        try:
+            failed = await failing_client.observations(watches)
+        finally:
+            await failing_client.close()
+        self.assertEqual(http_calls, 1)
+        self.assertIsInstance(failed[pr0], ghark.github.GitHubError)
+        self.assertIsInstance(failed[pr1], ghark.github.GitHubError)
+
+        # Untargeted GraphQL error with no usable data falls back to per-PR queries.
+        fallback_queries: list[str] = []
+
+        def fallback_respond(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.read())
+            if "PullRequestBatch" in body["query"]:
+                fallback_queries.append("PullRequestBatch")
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": None,
+                        "errors": [{"message": "Query complexity exceeded"}],
+                    },
+                )
+            fallback_queries.append(f"PullRequestEvents:{body['variables']['number']}")
+            if body["variables"]["number"] == 2:
+                return httpx.Response(
+                    200, json={"errors": [{"message": "PR 2 denied"}]}
+                )
+            return httpx.Response(
+                200,
+                headers={"Date": "Thu, 01 Jan 2026 00:05:00 GMT"},
+                json={
+                    "data": {
+                        "repository": {
+                            "pullRequest": _pr_payload(
+                                timeline_items={
+                                    "nodes": [],
+                                    "pageInfo": {
+                                        "hasNextPage": False,
+                                        "endCursor": "c1",
+                                    },
+                                },
+                                updated_at=updated_at,
+                            )
+                        }
+                    }
+                },
+            )
+
+        fallback_client = await _mock_client(fallback_respond)
+        try:
+            with self.assertLogs("ghark", "WARNING"):
+                recovered = await fallback_client.observations(watches)
+        finally:
+            await fallback_client.close()
+
+        self.assertEqual(
+            fallback_queries,
+            ["PullRequestBatch", "PullRequestEvents:1", "PullRequestEvents:2"],
+        )
+        self.assertIsInstance(recovered[pr0], ghark.models.PollResult)
+        self.assertIsInstance(recovered[pr1], ghark.github.GitHubError)
+        self.assertIn("PR 2 denied", str(recovered[pr1]))
+
+    async def test_observations_chunks_watches_by_batch_size(self) -> None:
+        batch_sizes: list[int] = []
+        updated_at = "2026-01-01T00:00:00Z"
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.read())
+            self.assertIn("PullRequestBatch", body["query"])
+            count = sum(1 for key in body["variables"] if key.startswith("number"))
+            batch_sizes.append(count)
+            data = {
+                f"pr{i}": {
+                    "pullRequest": _pr_payload(
+                        timeline_items={
+                            "nodes": [],
+                            "pageInfo": {
+                                "hasNextPage": False,
+                                "endCursor": f"c{body['variables'][f'number{i}']}",
+                            },
+                        },
+                        updated_at=updated_at,
+                    )
+                }
+                for i in range(count)
+            }
+            return httpx.Response(
+                200,
+                headers={"Date": "Thu, 01 Jan 2026 00:05:00 GMT"},
+                json={"data": data},
+            )
+
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        prs = [ghark.models.PullRequestRef("owner", "repo", n) for n in (1, 2, 3)]
+        watches = [
+            ghark.models.Baseline(
+                _snapshot(), f"c{pr.number}", cursor, updated_at=updated_at
+            ).watch(pr)
+            for pr in prs
+        ]
+
+        client = await _mock_client(respond)
+        try:
+            with unittest.mock.patch.object(ghark.github, "_BATCH_QUERY_SIZE", 2):
+                results = await client.observations(watches)
+        finally:
+            await client.close()
+
+        self.assertEqual(batch_sizes, [2, 1])
+        self.assertEqual(set(results), set(prs))
+        for pr in prs:
+            self.assertIsInstance(results[pr], ghark.models.PollResult)
+
 
 class RecordedGitHubTests(unittest.IsolatedAsyncioTestCase):
     """Drive the poll path with responses recorded from cli/cli#9000."""
@@ -2420,6 +2826,108 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual([event["kind"] for event in drained["events"]], [kind])
                 self.assertFalse(self.flag.exists())
+
+    async def test_batch_window_followup_polls_only_active_non_terminal_prs(
+        self,
+    ) -> None:
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        pr_active = ghark.models.PullRequestRef("owner", "repo", 1)
+        pr_quiet = ghark.models.PullRequestRef("owner", "repo", 2)
+        pr_merged = ghark.models.PullRequestRef("owner", "repo", 3)
+
+        state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
+        for pr in (pr_active, pr_quiet, pr_merged):
+            state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor))
+
+        polled_batches: list[list[ghark.models.PullRequestRef]] = []
+
+        class BatchGitHub:
+            async def observations(
+                self, watches: list[ghark.models.WatchState]
+            ) -> dict[ghark.models.PullRequestRef, ghark.models.PollResult | Exception]:
+                call_index = len(polled_batches)
+                polled_batches.append([watch.pr for watch in watches])
+                out: dict[
+                    ghark.models.PullRequestRef, ghark.models.PollResult | Exception
+                ] = {}
+                for watch in watches:
+                    if watch.pr == pr_active:
+                        note = "Pass 1 note." if call_index == 0 else "Pass 2 note."
+                        out[watch.pr] = ghark.models.PollResult(
+                            _snapshot(),
+                            f"c{call_index + 1}",
+                            cursor,
+                            (
+                                ghark.models.TimelineEntry(
+                                    ghark.models.ActivityKind.COMMENT,
+                                    actor="reviewer",
+                                    body=note,
+                                ),
+                            ),
+                            (),
+                        )
+                    elif watch.pr == pr_merged:
+                        merged_snapshot = dataclasses.replace(
+                            _snapshot(), status=ghark.models.PullRequestStatus.MERGED
+                        )
+                        out[watch.pr] = ghark.models.PollResult(
+                            merged_snapshot,
+                            "c1",
+                            cursor,
+                            (
+                                ghark.models.TimelineEntry(
+                                    ghark.models.ActivityKind.MERGED,
+                                    "Pull request merged",
+                                    "reviewer",
+                                ),
+                            ),
+                            (),
+                        )
+                    else:
+                        out[watch.pr] = ghark.models.PollResult(
+                            _snapshot(), "c0", cursor, (), ()
+                        )
+                return out
+
+        sent: list[tuple[ghark.models.ActivityEvent, ...]] = []
+
+        class RecordingChannel(ghark.channel.ClaudeChannel):
+            async def send(
+                self, events: tuple[ghark.models.ActivityEvent, ...]
+            ) -> None:
+                sent.append(events)
+
+        poller = ghark.watcher.PullRequestPoller(
+            github=BatchGitHub(),  # type: ignore[arg-type]
+            state=state,
+            channel=RecordingChannel(),
+            claude_session="s1",
+            interval=30,
+            batch_window=0.01,
+        )
+        await poller.poll()
+
+        self.assertEqual(
+            polled_batches,
+            [
+                [pr_active, pr_quiet, pr_merged],
+                [pr_active],
+            ],
+        )
+        self.assertIsNone(state.watch(pr_merged))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(
+            [(event.pr, event.summary) for event in sent[0]],
+            [
+                (pr_active, "Pass 1 note."),
+                (pr_merged, "Pull request merged"),
+                (pr_active, "Pass 2 note."),
+            ],
+        )
+        self.assertEqual(
+            self.flag.read_text(),
+            "owner/repo#1\nmerged: owner/repo#3\n",
+        )
 
 
 class _QuietGitHub:

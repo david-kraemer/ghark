@@ -8,6 +8,7 @@ import logging
 import os
 import pathlib
 import subprocess
+from collections.abc import Sequence
 from typing import Any, TypeVar
 
 import anyio
@@ -122,23 +123,131 @@ class GitHubClient:
         """Read new timeline activity and review comments since the last poll."""
         variables = _graphql_variables(watch.pr) | {"after": watch.timeline_cursor}
         data, server_now = await self._graphql_with_time(_ACTIVITY_QUERY, variables)
-        poll_started = max(watch.review_cursor, server_now)
         record = _pr_from_data(data, watch.pr)
+        return await self._finish_observation(watch, record, server_now)
+
+    async def observations(
+        self, watches: Sequence[WatchState]
+    ) -> dict[PullRequestRef, PollResult | Exception]:
+        """Read new activity across watches using aliased GraphQL batches."""
+        if not watches:
+            return {}
+        if len(watches) == 1:
+            watch = watches[0]
+            try:
+                return {watch.pr: await self.observation(watch)}
+            except Exception as exc:
+                return {watch.pr: exc}
+
+        results: dict[PullRequestRef, PollResult | Exception] = {}
+        for start in range(0, len(watches), _BATCH_QUERY_SIZE):
+            chunk = watches[start : start + _BATCH_QUERY_SIZE]
+            await self._observe_chunk(chunk, results)
+        return results
+
+    async def _observe_chunk(
+        self,
+        chunk: Sequence[WatchState],
+        results: dict[PullRequestRef, PollResult | Exception],
+    ) -> None:
+        query, variables = _batch_activity_query(chunk)
+        try:
+            data, errors, server_now = await self._graphql_batch(query, variables)
+        except Exception as exc:
+            for watch in chunk:
+                results[watch.pr] = exc
+            return
+
+        aliases = {f"pr{i}" for i in range(len(chunk))}
+        alias_errors: dict[str, list[str]] = {}
+        untargeted_errors: list[str] = []
+        for error in errors:
+            message = _str(error, "message", "GraphQL error")
+            path = error.get("path")
+            if (
+                isinstance(path, list)
+                and path
+                and isinstance(path[0], str)
+                and path[0] in aliases
+            ):
+                alias_errors.setdefault(path[0], []).append(message)
+            else:
+                untargeted_errors.append(message)
+
+        has_usable_data = any(
+            bool(_dict(_dict(data, f"pr{i}"), "pullRequest")) for i in range(len(chunk))
+        )
+        if not data or (untargeted_errors and not has_usable_data):
+            if untargeted_errors:
+                logger.warning(
+                    "Batch GraphQL poll returned untargeted errors (%s); "
+                    "falling back to per-PR polls",
+                    "; ".join(untargeted_errors),
+                )
+            else:
+                logger.warning(
+                    "Batch GraphQL poll returned no data; falling back to per-PR polls"
+                )
+            for watch in chunk:
+                try:
+                    results[watch.pr] = await self.observation(watch)
+                except Exception as exc:
+                    results[watch.pr] = exc
+            return
+
+        if untargeted_errors:
+            logger.warning(
+                "Batch GraphQL poll returned untargeted errors with partial data: %s",
+                "; ".join(untargeted_errors),
+            )
+
+        for i, watch in enumerate(chunk):
+            alias = f"pr{i}"
+            if messages := alias_errors.get(alias):
+                results[watch.pr] = GitHubError("; ".join(messages))
+                continue
+            record = _dict(_dict(data, alias), "pullRequest")
+            if not record:
+                if untargeted_errors:
+                    results[watch.pr] = GitHubError("; ".join(untargeted_errors))
+                else:
+                    results[watch.pr] = GitHubError(
+                        f"Pull request not found: {watch.pr}"
+                    )
+                continue
+            try:
+                results[watch.pr] = await self._finish_observation(
+                    watch, record, server_now
+                )
+            except Exception as exc:
+                results[watch.pr] = exc
+
+    async def _finish_observation(
+        self,
+        watch: WatchState,
+        record: dict[str, Any],
+        server_now: datetime.datetime,
+    ) -> PollResult:
+        poll_started = max(watch.review_cursor, server_now)
         connection = _dict(record, "timelineItems")
         nodes: list[Any] = list(connection.get("nodes") or ())
         page_info = _dict(connection, "pageInfo")
         cursor = _str(page_info, "endCursor") or watch.timeline_cursor
 
-        while page_info.get("hasNextPage"):
-            if cursor is None:
-                raise GitHubError("GitHub returned a timeline page without a cursor.")
-            variables["after"] = cursor
-            data = await self._graphql(_ACTIVITY_QUERY, variables)
-            record = _pr_from_data(data, watch.pr)
-            connection = _dict(record, "timelineItems")
-            nodes.extend(connection.get("nodes") or ())
-            page_info = _dict(connection, "pageInfo")
-            cursor = _str(page_info, "endCursor") or cursor
+        if page_info.get("hasNextPage"):
+            variables: dict[str, Any] = _graphql_variables(watch.pr)
+            while page_info.get("hasNextPage"):
+                if cursor is None:
+                    raise GitHubError(
+                        "GitHub returned a timeline page without a cursor."
+                    )
+                variables["after"] = cursor
+                data = await self._graphql(_ACTIVITY_QUERY, variables)
+                record = _pr_from_data(data, watch.pr)
+                connection = _dict(record, "timelineItems")
+                nodes.extend(connection.get("nodes") or ())
+                page_info = _dict(connection, "pageInfo")
+                cursor = _str(page_info, "endCursor") or cursor
 
         snapshot = _snapshot(record)
         updated_at = _str(record, "updatedAt")
@@ -208,7 +317,7 @@ class GitHubClient:
         data, _ = await self._graphql_with_time(query, variables)
         return data
 
-    async def _graphql_with_time(
+    async def _post_graphql(
         self, query: str, variables: dict[str, Any]
     ) -> tuple[dict[str, Any], datetime.datetime]:
         try:
@@ -222,6 +331,12 @@ class GitHubClient:
             raise GitHubError(f"GitHub request failed: {exc}") from exc
         if not isinstance(result, dict):
             raise GitHubError("GitHub returned an invalid GraphQL response.")
+        return result, _response_time(response)
+
+    async def _graphql_with_time(
+        self, query: str, variables: dict[str, Any]
+    ) -> tuple[dict[str, Any], datetime.datetime]:
+        result, server_now = await self._post_graphql(query, variables)
         if errors := result.get("errors"):
             detail = "; ".join(
                 error.get("message", "GraphQL error")
@@ -232,7 +347,25 @@ class GitHubClient:
         data = result.get("data")
         if not isinstance(data, dict):
             raise GitHubError("GitHub GraphQL response is missing data.")
-        return data, _response_time(response)
+        return data, server_now
+
+    async def _graphql_batch(
+        self, query: str, variables: dict[str, Any]
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], datetime.datetime]:
+        result, server_now = await self._post_graphql(query, variables)
+        raw_data = result.get("data")
+        data = raw_data if isinstance(raw_data, dict) else {}
+        raw_errors = result.get("errors")
+        if isinstance(raw_errors, list):
+            errors = [
+                error if isinstance(error, dict) else {"message": "GraphQL error"}
+                for error in raw_errors
+            ]
+        elif raw_errors:
+            errors = [{"message": "GraphQL error"}]
+        else:
+            errors = []
+        return data, errors, server_now
 
     async def _review_comment_records(
         self,
@@ -322,6 +455,7 @@ _GIT_TIMEOUT_SECONDS = 10
 _GRAPHQL_URL = "https://api.github.com/graphql"
 _REST_URL = "https://api.github.com"
 _REVIEW_COMMENT_PAGE_SIZE = 100
+_BATCH_QUERY_SIZE = 20
 
 _PULL_REQUEST_FIELDS = """
       url
@@ -379,13 +513,7 @@ query PullRequest($owner: String!, $name: String!, $number: Int!) {{
 }}
 """
 
-_ACTIVITY_QUERY = f"""
-query PullRequestEvents(
-  $owner: String!, $name: String!, $number: Int!, $after: String
-) {{
-  repository(owner: $owner, name: $name) {{
-    pullRequest(number: $number) {{
-{_PULL_REQUEST_FIELDS}
+_TIMELINE_FIELDS = """
       timelineItems(
         first: 100
         after: $after
@@ -397,26 +525,66 @@ query PullRequestEvents(
           REOPENED_EVENT,
           MERGED_EVENT
         ]
-      ) {{
-        nodes {{
+      ) {
+        nodes {
           __typename
-          ... on PullRequestCommit {{
-            commit {{ messageHeadline author {{ name }} }}
-          }}
-          ... on PullRequestReview {{
-            fullDatabaseId state body url author {{ login }}
-          }}
-          ... on IssueComment {{ fullDatabaseId body url author {{ login }} }}
-          ... on ClosedEvent {{ actor {{ login }} }}
-          ... on ReopenedEvent {{ actor {{ login }} }}
-          ... on MergedEvent {{ actor {{ login }} }}
-        }}
-        pageInfo {{ hasNextPage endCursor }}
-      }}
+          ... on PullRequestCommit {
+            commit { messageHeadline author { name } }
+          }
+          ... on PullRequestReview {
+            fullDatabaseId state body url author { login }
+          }
+          ... on IssueComment { fullDatabaseId body url author { login } }
+          ... on ClosedEvent { actor { login } }
+          ... on ReopenedEvent { actor { login } }
+          ... on MergedEvent { actor { login } }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+"""
+
+_ACTIVITY_QUERY = f"""
+query PullRequestEvents(
+  $owner: String!, $name: String!, $number: Int!, $after: String
+) {{
+  repository(owner: $owner, name: $name) {{
+    pullRequest(number: $number) {{
+{_PULL_REQUEST_FIELDS}
+{_TIMELINE_FIELDS}
     }}
   }}
 }}
 """
+
+
+def _batch_activity_query(
+    watches: Sequence[WatchState],
+) -> tuple[str, dict[str, Any]]:
+    """Build one aliased GraphQL query covering page 1 for every watch."""
+    declarations: list[str] = []
+    selections: list[str] = []
+    variables: dict[str, Any] = {}
+    for i, watch in enumerate(watches):
+        declarations.append(
+            f"  $owner{i}: String!, $name{i}: String!, "
+            f"$number{i}: Int!, $after{i}: String"
+        )
+        timeline = _TIMELINE_FIELDS.replace("after: $after", f"after: $after{i}", 1)
+        selections.append(
+            f"  pr{i}: repository(owner: $owner{i}, name: $name{i}) {{\n"
+            f"    pullRequest(number: $number{i}) {{\n"
+            f"{_PULL_REQUEST_FIELDS}\n"
+            f"{timeline}\n"
+            f"    }}\n"
+            f"  }}"
+        )
+        variables[f"owner{i}"] = watch.pr.owner
+        variables[f"name{i}"] = watch.pr.repo
+        variables[f"number{i}"] = watch.pr.number
+        variables[f"after{i}"] = watch.timeline_cursor
+    decls = ",\n".join(declarations)
+    body = "\n".join(selections)
+    return f"query PullRequestBatch(\n{decls}\n) {{\n{body}\n}}", variables
 
 
 EnumValue = TypeVar("EnumValue", bound=enum.StrEnum)
