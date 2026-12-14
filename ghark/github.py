@@ -14,8 +14,15 @@ from typing import Any, TypeVar
 
 import anyio
 import httpx
-from graphql_query import Argument, Field, InlineFragment, Operation, Query, Variable
 
+from .gql import (
+    ACTIVITY_QUERY,
+    BASELINE_QUERY,
+    FAILED_CHECKS_QUERY,
+    VIEWER_LOGIN_QUERY,
+    VIEWER_PULL_REQUESTS_QUERY,
+    batch_activity_query,
+)
 from .models import (
     ActivityKind,
     AuthoredPullRequest,
@@ -101,7 +108,7 @@ class GitHubClient:
 
     async def viewer_login(self) -> str:
         """Read the login of the token's owner."""
-        data = await self._graphql(_VIEWER_LOGIN_QUERY, {})
+        data = await self._graphql(VIEWER_LOGIN_QUERY, {})
         return data["viewer"]["login"]
 
     async def viewer_pull_requests(self) -> tuple[AuthoredPullRequest, ...]:
@@ -109,7 +116,7 @@ class GitHubClient:
         authored: list[AuthoredPullRequest] = []
         variables: dict[str, Any] = {"after": None}
         while True:
-            data = await self._graphql(_VIEWER_PULL_REQUESTS_QUERY, variables)
+            data = await self._graphql(VIEWER_PULL_REQUESTS_QUERY, variables)
             connection = data["viewer"]["pullRequests"]
             authored.extend(
                 _authored_pull_request(node) for node in connection["nodes"] if node
@@ -125,7 +132,7 @@ class GitHubClient:
     async def baseline(self, pr: PullRequestRef) -> Baseline:
         """Read the initial snapshot and timeline cursor for a subscription."""
         data, review_cursor = await self._graphql_with_time(
-            _BASELINE_QUERY, _graphql_variables(pr)
+            BASELINE_QUERY, _graphql_variables(pr)
         )
         record = _pr_from_data(data, pr)
         page_info = _dict(_dict(record, "timelineItems"), "pageInfo")
@@ -137,6 +144,7 @@ class GitHubClient:
                 review_id
                 for node in _dict_nodes(record, "reviews")
                 if (review_id := _parse_int(node.get("fullDatabaseId"))) is not None
+                and review_id > 0
             ),
             updated_at=_str(record, "updatedAt"),
         )
@@ -144,7 +152,7 @@ class GitHubClient:
     async def observation(self, watch: WatchState) -> PollResult:
         """Read new timeline activity and review comments since the last poll."""
         variables = _graphql_variables(watch.pr) | {"after": watch.timeline_cursor}
-        data, server_now = await self._graphql_with_time(_ACTIVITY_QUERY, variables)
+        data, server_now = await self._graphql_with_time(ACTIVITY_QUERY, variables)
         record = _pr_from_data(data, watch.pr)
         return await self._finish_observation(watch, record, server_now)
 
@@ -176,7 +184,7 @@ class GitHubClient:
         chunk: Sequence[WatchState],
         results: dict[PullRequestRef, PollResult | Exception],
     ) -> GitHubError | None:
-        query, variables = _batch_activity_query(chunk)
+        query, variables = batch_activity_query(chunk, first=_BATCH_TIMELINE_PAGE_SIZE)
         try:
             data, errors, server_now, rate_limit_retry = await self._graphql_batch(
                 query, variables
@@ -303,7 +311,7 @@ class GitHubClient:
                     )
                 cursor = next_cursor
                 variables["after"] = cursor
-                data = await self._graphql(_ACTIVITY_QUERY, variables)
+                data = await self._graphql(ACTIVITY_QUERY, variables)
                 record = _pr_from_data(data, watch.pr)
                 connection = _dict(record, "timelineItems")
                 nodes.extend(connection.get("nodes") or ())
@@ -358,7 +366,7 @@ class GitHubClient:
     async def _failed_checks_for(self, pr: PullRequestRef) -> tuple[CheckFailure, ...]:
         """Fetch failing check runs and status contexts for the latest commit."""
         try:
-            data = await self._graphql(_FAILED_CHECKS_QUERY, _graphql_variables(pr))
+            data = await self._graphql(FAILED_CHECKS_QUERY, _graphql_variables(pr))
             record = _pr_from_data(data, pr)
         except GitHubError as exc:
             if exc.rate_limited or exc.retry_after is not None:
@@ -569,321 +577,6 @@ _REVIEW_COMMENT_PAGE_SIZE = 100
 _BATCH_QUERY_SIZE = 20
 _BATCH_TIMELINE_PAGE_SIZE = 20
 _MAX_ETAG_CACHE = 512
-
-
-def _enum_list(*values: str) -> str:
-    """Format GraphQL enum literals as an unquoted list argument value."""
-    return "[" + ", ".join(values) + "]"
-
-
-def _latest_commit_rollup_field(fields: list[str | Field]) -> Field:
-    return Field(
-        name="commits",
-        arguments=[Argument(name="last", value=1)],
-        fields=[
-            Field(
-                name="nodes",
-                fields=[
-                    Field(
-                        name="commit",
-                        fields=[Field(name="statusCheckRollup", fields=fields)],
-                    )
-                ],
-            )
-        ],
-    )
-
-
-def _pull_request_query(
-    *,
-    owner: Variable,
-    name: Variable,
-    number: Variable,
-    fields: Sequence[str | Field | InlineFragment],
-    alias: str | None = None,
-) -> Query:
-    return Query(
-        name="repository",
-        alias=alias,
-        arguments=[
-            Argument(name="owner", value=owner),
-            Argument(name="name", value=name),
-        ],
-        fields=[
-            Field(
-                name="pullRequest",
-                arguments=[Argument(name="number", value=number)],
-                fields=list(fields),
-            )
-        ],
-    )
-
-
-_OWNER_VAR = Variable(name="owner", type="String!")
-_NAME_VAR = Variable(name="name", type="String!")
-_NUMBER_VAR = Variable(name="number", type="Int!")
-_AFTER_VAR = Variable(name="after", type="String")
-_PR_VARIABLES = [_OWNER_VAR, _NAME_VAR, _NUMBER_VAR]
-
-_PULL_REQUEST_FIELDS: tuple[str | Field, ...] = (
-    "url",
-    "title",
-    "state",
-    "merged",
-    "mergeable",
-    "mergeStateStatus",
-    "headRefOid",
-    "updatedAt",
-    _latest_commit_rollup_field(["state"]),
-)
-
-_TIMELINE_ITEM_TYPES = (
-    "PULL_REQUEST_COMMIT",
-    "PULL_REQUEST_REVIEW",
-    "ISSUE_COMMENT",
-    "CLOSED_EVENT",
-    "REOPENED_EVENT",
-    "MERGED_EVENT",
-)
-
-_TIMELINE_NODE_FRAGMENTS: tuple[InlineFragment, ...] = (
-    InlineFragment(
-        type="PullRequestCommit",
-        fields=[
-            Field(
-                name="commit",
-                fields=["messageHeadline", Field(name="author", fields=["name"])],
-            )
-        ],
-    ),
-    InlineFragment(
-        type="PullRequestReview",
-        fields=[
-            "fullDatabaseId",
-            "state",
-            "body",
-            "url",
-            Field(name="author", fields=["login"]),
-        ],
-    ),
-    InlineFragment(
-        type="IssueComment",
-        fields=[
-            "fullDatabaseId",
-            "body",
-            "url",
-            Field(name="author", fields=["login"]),
-        ],
-    ),
-    InlineFragment(
-        type="ClosedEvent",
-        fields=[Field(name="actor", fields=["login"])],
-    ),
-    InlineFragment(
-        type="ReopenedEvent",
-        fields=[Field(name="actor", fields=["login"])],
-    ),
-    InlineFragment(
-        type="MergedEvent",
-        fields=[Field(name="actor", fields=["login"])],
-    ),
-)
-
-
-def _timeline_field(*, after_var: Variable, first: int = 100) -> Field:
-    return Field(
-        name="timelineItems",
-        arguments=[
-            Argument(name="first", value=first),
-            Argument(name="after", value=after_var),
-            Argument(name="itemTypes", value=_enum_list(*_TIMELINE_ITEM_TYPES)),
-        ],
-        fields=[
-            Field(
-                name="nodes",
-                typename=True,
-                fields=list(_TIMELINE_NODE_FRAGMENTS),
-            ),
-            Field(name="pageInfo", fields=["hasNextPage", "endCursor"]),
-        ],
-    )
-
-
-_VIEWER_LOGIN_QUERY = Operation(
-    type="query",
-    queries=[Query(name="viewer", fields=["login"])],
-).render()
-
-_VIEWER_PULL_REQUESTS_QUERY = Operation(
-    type="query",
-    name="ViewerPullRequests",
-    variables=[_AFTER_VAR],
-    queries=[
-        Query(
-            name="viewer",
-            fields=[
-                Field(
-                    name="pullRequests",
-                    arguments=[
-                        Argument(name="states", value="OPEN"),
-                        Argument(name="first", value=100),
-                        Argument(name="after", value=_AFTER_VAR),
-                    ],
-                    fields=[
-                        Field(
-                            name="nodes",
-                            fields=[
-                                "number",
-                                "headRefName",
-                                Field(
-                                    name="repository",
-                                    fields=[
-                                        "name",
-                                        Field(name="owner", fields=["login"]),
-                                    ],
-                                ),
-                            ],
-                        ),
-                        Field(name="pageInfo", fields=["hasNextPage", "endCursor"]),
-                    ],
-                )
-            ],
-        )
-    ],
-).render()
-
-_FAILED_CHECKS_QUERY = Operation(
-    type="query",
-    name="PullRequestFailedChecks",
-    variables=_PR_VARIABLES,
-    queries=[
-        _pull_request_query(
-            owner=_OWNER_VAR,
-            name=_NAME_VAR,
-            number=_NUMBER_VAR,
-            fields=[
-                _latest_commit_rollup_field(
-                    [
-                        Field(
-                            name="contexts",
-                            arguments=[Argument(name="last", value=100)],
-                            fields=[
-                                Field(
-                                    name="nodes",
-                                    typename=True,
-                                    fields=[
-                                        InlineFragment(
-                                            type="CheckRun",
-                                            fields=[
-                                                "name",
-                                                "conclusion",
-                                                "detailsUrl",
-                                            ],
-                                        ),
-                                        InlineFragment(
-                                            type="StatusContext",
-                                            fields=[
-                                                "context",
-                                                "state",
-                                                "targetUrl",
-                                            ],
-                                        ),
-                                    ],
-                                )
-                            ],
-                        )
-                    ]
-                )
-            ],
-        )
-    ],
-).render()
-
-_BASELINE_QUERY = Operation(
-    type="query",
-    name="PullRequest",
-    variables=_PR_VARIABLES,
-    queries=[
-        _pull_request_query(
-            owner=_OWNER_VAR,
-            name=_NAME_VAR,
-            number=_NUMBER_VAR,
-            fields=[
-                *_PULL_REQUEST_FIELDS,
-                Field(
-                    name="timelineItems",
-                    arguments=[Argument(name="last", value=1)],
-                    fields=[Field(name="pageInfo", fields=["endCursor"])],
-                ),
-                Field(
-                    name="reviews",
-                    arguments=[
-                        Argument(name="states", value=_enum_list("PENDING")),
-                        Argument(name="first", value=10),
-                    ],
-                    fields=[Field(name="nodes", fields=["fullDatabaseId"])],
-                ),
-            ],
-        )
-    ],
-).render()
-
-_ACTIVITY_QUERY = Operation(
-    type="query",
-    name="PullRequestEvents",
-    variables=[*_PR_VARIABLES, _AFTER_VAR],
-    queries=[
-        _pull_request_query(
-            owner=_OWNER_VAR,
-            name=_NAME_VAR,
-            number=_NUMBER_VAR,
-            fields=[
-                *_PULL_REQUEST_FIELDS,
-                _timeline_field(after_var=_AFTER_VAR),
-            ],
-        )
-    ],
-).render()
-
-
-def _batch_activity_query(
-    watches: Sequence[WatchState],
-) -> tuple[str, dict[str, Any]]:
-    """Build one aliased GraphQL query covering page 1 for every watch."""
-    var_defs: list[Variable] = []
-    queries: list[Query] = []
-    variables: dict[str, Any] = {}
-    for i, watch in enumerate(watches):
-        owner_var = Variable(name=f"owner{i}", type="String!")
-        name_var = Variable(name=f"name{i}", type="String!")
-        number_var = Variable(name=f"number{i}", type="Int!")
-        after_var = Variable(name=f"after{i}", type="String")
-        var_defs.extend((owner_var, name_var, number_var, after_var))
-        queries.append(
-            _pull_request_query(
-                owner=owner_var,
-                name=name_var,
-                number=number_var,
-                alias=f"pr{i}",
-                fields=[
-                    *_PULL_REQUEST_FIELDS,
-                    _timeline_field(
-                        after_var=after_var, first=_BATCH_TIMELINE_PAGE_SIZE
-                    ),
-                ],
-            )
-        )
-        variables[owner_var.name] = watch.pr.owner
-        variables[name_var.name] = watch.pr.repo
-        variables[number_var.name] = watch.pr.number
-        variables[after_var.name] = watch.timeline_cursor
-    operation = Operation(
-        type="query",
-        name="PullRequestBatch",
-        variables=var_defs,
-        queries=queries,
-    )
-    return operation.render(), variables
 
 
 EnumValue = TypeVar("EnumValue", bound=enum.StrEnum)

@@ -34,6 +34,7 @@ import ghark.channel
 import ghark.config
 import ghark.discovery
 import ghark.github
+import ghark.gql
 import ghark.models
 import ghark.server
 import ghark.session
@@ -1210,17 +1211,18 @@ class GraphQLQueryTests(unittest.TestCase):
     def _assert_balanced_delimiters(self, query: str) -> None:
         self.assertEqual(query.count("{"), query.count("}"))
         self.assertEqual(query.count("("), query.count(")"))
+        self.assertEqual(query.count("["), query.count("]"))
         self.assertGreater(query.count("{"), 0)
 
     def test_viewer_login_query_syntax(self) -> None:
-        query = ghark.github._VIEWER_LOGIN_QUERY
+        query = ghark.gql.VIEWER_LOGIN_QUERY
         self._assert_balanced_delimiters(query)
         self.assertTrue(query.startswith("query {"))
         self.assertIn("viewer {", query)
         self.assertIn("login", query)
 
     def test_viewer_pull_requests_query_syntax(self) -> None:
-        query = ghark.github._VIEWER_PULL_REQUESTS_QUERY
+        query = ghark.gql.VIEWER_PULL_REQUESTS_QUERY
         self._assert_balanced_delimiters(query)
         self.assertIn("query ViewerPullRequests(", query)
         self.assertIn("$after: String", query)
@@ -1228,12 +1230,17 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertNotIn('"OPEN"', query)
         self.assertIn("first: 100", query)
         self.assertIn("after: $after", query)
+        self.assertIn("number", query)
         self.assertIn("headRefName", query)
+        self.assertIn("repository {", query)
+        self.assertIn("name", query)
+        self.assertIn("owner {", query)
+        self.assertIn("login", query)
         self.assertIn("hasNextPage", query)
         self.assertIn("endCursor", query)
 
     def test_baseline_query_syntax(self) -> None:
-        query = ghark.github._BASELINE_QUERY
+        query = ghark.gql.BASELINE_QUERY
         self._assert_balanced_delimiters(query)
         self.assertIn("query PullRequest(", query)
         self.assertIn("$owner: String!", query)
@@ -1242,8 +1249,20 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertIn("owner: $owner", query)
         self.assertIn("name: $name", query)
         self.assertIn("number: $number", query)
-        self.assertIn("updatedAt", query)
-        self.assertIn("statusCheckRollup", query)
+        self.assertIn("...PullRequestSnapshot", query)
+        self.assertIn("fragment PullRequestSnapshot on PullRequest {", query)
+        for field_name in (
+            "url",
+            "title",
+            "state",
+            "merged",
+            "mergeable",
+            "mergeStateStatus",
+            "headRefOid",
+            "updatedAt",
+            "statusCheckRollup",
+        ):
+            self.assertIn(field_name, query)
         self.assertIn("last: 1", query)
         self.assertIn("states: [PENDING]", query)
         self.assertNotIn('"PENDING"', query)
@@ -1251,13 +1270,17 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertIn("fullDatabaseId", query)
 
     def test_activity_query_syntax(self) -> None:
-        query = ghark.github._ACTIVITY_QUERY
+        query = ghark.gql.ACTIVITY_QUERY
         self._assert_balanced_delimiters(query)
         self.assertIn("query PullRequestEvents(", query)
         self.assertIn("$owner: String!", query)
         self.assertIn("$name: String!", query)
         self.assertIn("$number: Int!", query)
         self.assertIn("$after: String", query)
+        self.assertIn("...PullRequestSnapshot", query)
+        self.assertIn("fragment PullRequestSnapshot on PullRequest {", query)
+        self.assertIn("...TimelineItem", query)
+        self.assertIn("fragment TimelineItem on PullRequestTimelineItems {", query)
         self.assertIn("first: 100", query)
         self.assertNotIn("first: 20", query)
         self.assertIn("after: $after", query)
@@ -1277,11 +1300,23 @@ class GraphQLQueryTests(unittest.TestCase):
             "... on MergedEvent {",
         ):
             self.assertIn(fragment, query)
+        for inner_field in (
+            "messageHeadline",
+            "author {",
+            "name",
+            "fullDatabaseId",
+            "state",
+            "body",
+            "url",
+            "login",
+            "actor {",
+        ):
+            self.assertIn(inner_field, query)
         self.assertIn("hasNextPage", query)
         self.assertIn("endCursor", query)
 
     def test_failed_checks_query_syntax(self) -> None:
-        query = ghark.github._FAILED_CHECKS_QUERY
+        query = ghark.gql.FAILED_CHECKS_QUERY
         self._assert_balanced_delimiters(query)
         self.assertIn("query PullRequestFailedChecks(", query)
         self.assertIn("$owner: String!", query)
@@ -1291,10 +1326,12 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertIn("last: 100", query)
         self.assertIn("__typename", query)
         self.assertIn("... on CheckRun {", query)
+        self.assertIn("name", query)
         self.assertIn("conclusion", query)
         self.assertIn("detailsUrl", query)
         self.assertIn("... on StatusContext {", query)
         self.assertIn("context", query)
+        self.assertIn("state", query)
         self.assertIn("targetUrl", query)
 
     def test_batch_activity_query_syntax(self) -> None:
@@ -1307,7 +1344,7 @@ class GraphQLQueryTests(unittest.TestCase):
                 ghark.models.PullRequestRef("org-b", "repo-b", 20)
             ),
         ]
-        query, variables = ghark.github._batch_activity_query(watches)
+        query, variables = ghark.gql.batch_activity_query(watches)
         self._assert_balanced_delimiters(query)
         self.assertIn("query PullRequestBatch(", query)
         for idx in (0, 1):
@@ -1320,6 +1357,14 @@ class GraphQLQueryTests(unittest.TestCase):
             self.assertIn(f"name: $name{idx}", query)
             self.assertIn(f"number: $number{idx}", query)
             self.assertIn(f"after: $after{idx}", query)
+        self.assertEqual(query.count("...PullRequestSnapshot"), 2)
+        self.assertEqual(query.count("...TimelineItem"), 2)
+        self.assertEqual(
+            query.count("fragment PullRequestSnapshot on PullRequest {"), 1
+        )
+        self.assertEqual(
+            query.count("fragment TimelineItem on PullRequestTimelineItems {"), 1
+        )
         self.assertIn("first: 20", query)
         self.assertNotIn("first: 100", query)
         self.assertIn(
@@ -1342,6 +1387,45 @@ class GraphQLQueryTests(unittest.TestCase):
                 "after1": None,
             },
         )
+
+    def test_batch_activity_query_empty_raises_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            ghark.gql.batch_activity_query([])
+
+    def test_batch_activity_query_is_compact_and_cached(self) -> None:
+        now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        watches = [
+            ghark.models.Baseline(_snapshot(), f"cur{idx}", now).watch(
+                ghark.models.PullRequestRef("org", "repo", idx + 1)
+            )
+            for idx in range(20)
+        ]
+        ghark.gql._batch_activity_query_text.cache_clear()
+        query_first, _ = ghark.gql.batch_activity_query(watches)
+        info_after_first = ghark.gql._batch_activity_query_text.cache_info()
+        query_second, _ = ghark.gql.batch_activity_query(watches)
+        info_after_second = ghark.gql._batch_activity_query_text.cache_info()
+
+        self._assert_balanced_delimiters(query_first)
+        self.assertLess(len(query_first), 15_000)
+        self.assertEqual(
+            query_first.count("fragment PullRequestSnapshot on PullRequest {"), 1
+        )
+        self.assertEqual(
+            query_first.count("fragment TimelineItem on PullRequestTimelineItems {"), 1
+        )
+        self.assertIs(query_first, query_second)
+        self.assertEqual(info_after_second.hits, info_after_first.hits + 1)
+
+    def test_gql_layer_import_isolation(self) -> None:
+        script = (
+            "import sys, ghark.gql; "
+            "forbidden = {'httpx', 'anyio', 'mcp', 'ghark.github', "
+            "'ghark.store', 'ghark.config', 'ghark.session', 'ghark.server'}; "
+            "loaded = sorted(forbidden.intersection(sys.modules)); "
+            "assert not loaded, loaded"
+        )
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
 
 
 class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
@@ -1627,7 +1711,15 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         pr_record = _pr_payload(timeline_items={"pageInfo": {"endCursor": "c1"}})
         pr_record["reviews"] = {
-            "nodes": [None, {"fullDatabaseId": None}, {"fullDatabaseId": "42"}]
+            "nodes": [
+                None,
+                {"fullDatabaseId": None},
+                {"fullDatabaseId": "0"},
+                {"fullDatabaseId": "-5"},
+                {"fullDatabaseId": 0},
+                {"fullDatabaseId": -5},
+                {"fullDatabaseId": "42"},
+            ]
         }
 
         client = await _mock_client(
@@ -5170,7 +5262,7 @@ class SessionStoreTests(unittest.TestCase):
         hooks_wake_script = (
             "import sys, ghark.hooks, ghark.wake; "
             "forbidden = {'pydantic', 'graphql_query', 'jinja2', 'httpx', 'mcp', "
-            "'anyio', 'ghark.store', 'ghark.github', 'ghark.config', "
+            "'anyio', 'ghark.store', 'ghark.github', 'ghark.gql', 'ghark.config', "
             "'ghark.session', 'ghark.server'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"
@@ -5178,6 +5270,16 @@ class SessionStoreTests(unittest.TestCase):
         subprocess.run(
             [sys.executable, "-c", hooks_wake_script], check=True, timeout=30
         )
+
+        core_script = (
+            "import sys, ghark.models, ghark.session; "
+            "forbidden = {'pydantic', 'graphql_query', 'jinja2', 'httpx', 'mcp', "
+            "'anyio', 'ghark.store', 'ghark.github', 'ghark.gql', 'ghark.config', "
+            "'ghark.server'}; "
+            "loaded = sorted(forbidden.intersection(sys.modules)); "
+            "assert not loaded, loaded"
+        )
+        subprocess.run([sys.executable, "-c", core_script], check=True, timeout=30)
 
 
 class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
