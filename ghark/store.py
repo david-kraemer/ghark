@@ -1,5 +1,6 @@
 """Atomic per-session persistence for committed watch checkpoints."""
 
+import contextlib
 import dataclasses
 import datetime
 import enum
@@ -7,7 +8,7 @@ import json
 import logging
 import os
 import pathlib
-import re
+import tempfile
 from collections.abc import Sequence
 from typing import Any, TypeVar
 
@@ -19,6 +20,7 @@ from .models import (
     PullRequestSnapshot,
     PullRequestStatus,
     WatchState,
+    validate_session_id,
 )
 
 __all__ = [
@@ -31,7 +33,6 @@ __all__ = [
 
 STATE_VERSION = 1
 
-_SESSION_ID = re.compile(r"[\w-]{1,128}")
 _EnumT = TypeVar("_EnumT", bound=enum.StrEnum)
 
 logger = logging.getLogger("ghark")
@@ -45,9 +46,7 @@ class SavedSession:
 
 def state_file(state_dir: pathlib.Path, session: str) -> pathlib.Path:
     """Path to ``session``'s persisted state file inside ``state_dir``."""
-    if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
-        raise ValueError(f"Invalid session ID: {session!r}")
-    return state_dir / f"{session}.state.json"
+    return state_dir / f"{validate_session_id(session)}.state.json"
 
 
 def save_session(
@@ -58,6 +57,9 @@ def save_session(
 ) -> None:
     """Atomically write committed watches and reviewers for ``session``."""
     path = state_file(state_dir, session)
+    unique_watches: dict[PullRequestRef, WatchState] = {}
+    for watch in watches:
+        unique_watches.setdefault(watch.pr, watch)
     payload = {
         "version": STATE_VERSION,
         "reviewers": sorted(
@@ -69,17 +71,30 @@ def save_session(
         ),
         "watches": [
             _serialize_watch(watch)
-            for watch in sorted(watches, key=lambda watch: str(watch.pr))
+            for watch in sorted(
+                unique_watches.values(), key=lambda watch: str(watch.pr)
+            )
         ],
     }
     content = json.dumps(payload, indent=2) + "\n"
     state_dir.mkdir(parents=True, exist_ok=True)
-    staging = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    staging_path: pathlib.Path | None = None
     try:
-        staging.write_text(content, encoding="utf-8")
-        staging.replace(path)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as staging:
+            staging_path = pathlib.Path(staging.name)
+            staging.write(content)
+        os.replace(staging_path, path)
     finally:
-        staging.unlink(missing_ok=True)
+        if staging_path is not None:
+            with contextlib.suppress(OSError):
+                staging_path.unlink(missing_ok=True)
 
 
 def load_session(state_dir: pathlib.Path, session: str) -> SavedSession | None:
@@ -152,9 +167,10 @@ def load_session(state_dir: pathlib.Path, session: str) -> SavedSession | None:
         return None
 
     watches: list[WatchState] = []
+    seen_prs: set[PullRequestRef] = set()
     for entry in raw_watches:
         try:
-            watches.append(_deserialize_watch(entry))
+            watch = _deserialize_watch(entry)
         except (KeyError, TypeError, ValueError) as exc:
             logger.warning(
                 "Skipping malformed watch entry in %s for session %s: %s",
@@ -162,6 +178,25 @@ def load_session(state_dir: pathlib.Path, session: str) -> SavedSession | None:
                 session,
                 exc,
             )
+            continue
+        if watch.pr in seen_prs:
+            logger.warning(
+                "Skipping duplicate watch entry %s in %s for session %s.",
+                watch.pr,
+                path,
+                session,
+            )
+            continue
+        seen_prs.add(watch.pr)
+        watches.append(watch)
+
+    if raw_watches and not watches:
+        logger.warning(
+            "Ignoring state file %s for session %s: all watch entries were malformed.",
+            path,
+            session,
+        )
+        return None
 
     return SavedSession(watches=tuple(watches), reviewers=reviewers)
 
@@ -227,6 +262,7 @@ def _deserialize_watch(raw: Any) -> WatchState:
     timeline_cursor = raw.get("timeline_cursor")
     if timeline_cursor is not None and not isinstance(timeline_cursor, str):
         raise ValueError("watch.timeline_cursor must be a string or null.")
+    timeline_cursor = timeline_cursor or None
 
     review_cursor = _parse_datetime(raw.get("review_cursor"), "review_cursor")
     subscribed_at = _parse_datetime(raw.get("subscribed_at"), "subscribed_at")
@@ -260,7 +296,10 @@ def _parse_datetime(value: Any, field: str) -> datetime.datetime:
     parsed = datetime.datetime.fromisoformat(value)
     if parsed.utcoffset() is None:
         raise ValueError(f"{field} must include a timezone.")
-    return parsed.astimezone(datetime.UTC)
+    try:
+        return parsed.astimezone(datetime.UTC)
+    except OverflowError as exc:
+        raise ValueError(f"{field} timestamp is out of UTC range.") from exc
 
 
 def _parse_enum(enum_cls: type[_EnumT], value: Any, default: _EnumT) -> _EnumT:

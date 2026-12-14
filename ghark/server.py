@@ -1,6 +1,7 @@
 """MCP stdio server entry point."""
 
 import contextlib
+import dataclasses
 import enum
 import logging
 import logging.handlers
@@ -10,7 +11,7 @@ import signal
 import sys
 import time
 import types
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import Any
 
 import anyio
@@ -22,7 +23,7 @@ from .channel import ClaudeChannel
 from .config import Settings, ghark_log_file, settings_from_env
 from .discovery import owned_pull_requests, resolve_checkout_dir
 from .github import GitHubClient, GitHubError
-from .models import PullRequestRef
+from .models import PullRequestRef, is_valid_session_id
 from .session import SessionState
 from .store import load_session, save_session
 from .wake import (
@@ -121,6 +122,24 @@ TOOLS = [
 ]
 
 
+@dataclasses.dataclass(slots=True)
+class _StatePersister:
+    state: SessionState
+    claude_session: str | None
+    state_dir: pathlib.Path | None
+    dirty: bool = False
+
+    def save_change(self) -> None:
+        self.dirty = True
+        self.flush()
+
+    def flush(self) -> None:
+        if not self.dirty:
+            return
+        if _persist_state(self.state, self.claude_session, self.state_dir):
+            self.dirty = False
+
+
 def create_server(
     state: SessionState,
     github: GitHubClient,
@@ -129,6 +148,13 @@ def create_server(
     claude_session: str | None,
     state_dir: pathlib.Path | None = None,
 ) -> Server:
+    if claude_session is not None and not is_valid_session_id(claude_session):
+        logger.warning(
+            "Ignoring invalid Claude session ID %r; serving without wake or state.",
+            claude_session,
+        )
+        claude_session = None
+
     restored = False
     if claude_session is not None and state_dir is not None:
         saved = load_session(state_dir, claude_session)
@@ -142,6 +168,8 @@ def create_server(
                 state_dir,
             )
 
+    persister = _StatePersister(state, claude_session, state_dir)
+
     poller = PullRequestPoller(
         github=github,
         state=state,
@@ -149,6 +177,7 @@ def create_server(
         claude_session=claude_session,
         interval=settings.poll_interval,
         batch_window=settings.batch_window,
+        state_dir=state_dir,
     )
 
     discovered = anyio.Event()
@@ -160,9 +189,10 @@ def create_server(
                     settings.project_dir,
                     state,
                     github,
-                    working_dir=settings.working_dir,
+                    working_dir=_working_dir_candidates(settings.working_dir),
                     claude_session=claude_session,
                     state_dir=state_dir,
+                    persister=persister,
                 )
         finally:
             discovered.set()
@@ -207,6 +237,7 @@ def create_server(
                         github,
                         claude_session=claude_session,
                         state_dir=state_dir,
+                        persister=persister,
                     )
                 case ToolName.UNSUBSCRIBE:
                     return _unsubscribe(
@@ -214,32 +245,51 @@ def create_server(
                         state,
                         claude_session=claude_session,
                         state_dir=state_dir,
+                        persister=persister,
                     )
                 case ToolName.SUBSCRIPTIONS:
                     with anyio.move_on_after(DISCOVERY_WAIT_SECONDS):
                         await discovered.wait()
                     return _subscriptions(state)
                 case ToolName.PENDING_EVENTS:
-                    return _pending_events(state, claude_session, state_dir=state_dir)
+                    return _pending_events(
+                        state,
+                        claude_session,
+                        state_dir=state_dir,
+                        persister=persister,
+                    )
         except (ValueError, GitHubError) as exc:
             return _tool_error(str(exc))
 
     return server
 
 
+def _working_dir_candidates(
+    working_dir: pathlib.Path | None,
+) -> tuple[pathlib.Path, ...]:
+    candidates: list[pathlib.Path] = []
+    if working_dir is not None:
+        candidates.append(working_dir)
+    with contextlib.suppress(OSError):
+        candidates.append(pathlib.Path.cwd())
+    return tuple(candidates)
+
+
 def _persist_state(
     state: SessionState,
     claude_session: str | None,
     state_dir: pathlib.Path | None,
-) -> None:
+) -> bool:
     if claude_session is None or state_dir is None:
-        return
+        return True
     try:
         save_session(
             state_dir, claude_session, state.committed_watches(), state.reviewers
         )
     except OSError:
         logger.exception("Could not save session state for %s", claude_session)
+        return False
+    return True
 
 
 async def _subscribe(
@@ -248,6 +298,7 @@ async def _subscribe(
     github: GitHubClient,
     claude_session: str | None = None,
     state_dir: pathlib.Path | None = None,
+    persister: _StatePersister | None = None,
 ) -> dict[str, Any]:
     pr = PullRequestRef.from_input(pr_input)
     if state.watch(pr) is not None:
@@ -258,7 +309,10 @@ async def _subscribe(
     baseline = await github.baseline(pr)
     if not state.subscribe(pr, baseline):
         return {"status": "already_subscribed", "pr": str(pr)}
-    _persist_state(state, claude_session, state_dir)
+    if persister is not None:
+        persister.save_change()
+    else:
+        _persist_state(state, claude_session, state_dir)
     return {
         "status": "subscribed",
         "pr": str(pr),
@@ -274,11 +328,15 @@ def _unsubscribe(
     state: SessionState,
     claude_session: str | None = None,
     state_dir: pathlib.Path | None = None,
+    persister: _StatePersister | None = None,
 ) -> dict[str, str]:
     pr = PullRequestRef.from_input(pr_input)
     removed = state.unsubscribe(pr)
     if removed:
-        _persist_state(state, claude_session, state_dir)
+        if persister is not None:
+            persister.save_change()
+        else:
+            _persist_state(state, claude_session, state_dir)
     return {
         "status": "unsubscribed" if removed else "not_subscribed",
         "pr": str(pr),
@@ -294,9 +352,10 @@ async def _discover(
     state: SessionState,
     github: GitHubClient,
     *,
-    working_dir: pathlib.Path | None = None,
+    working_dir: pathlib.Path | Sequence[pathlib.Path | None] | None = None,
     claude_session: str | None = None,
     state_dir: pathlib.Path | None = None,
+    persister: _StatePersister | None = None,
 ) -> None:
     """Subscribe to the open PRs this session most plausibly owns.
 
@@ -318,6 +377,7 @@ async def _discover(
                 github,
                 claude_session=claude_session,
                 state_dir=state_dir,
+                persister=persister,
             )
         except GitHubError as exc:
             if exc.rate_limited:
@@ -338,13 +398,20 @@ def _pending_events(
     state: SessionState,
     claude_session: str | None,
     state_dir: pathlib.Path | None = None,
+    persister: _StatePersister | None = None,
 ) -> dict[str, Any]:
     """Drain the queue, commit checkpoints, and lower the wake flag."""
+    uncommitted = state.has_uncommitted_changes()
     batch = state.flush_pending()
-    _persist_state(state, claude_session, state_dir)
+    if persister is not None:
+        if uncommitted:
+            persister.dirty = True
+        persister.flush()
+    elif uncommitted:
+        _persist_state(state, claude_session, state_dir)
     if claude_session is not None:
         try:
-            clear_flag(claude_session)
+            clear_flag(claude_session, state_dir=state_dir)
         except OSError:
             logger.exception("Could not clear the wake flag for %s", claude_session)
     return batch.as_dict()

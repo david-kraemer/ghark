@@ -222,9 +222,15 @@ reviewers to `<session ID>.state.json` (`"version": 1`) using atomic replace:
   simply re-fetches from the last committed checkpoint (at-least-once delivery)
   and catches up on review activity that arrived while offline.
 - On startup, if `<session ID>.state.json` loads cleanly, the server restores
-  its watches and reviewers and skips git discovery. Missing, corrupt, or
-  unsupported-version state files log a warning and degrade cleanly to empty
-  state.
+  its watches and reviewers, skips git discovery, and polls restored watches
+  immediately instead of sleeping for the first poll interval so offline
+  activity wakes the session right away. Missing, corrupt, all-malformed, or
+  unsupported-version state files log a warning and degrade cleanly so startup
+  discovery can recover.
+- Because an in-process `/resume` switches the conversation without restarting
+  MCP servers, `.state.json` follows the server's startup session ID while that
+  process runs; restarting or resuming a session in a new Claude Code process
+  restores that session's own `.state.json` directly.
 
 ### Worktree-aware startup discovery
 
@@ -236,11 +242,11 @@ it.
 1. It resolves the project directory from `CLAUDE_PROJECT_DIR` (falling back to
    `PWD`, then the working directory). Claude Code sets `CLAUDE_PROJECT_DIR`
    to the main checkout; when a session runs inside a linked git worktree (such
-   as `.claude/worktrees/*`), `PWD` points into the worktree. Comparing
-   `git rev-parse --git-common-dir` prefers `PWD`'s branch whenever `PWD`
-   belongs to the same git repository as `CLAUDE_PROJECT_DIR`, without letting
-   an unrelated `PWD` (such as the `ghark` checkout under `uv run --directory`)
-   hijack discovery.
+   as `.claude/worktrees/*`), `PWD` or the process working directory points
+   into the worktree. Comparing `git rev-parse --git-common-dir` prefers the
+   first candidate that belongs to the same git repository as
+   `CLAUDE_PROJECT_DIR`, without letting an unrelated directory (such as the
+   `ghark` checkout under `uv run --directory`) hijack discovery.
 2. It runs `git remote -v` and `git branch --show-current` in that
    directory, with stdin closed, because stdin carries the MCP transport. It
    keeps the remotes on `github.com`.

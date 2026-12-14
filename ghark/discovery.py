@@ -1,17 +1,18 @@
-"""Find the open pull requests that a restarted session most plausibly owns.
+"""Find the open pull requests that a session without saved state most plausibly owns.
 
-Subscriptions live in process memory, so a resumed session starts with none.
-The project's git checkout is the only durable record of what the session
-worked on: a pull request is claimed when the token's owner authored it, its
-repository is one of the checkout's GitHub remotes, and its head branch is the
-branch checked out there. Matching every local branch instead would hand each
-session in a busy repository every open PR, stale ones included, and each
-review comment would wake all of them.
+When no persisted state file exists yet, the project's git checkout (including
+a linked worktree) identifies what the session is working on: a pull request is
+claimed when the token's owner authored it, its repository is one of the
+checkout's GitHub remotes, and its head branch is the branch checked out there.
+Matching every local branch instead would hand each session in a busy
+repository every open PR, stale ones included, and each review comment would
+wake all of them.
 """
 
 import dataclasses
 import pathlib
 import re
+from collections.abc import Sequence
 
 from .github import GitHubClient, git_branch, git_common_dir, git_remote_urls
 from .models import AuthoredPullRequest, PullRequestRef
@@ -44,37 +45,55 @@ class LocalCheckout:
 
 async def resolve_checkout_dir(
     project_dir: pathlib.Path,
-    working_dir: pathlib.Path | None = None,
+    working_dirs: pathlib.Path | Sequence[pathlib.Path | None] | None = None,
 ) -> pathlib.Path:
-    """Prefer ``working_dir`` over ``project_dir`` when both share a git repository.
+    """Prefer the first candidate sharing ``project_dir``'s git repository.
 
     Claude Code sessions started in a linked git worktree (such as
     ``.claude/worktrees/*``) keep ``CLAUDE_PROJECT_DIR`` pointing at the main
-    checkout while ``PWD`` points into the worktree. Comparing
-    ``git rev-parse --git-common-dir`` selects the worktree's branch without
-    letting an unrelated ``PWD`` (for example the ``ghark`` checkout under
-    ``uv run --directory``) hijack discovery.
+    checkout while ``PWD`` or the process working directory points into the
+    worktree. Comparing ``git rev-parse --git-common-dir`` selects the
+    worktree's branch without letting an unrelated directory (for example the
+    ``ghark`` checkout under ``uv run --directory``) hijack discovery.
     """
-    if working_dir is None:
+    if working_dirs is None:
         return project_dir
+    candidates: Sequence[pathlib.Path | None] = (
+        (working_dirs,) if isinstance(working_dirs, pathlib.Path) else working_dirs
+    )
     try:
-        if not working_dir.is_dir() or working_dir.resolve() == project_dir.resolve():
-            return project_dir
+        resolved_project = project_dir.resolve()
     except OSError:
         return project_dir
-    try:
-        project_common = await git_common_dir(project_dir)
-        working_common = await git_common_dir(working_dir)
-    except (RuntimeError, TimeoutError, OSError):
-        return project_dir
-    return working_dir if working_common == project_common else project_dir
+
+    project_common: pathlib.Path | None = None
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        try:
+            if not candidate.is_dir() or candidate.resolve() == resolved_project:
+                continue
+        except OSError:
+            continue
+        if project_common is None:
+            try:
+                project_common = await git_common_dir(project_dir)
+            except (RuntimeError, TimeoutError, OSError):
+                return project_dir
+        try:
+            candidate_common = await git_common_dir(candidate)
+        except (RuntimeError, TimeoutError, OSError):
+            continue
+        if candidate_common == project_common:
+            return candidate
+    return project_dir
 
 
 async def owned_pull_requests(
     directory: pathlib.Path,
     github: GitHubClient,
     *,
-    working_dir: pathlib.Path | None = None,
+    working_dir: pathlib.Path | Sequence[pathlib.Path | None] | None = None,
 ) -> tuple[PullRequestRef, ...]:
     """Open PRs by the viewer from the checked-out branch of a local remote.
 

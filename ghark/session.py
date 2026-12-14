@@ -40,6 +40,9 @@ class SessionState:
     def __post_init__(self) -> None:
         if self.max_pending < 1:
             raise ValueError("max_pending must be at least 1.")
+        self.reviewers = frozenset(
+            reviewer.strip().lower() for reviewer in self.reviewers if reviewer.strip()
+        )
         self._committed = dict(self._watches)
         self._pending = collections.deque(maxlen=self.max_pending)
 
@@ -48,7 +51,7 @@ class SessionState:
             return False
         watch = baseline.watch(pr)
         self._watches[pr] = watch
-        self._committed[pr] = watch
+        self._committed.setdefault(pr, watch)
         return True
 
     def unsubscribe(self, pr: PullRequestRef) -> bool:
@@ -90,6 +93,10 @@ class SessionState:
 
     def committed_watches(self) -> tuple[WatchState, ...]:
         return tuple(sorted(self._committed.values(), key=lambda watch: str(watch.pr)))
+
+    def has_uncommitted_changes(self) -> bool:
+        """Whether live watches differ from the last committed checkpoint."""
+        return self._committed != self._watches
 
     def record_poll(
         self, previous: WatchState, result: PollResult

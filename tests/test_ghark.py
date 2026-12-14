@@ -3731,7 +3731,118 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         ):
             await poller.run()
 
-        self.assertEqual(recorded_sleeps, [30, 92.0, 30])
+        self.assertEqual(recorded_sleeps, [0.0, 92.0, 30])
+
+    async def test_run_initial_delay_depends_on_existing_subscriptions(
+        self,
+    ) -> None:
+        class _StopLoop(Exception):
+            pass
+
+        for subscribed, expected_first_delay in ((False, 30), (True, 0.0)):
+            with self.subTest(subscribed=subscribed):
+                state = (
+                    self.subscribed_state()
+                    if subscribed
+                    else ghark.session.SessionState()
+                )
+                poller = ghark.watcher.PullRequestPoller(
+                    github=_QuietGitHub(),  # type: ignore[arg-type]
+                    state=state,
+                    channel=ghark.channel.ClaudeChannel(),
+                    claude_session=None,
+                    interval=30,
+                    batch_window=0,
+                )
+                delays: list[float] = []
+
+                async def fake_sleep(
+                    seconds: float, sink: list[float] = delays
+                ) -> None:
+                    sink.append(seconds)
+                    raise _StopLoop
+
+                with (
+                    unittest.mock.patch(
+                        "ghark.watcher.anyio.sleep", side_effect=fake_sleep
+                    ),
+                    self.assertRaises(_StopLoop),
+                ):
+                    await poller.run()
+
+                self.assertEqual(delays, [expected_first_delay])
+
+    async def test_poller_resolves_default_reviewer_and_backs_off_on_failure(
+        self,
+    ) -> None:
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        state = ghark.session.SessionState()
+        state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor))
+
+        fail_viewer = True
+        observation_calls = 0
+
+        class LazyViewerGitHub(_SingleObservationGitHub):
+            async def viewer_login(self) -> str:
+                if fail_viewer:
+                    raise ghark.github.GitHubError(
+                        "429 Too Many Requests",
+                        retry_after=60.0,
+                        transient=True,
+                        rate_limited=True,
+                    )
+                return "Reviewer"
+
+            async def observation(
+                self, watch: ghark.models.WatchState
+            ) -> ghark.models.PollResult:
+                nonlocal observation_calls
+                observation_calls += 1
+                return ghark.models.PollResult(
+                    _snapshot(),
+                    "c1",
+                    cursor + datetime.timedelta(seconds=30),
+                    (
+                        ghark.models.TimelineEntry(
+                            ghark.models.ActivityKind.COMMENT,
+                            actor="reviewer",
+                            body="Please fix this.",
+                        ),
+                    ),
+                    (),
+                )
+
+        poller = ghark.watcher.PullRequestPoller(
+            github=LazyViewerGitHub(),  # type: ignore[arg-type]
+            state=state,
+            channel=ghark.channel.ClaudeChannel(),
+            claude_session="s1",
+            interval=30,
+            batch_window=0,
+        )
+
+        # First poll: viewer_login() fails -> backs off, does NOT poll or misclassify.
+        with (
+            unittest.mock.patch("ghark.watcher.random.uniform", return_value=1.0),
+            self.assertLogs("ghark", "WARNING"),
+        ):
+            delay = await poller.poll()
+        self.assertEqual(delay, 61.0)
+        self.assertEqual(observation_calls, 0)
+        self.assertEqual(state.reviewers, frozenset())
+        self.assertFalse(self.flag.exists())
+
+        # Second poll: viewer_login() succeeds -> comment is actionable and flagged.
+        fail_viewer = False
+        next_delay = await poller.poll()
+        self.assertEqual(next_delay, 30)
+        self.assertEqual(observation_calls, 1)
+        self.assertEqual(state.reviewers, frozenset({"reviewer"}))
+        self.assertTrue(self.flag.exists())
+        events = state.flush_pending().events
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0].actionable)
 
     async def test_secondary_rate_limit_no_retry_after_backs_off_skips_followup(
         self,
@@ -3932,8 +4043,7 @@ class _QuietGitHub(_SingleObservationGitHub):
     async def observation(
         self, watch: ghark.models.WatchState
     ) -> ghark.models.PollResult:
-        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
-        return ghark.models.PollResult(_snapshot(), "next", cursor, (), ())
+        return ghark.models.PollResult(_snapshot(), "next", watch.review_cursor, (), ())
 
 
 class DiscoveryConfigTests(unittest.TestCase):
@@ -4131,6 +4241,90 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     [str(pr) for pr in owned],
                     ["owner/repo#1", "upstream/repo#4"],
                 )
+
+    async def test_resolve_checkout_dir_falls_back_to_cwd_and_survives_git_errors(
+        self,
+    ) -> None:
+        worktree = self.repo / ".claude" / "worktrees" / "wt-cwd"
+        _git(self.repo, "worktree", "add", "--quiet", str(worktree), "feature-b")
+
+        other_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(other_tmp.cleanup)
+        other_repo = pathlib.Path(other_tmp.name)
+        _git(other_repo, "init", "--quiet", "--initial-branch=feature-b")
+        _git(other_repo, "commit", "--quiet", "--allow-empty", "-m", "other")
+
+        # When PWD is unset or equals project_dir, falls back to the second candidate.
+        self.assertEqual(
+            await ghark.discovery.resolve_checkout_dir(self.repo, (None, worktree)),
+            worktree,
+        )
+        self.assertEqual(
+            await ghark.discovery.resolve_checkout_dir(
+                self.repo, (self.repo, worktree)
+            ),
+            worktree,
+        )
+        # Unrelated candidate (e.g. Path.cwd() in another repo) is rejected.
+        self.assertEqual(
+            await ghark.discovery.resolve_checkout_dir(self.repo, (None, other_repo)),
+            self.repo,
+        )
+        # TimeoutError and FileNotFoundError degrade cleanly to project_dir.
+        for exc in (TimeoutError("git timed out"), FileNotFoundError("git")):
+            with (
+                self.subTest(exc=type(exc).__name__),
+                unittest.mock.patch("ghark.discovery.git_common_dir", side_effect=exc),
+            ):
+                self.assertEqual(
+                    await ghark.discovery.resolve_checkout_dir(self.repo, worktree),
+                    self.repo,
+                )
+        # Error on first candidate still tries subsequent valid candidate.
+        real_git_common_dir = ghark.discovery.git_common_dir
+
+        async def flaky_common_dir(directory: pathlib.Path) -> pathlib.Path:
+            if directory == other_repo:
+                raise TimeoutError("timed out")
+            return await real_git_common_dir(directory)
+
+        with unittest.mock.patch(
+            "ghark.discovery.git_common_dir", side_effect=flaky_common_dir
+        ):
+            self.assertEqual(
+                await ghark.discovery.resolve_checkout_dir(
+                    self.repo, (other_repo, worktree)
+                ),
+                worktree,
+            )
+
+        # create_server() discovery uses Path.cwd() fallback when PWD is unset.
+        github = await _mock_client(_discovery_responder(self.AUTHORED))
+        self.addAsyncCleanup(github.close)
+        state = ghark.session.SessionState()
+        with unittest.mock.patch.object(pathlib.Path, "cwd", return_value=worktree):
+            server = ghark.server.create_server(
+                state=state,
+                github=github,
+                channel=ghark.channel.ClaudeChannel(),
+                settings=ghark.config.Settings(
+                    github_token="test-token",
+                    poll_interval=3600,
+                    discover=True,
+                    project_dir=self.repo,
+                    working_dir=None,
+                ),
+                claude_session=None,
+            )
+            async with server.lifespan(server):
+                for _ in range(100):
+                    if state.subscriptions():
+                        break
+                    await anyio.sleep(0.01)
+        self.assertEqual(
+            [str(watch.pr) for watch in state.subscriptions()],
+            ["owner/repo#5"],
+        )
 
     async def test_discover_subscribes_with_baseline(self) -> None:
         requests: list[str] = []
@@ -4492,7 +4686,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(watch.pending_review_ids, frozenset({9}))
 
     def test_invalid_session_id_raises_value_error(self) -> None:
-        for bad in ("", "../escape", "a/b", "a.b", "x" * 129):
+        for bad in ("", "../escape", "a/b", "a.b", "café", "x" * 129):
             with self.subTest(session=bad):
                 with self.assertRaises(ValueError):
                     ghark.store.state_file(self.state_dir, bad)
@@ -4500,6 +4694,126 @@ class SessionStoreTests(unittest.TestCase):
                     ghark.store.load_session(self.state_dir, bad)
                 with self.assertRaises(ValueError):
                     ghark.store.save_session(self.state_dir, bad, (), frozenset())
+
+    def test_store_hardening_edge_cases_and_staging_cleanup(self) -> None:
+        cursor = datetime.datetime(2026, 1, 1, 0, 5, tzinfo=datetime.UTC)
+        sub_at = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+
+        def base_entry(**overrides: Any) -> dict[str, Any]:
+            entry: dict[str, Any] = {
+                "pr": {"owner": "owner", "repo": "repo", "number": 1},
+                "snapshot": {
+                    "status": "OPEN",
+                    "mergeable": "MERGEABLE",
+                    "merge_state": "CLEAN",
+                    "head_oid": "abc",
+                    "checks": "SUCCESS",
+                    "title": "Title",
+                    "url": "https://github.com/owner/repo/pull/1",
+                },
+                "timeline_cursor": "c1",
+                "review_cursor": "2026-01-01T00:05:00+00:00",
+                "subscribed_at": "2026-01-01T00:00:00+00:00",
+                "seen_comment_ids": [],
+                "pending_review_ids": [],
+                "updated_at": "",
+            }
+            entry.update(overrides)
+            return entry
+
+        # Malformed entries: OverflowError extreme timestamps, bool PR number,
+        # bool seen_comment_ids, naive timestamp, and review_cursor < subscribed_at.
+        bad_entries = [
+            base_entry(review_cursor="0001-01-01T00:00:00+05:00"),
+            base_entry(subscribed_at="9999-12-31T23:59:59-05:00"),
+            base_entry(pr={"owner": "owner", "repo": "repo", "number": True}),
+            base_entry(seen_comment_ids=[True]),
+            base_entry(review_cursor="2026-01-01T00:05:00"),
+            base_entry(
+                review_cursor="2026-01-01T00:00:00+00:00",
+                subscribed_at="2026-01-01T00:05:00+00:00",
+            ),
+        ]
+
+        # All-malformed non-empty watches returns None so discovery can recover.
+        all_bad_path = ghark.store.state_file(self.state_dir, "s-all-bad")
+        all_bad_path.write_text(
+            json.dumps({"version": 1, "reviewers": [], "watches": bad_entries}),
+            encoding="utf-8",
+        )
+        with self.assertLogs("ghark", "WARNING") as logs:
+            self.assertIsNone(ghark.store.load_session(self.state_dir, "s-all-bad"))
+        self.assertTrue(
+            any("all watch entries were malformed" in line for line in logs.output),
+            logs.output,
+        )
+
+        # Empty timeline_cursor "" becomes None; duplicate PRs warn and keep first.
+        dup_first = base_entry(
+            pr={"owner": "Owner", "repo": "Repo", "number": 1},
+            timeline_cursor="",
+        )
+        dup_second = base_entry(
+            pr={"owner": "owner", "repo": "repo", "number": 1},
+            timeline_cursor="c-second",
+        )
+        dup_path = ghark.store.state_file(self.state_dir, "s-dup")
+        dup_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "reviewers": [],
+                    "watches": [dup_first, dup_second, *bad_entries],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertLogs("ghark", "WARNING") as logs:
+            loaded = ghark.store.load_session(self.state_dir, "s-dup")
+        assert loaded is not None
+        self.assertEqual(len(loaded.watches), 1)
+        self.assertIsNone(loaded.watches[0].timeline_cursor)
+        self.assertEqual(str(loaded.watches[0].pr), "Owner/Repo#1")
+        self.assertTrue(
+            any("duplicate watch entry" in line.lower() for line in logs.output),
+            logs.output,
+        )
+
+        # save_session() deduplicates watches case-insensitively keeping the first.
+        w_upper = ghark.models.WatchState(
+            pr=ghark.models.PullRequestRef("Owner", "Repo", 1),
+            snapshot=_snapshot(),
+            timeline_cursor="c-first",
+            review_cursor=cursor,
+            subscribed_at=sub_at,
+        )
+        w_lower = ghark.models.WatchState(
+            pr=ghark.models.PullRequestRef("owner", "repo", 1),
+            snapshot=_snapshot(),
+            timeline_cursor="c-second",
+            review_cursor=cursor,
+            subscribed_at=sub_at,
+        )
+        ghark.store.save_session(
+            self.state_dir, "s-save-dup", (w_upper, w_lower), frozenset()
+        )
+        saved_dedup = ghark.store.load_session(self.state_dir, "s-save-dup")
+        assert saved_dedup is not None
+        self.assertEqual(len(saved_dedup.watches), 1)
+        self.assertEqual(saved_dedup.watches[0].timeline_cursor, "c-first")
+
+        # save_session() cleans up its staging .tmp file when os.replace fails.
+        with (
+            unittest.mock.patch(
+                "ghark.store.os.replace", side_effect=OSError("disk full")
+            ),
+            self.assertRaises(OSError),
+        ):
+            ghark.store.save_session(
+                self.state_dir, "s-replace-fail", (w_upper,), frozenset()
+            )
+        leftover_tmp = [p.name for p in self.state_dir.glob("*.tmp")]
+        self.assertEqual(leftover_tmp, [])
 
     def test_commit_on_drain_invariant(self) -> None:
         cursor0 = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
@@ -4595,13 +4909,61 @@ class SessionStoreTests(unittest.TestCase):
         pr = ghark.models.PullRequestRef("owner", "repo", 1)
         watch = ghark.models.Baseline(_snapshot(), "c1", cursor).watch(pr)
 
-        configured = ghark.session.SessionState(reviewers=frozenset({"explicit"}))
+        configured = ghark.session.SessionState(
+            reviewers=frozenset({" Explicit ", "", "  "})
+        )
+        self.assertEqual(configured.reviewers, frozenset({"explicit"}))
         self.assertEqual(configured.restore((watch,), frozenset({"saved"})), 1)
         self.assertEqual(configured.reviewers, frozenset({"explicit"}))
 
         unconfigured = ghark.session.SessionState()
         self.assertEqual(unconfigured.restore((watch,), frozenset({"Saved"})), 1)
         self.assertEqual(unconfigured.reviewers, frozenset({"saved"}))
+
+    def test_resubscribe_after_terminal_preserves_pre_terminal_checkpoint_until_drain(
+        self,
+    ) -> None:
+        cursor0 = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+        cursor1 = datetime.datetime(2026, 1, 1, 0, 5, tzinfo=datetime.UTC)
+        cursor2 = datetime.datetime(2026, 1, 1, 0, 10, tzinfo=datetime.UTC)
+        pr = ghark.models.PullRequestRef("owner", "repo", 1)
+
+        state = ghark.session.SessionState(reviewers=frozenset({"Reviewer"}))
+        self.assertEqual(state.reviewers, frozenset({"reviewer"}))
+        self.assertFalse(state.has_uncommitted_changes())
+
+        state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor0))
+        self.assertFalse(state.has_uncommitted_changes())
+
+        # Poll marks PR terminal (CLOSED); removed from live watches, kept in committed.
+        watch0 = state.watch(pr)
+        assert watch0 is not None
+        closed_snap = dataclasses.replace(
+            _snapshot(), status=ghark.models.PullRequestStatus.CLOSED
+        )
+        state.record_poll(
+            watch0,
+            ghark.models.PollResult(closed_snap, "c1", cursor1, (), ()),
+        )
+        self.assertIsNone(state.watch(pr))
+        self.assertTrue(state.has_uncommitted_changes())
+
+        # Re-subscribing before flush_pending() must keep c0 in committed_watches().
+        self.assertTrue(
+            state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c2", cursor2))
+        )
+        self.assertTrue(state.has_uncommitted_changes())
+        (committed_before,) = state.committed_watches()
+        self.assertEqual(committed_before.timeline_cursor, "c0")
+
+        # Draining commits the re-subscribed c2 checkpoint.
+        batch = state.flush_pending()
+        self.assertEqual(
+            [e.kind for e in batch.events], [ghark.models.ActivityKind.CLOSED]
+        )
+        self.assertFalse(state.has_uncommitted_changes())
+        (committed_after,) = state.committed_watches()
+        self.assertEqual(committed_after.timeline_cursor, "c2")
 
     def test_store_module_imports_only_stdlib_and_models(self) -> None:
         script = (
@@ -4846,6 +5208,222 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
 
             await client_to_server_send.aclose()
 
+    async def test_empty_pending_events_does_not_create_state_file_or_disable_discovery(
+        self,
+    ) -> None:
+        state = ghark.session.SessionState()
+        server = ghark.server.create_server(
+            state=state,
+            github=_QuietGitHub(),  # type: ignore[arg-type]
+            channel=ghark.channel.ClaudeChannel(),
+            settings=ghark.config.Settings(
+                github_token="test-token", poll_interval=3600, discover=False
+            ),
+            claude_session="s-rearm",
+            state_dir=self.state_dir,
+        )
+        options = server.create_initialization_options(
+            experimental_capabilities={"claude/channel": {}}
+        )
+        client_to_server_send, server_read = anyio.create_memory_object_stream[
+            SessionMessage | Exception
+        ](4)
+        server_write, server_to_client_read = anyio.create_memory_object_stream[
+            SessionMessage
+        ](4)
+        async with (
+            client_to_server_send,
+            server_read,
+            server_write,
+            server_to_client_read,
+            anyio.create_task_group() as tasks,
+        ):
+            tasks.start_soon(server.run, server_read, server_write, options)
+            await client_to_server_send.send(
+                SessionMessage(
+                    JSONRPCMessage(
+                        JSONRPCRequest(
+                            jsonrpc="2.0",
+                            id=1,
+                            method="initialize",
+                            params={
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {},
+                                "clientInfo": {"name": "test", "version": "0"},
+                            },
+                        )
+                    )
+                )
+            )
+            await server_to_client_read.receive()
+            await client_to_server_send.send(
+                SessionMessage(
+                    JSONRPCMessage(
+                        JSONRPCNotification(
+                            jsonrpc="2.0", method="notifications/initialized"
+                        )
+                    )
+                )
+            )
+            await client_to_server_send.send(
+                SessionMessage(
+                    JSONRPCMessage(
+                        JSONRPCRequest(
+                            jsonrpc="2.0",
+                            id=2,
+                            method="tools/call",
+                            params={"name": "pending_events", "arguments": {}},
+                        )
+                    )
+                )
+            )
+            resp = (await server_to_client_read.receive()).message.root
+            self.assertEqual(
+                resp.result["structuredContent"], {"events": [], "dropped_events": 0}
+            )
+            await client_to_server_send.aclose()
+
+        self.assertFalse(ghark.store.state_file(self.state_dir, "s-rearm").exists())
+        self.assertIsNone(ghark.store.load_session(self.state_dir, "s-rearm"))
+
+    async def test_state_dir_isolates_state_json_and_pending_flag_from_xdg(
+        self,
+    ) -> None:
+        global_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(global_dir.cleanup)
+        cursor0 = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+        cursor1 = datetime.datetime(2026, 1, 1, 0, 5, tzinfo=datetime.UTC)
+        pr = ghark.models.PullRequestRef("owner", "repo", 1)
+        saved_watch = ghark.models.Baseline(_snapshot(), "c0", cursor0).watch(pr)
+        ghark.store.save_session(
+            self.state_dir, "s-iso", (saved_watch,), frozenset({"reviewer"})
+        )
+
+        polled = anyio.Event()
+
+        class ReviewGitHub(_SingleObservationGitHub):
+            async def observation(
+                self, watch: ghark.models.WatchState
+            ) -> ghark.models.PollResult:
+                entries = (
+                    (
+                        ghark.models.TimelineEntry(
+                            ghark.models.ActivityKind.COMMENT,
+                            actor="reviewer",
+                            body="Fix it.",
+                        ),
+                    )
+                    if watch.timeline_cursor == "c0"
+                    else ()
+                )
+                polled.set()
+                return ghark.models.PollResult(_snapshot(), "c1", cursor1, entries, ())
+
+        state = ghark.session.SessionState()
+        with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": global_dir.name}):
+            server = ghark.server.create_server(
+                state=state,
+                github=ReviewGitHub(),  # type: ignore[arg-type]
+                channel=ghark.channel.ClaudeChannel(),
+                settings=ghark.config.Settings(
+                    github_token="test-token",
+                    poll_interval=3600,
+                    batch_window=0,
+                    discover=False,
+                ),
+                claude_session="s-iso",
+                state_dir=self.state_dir,
+            )
+            flag_in_state_dir = ghark.wake.pending_flag(
+                "s-iso", state_dir=self.state_dir
+            )
+            async with server.lifespan(server):
+                with anyio.fail_after(5):
+                    await polled.wait()
+                while not flag_in_state_dir.exists():
+                    await anyio.sleep(0.005)
+
+            self.assertTrue(flag_in_state_dir.exists())
+            self.assertFalse(
+                (pathlib.Path(global_dir.name) / "ghark" / "s-iso.pending").exists()
+            )
+            ghark.server._pending_events(state, "s-iso", state_dir=self.state_dir)
+            self.assertFalse(flag_in_state_dir.exists())
+            saved = ghark.store.load_session(self.state_dir, "s-iso")
+            assert saved is not None
+            self.assertEqual(saved.watches[0].timeline_cursor, "c1")
+
+    async def test_invalid_claude_session_warns_and_serves_safely(self) -> None:
+        state = ghark.session.SessionState()
+        with self.assertLogs("ghark", "WARNING") as logs:
+            server = ghark.server.create_server(
+                state=state,
+                github=_QuietGitHub(),  # type: ignore[arg-type]
+                channel=ghark.channel.ClaudeChannel(),
+                settings=ghark.config.Settings(
+                    github_token="test-token", poll_interval=3600, discover=False
+                ),
+                claude_session="../bad",
+                state_dir=self.state_dir,
+            )
+        self.assertTrue(any("../bad" in line for line in logs.output), logs.output)
+        async with server.lifespan(server):
+            result = await server.request_handlers[ListToolsRequest](ListToolsRequest())
+        self.assertEqual(len(result.root.tools), 4)
+        self.assertEqual(list(self.state_dir.iterdir()), [])
+
+    async def test_discover_persists_watches_and_restart_restores_without_rediscovery(
+        self,
+    ) -> None:
+        repo_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(repo_tmp.cleanup)
+        repo = pathlib.Path(repo_tmp.name)
+        _git(repo, "init", "--quiet", "--initial-branch=feature-a")
+        _git(repo, "commit", "--quiet", "--allow-empty", "-m", "init")
+        _git(repo, "remote", "add", "origin", "git@github.com:owner/repo.git")
+
+        github = await _mock_client(
+            _discovery_responder([("owner", "repo", 1, "feature-a")])
+        )
+        self.addAsyncCleanup(github.close)
+        state = ghark.session.SessionState()
+
+        await ghark.server._discover(
+            repo,
+            state,
+            github,
+            claude_session="s-disc",
+            state_dir=self.state_dir,
+        )
+        saved = ghark.store.load_session(self.state_dir, "s-disc")
+        assert saved is not None
+        self.assertEqual([str(w.pr) for w in saved.watches], ["owner/repo#1"])
+
+        restarted = ghark.session.SessionState()
+        with unittest.mock.patch(
+            "ghark.server.owned_pull_requests",
+            side_effect=AssertionError("git discovery should not run on restart"),
+        ) as discover_mock:
+            server = ghark.server.create_server(
+                state=restarted,
+                github=_QuietGitHub(),  # type: ignore[arg-type]
+                channel=ghark.channel.ClaudeChannel(),
+                settings=ghark.config.Settings(
+                    github_token="test-token",
+                    poll_interval=3600,
+                    discover=True,
+                    project_dir=repo,
+                ),
+                claude_session="s-disc",
+                state_dir=self.state_dir,
+            )
+            async with server.lifespan(server):
+                await anyio.sleep(0.01)
+        discover_mock.assert_not_called()
+        self.assertEqual(
+            [str(w.pr) for w in restarted.subscriptions()], ["owner/repo#1"]
+        )
+
     def test_wake_lease_reports_ownership(self) -> None:
         with unittest.mock.patch.dict(
             os.environ, {"XDG_STATE_HOME": str(self.state_dir)}
@@ -4860,6 +5438,15 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertLogs("ghark", "WARNING"):
                     with ghark.server._wake_lease("s-lease") as second_held:
                         self.assertFalse(second_held)
+            with (
+                unittest.mock.patch(
+                    "ghark.server.server_lease", side_effect=OSError("no perms")
+                ),
+                self.assertLogs("ghark", "ERROR") as logs,
+            ):
+                with ghark.server._wake_lease("s-err") as err_held:
+                    self.assertFalse(err_held)
+            self.assertIn("s-err", logs.output[0])
 
     async def test_serve_disables_flag_and_state_dir_when_lease_not_held(self) -> None:
         for lease_held, expected_session, expected_state_dir in (

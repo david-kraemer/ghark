@@ -3,6 +3,7 @@
 import dataclasses
 import logging
 import math
+import pathlib
 import random
 from collections.abc import Sequence
 
@@ -64,10 +65,11 @@ class PullRequestPoller:
     interval: float
     batch_window: float
     max_backoff: float = 300.0
+    state_dir: pathlib.Path | None = None
     _consecutive_failures: int = dataclasses.field(default=0, init=False, repr=False)
 
     async def run(self) -> None:
-        delay = self.interval
+        delay = 0.0 if self.state.subscriptions() else self.interval
         while True:
             await anyio.sleep(delay)
             delay = await self.poll()
@@ -124,6 +126,22 @@ class PullRequestPoller:
                     had_rate_limit = True
                 if exc.transient:
                     transient_failures += 1
+
+        if not self.state.reviewers and hasattr(self.github, "viewer_login"):
+            try:
+                login = await self.github.viewer_login()
+            except Exception as exc:
+                logger.exception("Could not resolve default reviewer before polling")
+                record_failure(exc)
+                return _PollOutcome(
+                    (),
+                    (),
+                    succeeded=0,
+                    transient_failures=transient_failures,
+                    retry_after=retry_after,
+                    had_rate_limit=had_rate_limit,
+                )
+            self.state.set_default_reviewers(frozenset({login.lower()}))
 
         try:
             results = await self.github.observations(targets)
@@ -255,7 +273,13 @@ class PullRequestPoller:
         if not (requests or merged or closed):
             return
         try:
-            raise_flag(self.claude_session, requests, merged=merged, closed=closed)
+            raise_flag(
+                self.claude_session,
+                requests,
+                merged=merged,
+                closed=closed,
+                state_dir=self.state_dir,
+            )
         except OSError:
             logger.exception(
                 "Could not raise the wake flag for %s", self.claude_session
