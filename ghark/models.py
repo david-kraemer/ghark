@@ -31,6 +31,7 @@ __all__ = [
     "WatchState",
     "bound_body",
     "bound_diff_hunk",
+    "has_agent_signature",
 ]
 
 
@@ -295,7 +296,7 @@ class ActivityEvent:
                 self.kind is ActivityKind.REVIEW
                 and self.raw_summary in _NON_ACTIONABLE_REVIEWS
             )
-            and not _has_trailing_signature(self.raw_summary)
+            and not has_agent_signature(self.raw_summary)
         )
         return dataclasses.replace(
             self,
@@ -487,9 +488,28 @@ class WatchState:
         return (event.for_reviewers(reviewers) for event in entries)
 
     def after_poll(self, result: PollResult) -> Self:
+        snapshot = result.snapshot
+        preserved: dict[str, Any] = {}
+        if (
+            snapshot.checks is CheckState.UNKNOWN
+            and self.snapshot.checks is not CheckState.UNKNOWN
+        ):
+            preserved["checks"] = self.snapshot.checks
+            if snapshot.head_oid == self.snapshot.head_oid:
+                preserved["failed_checks"] = self.snapshot.failed_checks
+        if (
+            snapshot.mergeable is Mergeability.UNKNOWN
+            and snapshot.merge_state is MergeState.UNKNOWN
+            and (self.snapshot.mergeable, self.snapshot.merge_state)
+            != (Mergeability.UNKNOWN, MergeState.UNKNOWN)
+        ):
+            preserved["mergeable"] = self.snapshot.mergeable
+            preserved["merge_state"] = self.snapshot.merge_state
+        if preserved:
+            snapshot = dataclasses.replace(snapshot, **preserved)
         return dataclasses.replace(
             self,
-            snapshot=result.snapshot,
+            snapshot=snapshot,
             timeline_cursor=result.timeline_cursor,
             review_cursor=result.review_cursor,
             seen_comment_ids=self.seen_comment_ids.union(
@@ -611,7 +631,7 @@ def bound_diff_hunk(hunk: str, *, max_lines: int = 20, max_chars: int = 2_000) -
     return bounded
 
 
-def _has_trailing_signature(text: str) -> bool:
+def has_agent_signature(text: str) -> bool:
     """Whether ``CLAUDE_SIGNATURE`` is on the last non-empty, non-quoted line."""
     for line in reversed(text.splitlines()):
         stripped = line.strip()

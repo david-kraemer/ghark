@@ -513,6 +513,29 @@ class DomainRecordTests(unittest.TestCase):
                 self.assertEqual(event.body, "")
                 self.assertEqual(set(event.as_dict()), base_keys)
 
+    def test_has_agent_signature(self) -> None:
+        sig = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+        for signed in (
+            f"Fixed.\n\n{sig}",
+            f"Fixed.\n\n{sig.upper()}",
+            f"Fixed.\n\n{sig}\n\n   \n",
+            f"Fixed.\n\n{sig}\n> trailing quote\n",
+            f"> {sig}\n\nFixed.\n\n{sig}",
+        ):
+            with self.subTest(signed=signed):
+                self.assertTrue(ghark.models.has_agent_signature(signed))
+
+        for unsigned in (
+            "",
+            "   \n\t\n",
+            "Fixed.",
+            f"> {sig}",
+            f"> {sig}\n\nFixed.",
+            f"Fixed.\n\n{sig}\n\nOne more unsigned line.",
+        ):
+            with self.subTest(unsigned=unsigned):
+                self.assertFalse(ghark.models.has_agent_signature(unsigned))
+
 
 class SessionStateTests(unittest.TestCase):
     def test_record_and_flush_activity(self) -> None:
@@ -634,6 +657,137 @@ class SessionStateTests(unittest.TestCase):
         events = state.record_poll(watch, result)
 
         self.assertEqual([event.summary for event in events], ["Drafted."])
+
+    def test_transient_unknown_mergeability_preserves_last_known_state(self) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        clean = _snapshot()
+        unknown = dataclasses.replace(
+            clean,
+            mergeable=ghark.models.Mergeability.UNKNOWN,
+            merge_state=ghark.models.MergeState.UNKNOWN,
+        )
+        conflicting = dataclasses.replace(
+            clean,
+            mergeable=ghark.models.Mergeability.CONFLICTING,
+            merge_state=ghark.models.MergeState.DIRTY,
+        )
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        state = ghark.session.SessionState()
+        state.subscribe(pr, ghark.models.Baseline(clean, None, cursor))
+
+        def poll(
+            seconds: int, snapshot: ghark.models.PullRequestSnapshot
+        ) -> tuple[ghark.models.ActivityEvent, ...]:
+            watch = state.watch(pr)
+            assert watch is not None
+            return state.record_poll(
+                watch,
+                ghark.models.PollResult(
+                    snapshot=snapshot,
+                    timeline_cursor=None,
+                    review_cursor=cursor + datetime.timedelta(seconds=seconds),
+                    timeline_entries=(),
+                    review_comments=(),
+                ),
+            )
+
+        # (MERGEABLE, CLEAN) -> (UNKNOWN, UNKNOWN) -> (MERGEABLE, CLEAN) emits nothing.
+        self.assertEqual(poll(30, unknown), ())
+        watch = state.watch(pr)
+        assert watch is not None
+        self.assertEqual(watch.snapshot.mergeable, ghark.models.Mergeability.MERGEABLE)
+        self.assertEqual(watch.snapshot.merge_state, ghark.models.MergeState.CLEAN)
+        self.assertEqual(poll(60, clean), ())
+
+        # (MERGEABLE, CLEAN) -> (UNKNOWN, UNKNOWN) -> (CONFLICTING, DIRTY) emits once.
+        self.assertEqual(poll(90, unknown), ())
+        events = poll(120, conflicting)
+        self.assertEqual(
+            [(event.kind, event.summary) for event in events],
+            [
+                (
+                    ghark.models.ActivityKind.MERGEABILITY,
+                    "Merge state: CONFLICTING, DIRTY",
+                )
+            ],
+        )
+
+    def test_transient_unknown_checks_preserves_last_known_state(self) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        passing = _snapshot()
+        unknown = dataclasses.replace(passing, checks=ghark.models.CheckState.UNKNOWN)
+        failures = (
+            ghark.models.CheckFailure(
+                "unit-tests", "FAILURE", "https://github.com/owner/repo/actions/runs/1"
+            ),
+        )
+        failing = dataclasses.replace(
+            passing,
+            checks=ghark.models.CheckState.FAILURE,
+            failed_checks=failures,
+        )
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        state = ghark.session.SessionState()
+        state.subscribe(pr, ghark.models.Baseline(passing, None, cursor))
+
+        def poll(
+            seconds: int,
+            snapshot: ghark.models.PullRequestSnapshot,
+            timeline: tuple[ghark.models.TimelineEntry, ...] = (),
+        ) -> tuple[ghark.models.ActivityEvent, ...]:
+            watch = state.watch(pr)
+            assert watch is not None
+            return state.record_poll(
+                watch,
+                ghark.models.PollResult(
+                    snapshot=snapshot,
+                    timeline_cursor=None,
+                    review_cursor=cursor + datetime.timedelta(seconds=seconds),
+                    timeline_entries=timeline,
+                    review_comments=(),
+                ),
+            )
+
+        # SUCCESS -> UNKNOWN -> SUCCESS emits zero CHECKS events.
+        self.assertEqual(poll(30, unknown), ())
+        watch = state.watch(pr)
+        assert watch is not None
+        self.assertEqual(watch.snapshot.checks, ghark.models.CheckState.SUCCESS)
+        self.assertEqual(poll(60, passing), ())
+
+        # SUCCESS -> UNKNOWN -> FAILURE emits Checks: SUCCESS -> FAILURE with details.
+        self.assertEqual(poll(90, unknown), ())
+        events = poll(120, failing)
+        self.assertEqual(
+            [(event.kind, event.summary, event.failed_checks) for event in events],
+            [(ghark.models.ActivityKind.CHECKS, "Checks: SUCCESS → FAILURE", failures)],
+        )
+
+        # Same head_oid preserves failed_checks across UNKNOWN;
+        # a new head_oid clears them.
+        self.assertEqual(poll(150, unknown), ())
+        watch = state.watch(pr)
+        assert watch is not None
+        self.assertEqual(watch.snapshot.checks, ghark.models.CheckState.FAILURE)
+        self.assertEqual(watch.snapshot.failed_checks, failures)
+
+        new_head_unknown = dataclasses.replace(unknown, head_oid="new-head-oid")
+        self.assertEqual(
+            poll(
+                180,
+                new_head_unknown,
+                timeline=(
+                    ghark.models.TimelineEntry(
+                        ghark.models.ActivityKind.COMMIT, "New commit", "alice"
+                    ),
+                ),
+            )[0].kind,
+            ghark.models.ActivityKind.COMMIT,
+        )
+        watch = state.watch(pr)
+        assert watch is not None
+        self.assertEqual(watch.snapshot.checks, ghark.models.CheckState.FAILURE)
+        self.assertEqual(watch.snapshot.failed_checks, ())
 
 
 class GitHubProjectionTests(unittest.TestCase):

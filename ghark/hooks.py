@@ -11,7 +11,7 @@ import shlex
 import sys
 from typing import Any
 
-from .models import CLAUDE_SIGNATURE
+from .models import CLAUDE_SIGNATURE, has_agent_signature
 
 __all__ = ["signature_hook", "subscribe_context", "subscribe_hook", "unsigned_comment"]
 
@@ -96,6 +96,10 @@ _EXPANSION = re.compile(r"\$[({\w@*#?!-]|`")
 _HEREDOC = re.compile(
     r"\$\(\s*cat\s*<<-?\s*(?P<q>['\"]?)(?P<tag>\w+)(?P=q)[ \t]*\n"
     r"(?P<text>.*)\n[ \t]*(?P=tag)\s*\)",
+    re.DOTALL,
+)
+_STDIN_HEREDOC = re.compile(
+    r"<<-?\s*(['\"])(?P<tag>\w+)\1[ \t]*\n(?P<text>.*?)\n[ \t]*(?P=tag)[ \t]*(?=\n|$)",
     re.DOTALL,
 )
 _COMMENT_ENDPOINT = re.compile(r"/(?:comments|reviews|replies)$|/reviews/\d+/events$")
@@ -242,13 +246,21 @@ def _api_bodies(args: list[str]) -> list[_Body]:
 
 def _graphql_bodies(fields: list[tuple[str, str]], inputs: list[str]) -> list[_Body]:
     """Treat a comment mutation's fields as one body: signed if any field is."""
-    texts = [field.partition("=")[2] for _, field in fields]
+    pairs = [
+        (key, value) for _, field in fields for key, _, value in (field.partition("="),)
+    ]
+    texts = [value for _, value in pairs]
     if inputs or any(text.startswith("@") for text in texts):
         return []  # Query or variables in a file; rare enough to allow.
     if not any(_GRAPHQL_COMMENT.search(text) for text in texts):
         return []
     if not any("body" in text for text in texts):
         return []  # A bare approval carries no comment text.
+    if any(
+        key == "query" and CLAUDE_SIGNATURE.lower() in value.lower()
+        for key, value in pairs
+    ):
+        return []  # Inline signature literal inside GraphQL query; fail open.
     return [("graphql", "\x00".join(texts))]
 
 
@@ -257,33 +269,40 @@ def _is_unsigned(body: str, source: str, command: str, cwd: str) -> bool:
     if source.startswith(("file ", "--input ", "field-file ")):
         return _is_unsigned_file(body, source, command, cwd)
     if source == "graphql":
-        texts = body.split("\x00")
-        if any(_has_signature(text) for text in texts):
+        resolved = [_literal_text(text, command) for text in body.split("\x00")]
+        if any(text is None for text in resolved):
             return False
-        return all(_literal_text(text, command) is not None for text in texts)
+        return not any(
+            has_agent_signature(text) for text in resolved if text is not None
+        )
     text = _literal_text(body, command)
-    return text is not None and not _has_signature(text)
+    return text is not None and not has_agent_signature(text)
 
 
 def _is_unsigned_file(path: str, source: str, command: str, cwd: str) -> bool:
     if path == "-":
-        # Stdin: only a quoted heredoc in the command is readable, and then
-        # the signature, if present, is somewhere in the command text.
-        return bool(re.search(r"<<-?\s*['\"]", command)) and not _has_signature(command)
-    if command.count(path) > 1:
-        return False  # The command itself writes or copies this file first.
-    try:
-        with open(os.path.join(cwd, os.path.expanduser(path)), encoding="utf-8") as f:
-            text = f.read()
-    except (OSError, UnicodeDecodeError):
-        return False
+        # Stdin: only a complete quoted heredoc in the command is readable.
+        heredoc = _STDIN_HEREDOC.search(command)
+        if heredoc is None:
+            return False
+        text = heredoc["text"]
+    else:
+        if command.count(path) > 1:
+            return False  # The command itself writes or copies this file first.
+        try:
+            with open(
+                os.path.join(cwd, os.path.expanduser(path)), encoding="utf-8"
+            ) as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError):
+            return False
     if source.startswith("--input "):
         try:
             bodies = list(_json_bodies(json.loads(text)))
         except ValueError:
             return False
-        return any(not _has_signature(body) for body in bodies)
-    return not _has_signature(text)
+        return any(not has_agent_signature(body) for body in bodies)
+    return not has_agent_signature(text)
 
 
 def _json_bodies(value: Any) -> Any:
@@ -316,10 +335,6 @@ def _literal_text(value: str, command: str) -> str | None:
             return heredoc["text"]
         value = heredoc["text"]
     return None if _EXPANSION.search(value) else value
-
-
-def _has_signature(text: str) -> bool:
-    return CLAUDE_SIGNATURE.lower() in text.lower()
 
 
 # --- PostToolUse: subscribe to the PRs Claude opens ---------------------------

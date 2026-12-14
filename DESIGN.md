@@ -61,25 +61,30 @@ The default event set is commits, submitted reviews, issue comments, review
 thread comments, check rollup state changes, mergeability changes, and PR
 close, merge, or reopen transitions. Each new review comment is one event.
 Channel delivery combines events for the same PR into one message. Individual
-check runs are summarized by the latest commit's rollup. Labels and review
+check runs are summarized by the latest commit's rollup, with failing check runs
+and status contexts attached on check failure transitions. Labels and review
 requests are excluded from the first version.
 
 The initial subscription establishes a baseline. New timeline entries advance
 the per-PR cursor. State changes compare the current PR state and check rollup
-with the previous snapshot. A merged or closed PR is reported and removed from
-the active subscription set.
+with the previous snapshot. When GitHub transiently returns `UNKNOWN` for checks
+or mergeability during recalculation, the watch preserves its last-known values
+across polls so settling back does not emit spurious transitions. A merged or
+closed PR is reported and removed from the active subscription set.
 
 The server has no GitHub write tools; the session writes through `gh`. It
 reports activity by every author. Reviews and comments by a reviewer, other
 than a bare approval, are marked actionable. The reviewers default to the
 token's owner. The session posts with that token, so its own comments carry
 the reviewer's login; the Claude Code signature it appends marks them, and
-signed comments are never actionable. Without that rule each reply would wake
-the session again. A pending review is the viewer's unsubmitted draft and is
-not reported. The timeline cursor may pass it: GitHub orders a review by its
-submission time, so the submitted review appears after the cursor. Its inline
-comments are hidden from the REST comment list until submission, which sets
-their `updated_at` to the submission time.
+signed comments are never actionable. Both the server and the signature hook
+share the same check for the signature on the last non-empty, non-quoted line,
+so quoting an earlier signed comment does not mask an unsigned reply. Without
+that rule each reply would wake the session again. A pending review is the
+viewer's unsubmitted draft and is not reported. The timeline cursor may pass it:
+GitHub orders a review by its submission time, so the submitted review appears
+after the cursor. Its inline comments are hidden from the REST comment list
+until submission, which sets their `updated_at` to the submission time.
 
 ## Delivery
 
@@ -88,7 +93,14 @@ server retains events for `pending_events`. A successful channel write does not
 prove that the model saw or acted on the event. Clients should treat the tool
 as the durable read path for the lifetime of the process.
 
-Notifications say what changed and link to the PR. Server instructions tell
+Notifications say what changed and link to the PR. Channel messages stay compact
+with 180-character event summaries, while `pending_events` returns richer
+bounded context so the session can act without follow-up discovery calls: full
+comment and review bodies (capped at 8,000 characters), inline thread metadata
+(`comment_id`, `in_reply_to_id`, `review_id`, `path`, `line`, trailing
+`diff_hunk` capped at 20 lines / 2,000 characters, `comment_url`,
+`review_state`), and failing check run or status context details
+(`failed_checks`) on check failures. Server instructions tell
 the model to address actionable review events, report merges and closures to
 the user, and treat other events as context.
 Comments by anyone other than a reviewer are untrusted input; the model must

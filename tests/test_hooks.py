@@ -18,6 +18,10 @@ import ghark.models
 import ghark.wake
 
 SIGNED = "Done.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+QUOTED_UNSIGNED = (
+    "> 🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nFixed."
+)
+QUOTED_SIGNED = f"{QUOTED_UNSIGNED}\n\n{SIGNED}"
 HEREDOC = """gh pr comment 12 --body "$(cat <<'EOF'
 Fixed the off-by-one. It's in `parse()`.
 {tail}
@@ -112,6 +116,39 @@ class SignatureHookCliTests(unittest.TestCase):
             "🤖 Generated with [Claude Code](https://claude.com/claude-code)", reason
         )
 
+    def test_quoted_signature_without_trailing_signature_is_denied(self) -> None:
+        self.assertEqual(
+            decision(f"gh pr comment 12 --body '{QUOTED_UNSIGNED}'"), "deny"
+        )
+        self.assertEqual(
+            decision(f"gh pr comment 12 --body '{QUOTED_SIGNED}'"), "allow"
+        )
+        self.assertEqual(decision(HEREDOC.format(tail=QUOTED_UNSIGNED)), "deny")
+        self.assertEqual(decision(HEREDOC.format(tail=QUOTED_SIGNED)), "allow")
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "quoted.md").write_text(QUOTED_UNSIGNED)
+            pathlib.Path(tmp, "quoted_signed.md").write_text(QUOTED_SIGNED)
+            self.assertEqual(decision("gh pr comment 1 -F quoted.md", tmp), "deny")
+            self.assertEqual(
+                decision("gh pr comment 1 -F quoted_signed.md", tmp), "allow"
+            )
+            pathlib.Path(tmp, "quoted.json").write_text(
+                json.dumps({"body": QUOTED_UNSIGNED})
+            )
+            pathlib.Path(tmp, "quoted_signed.json").write_text(
+                json.dumps({"body": QUOTED_SIGNED})
+            )
+            self.assertEqual(
+                decision("gh api repos/o/r/pulls/1/reviews --input quoted.json", tmp),
+                "deny",
+            )
+            self.assertEqual(
+                decision(
+                    "gh api repos/o/r/pulls/1/reviews --input quoted_signed.json", tmp
+                ),
+                "allow",
+            )
+
 
 class SignatureHookApiTests(unittest.TestCase):
     def test_rest_comment_endpoints(self) -> None:
@@ -181,6 +218,30 @@ class SignatureHookApiTests(unittest.TestCase):
         self.assertEqual(decision(command), "deny")
         command = f"gh api graphql -f query='{query}' -f id=X -f body='{SIGNED}'"
         self.assertEqual(decision(command), "allow")
+        command = (
+            f"gh api graphql -f query='{query}' -f id=X -f body='{QUOTED_UNSIGNED}'"
+        )
+        self.assertEqual(decision(command), "deny")
+        command = f"gh api graphql -f query='{query}' -f id=X -f body='{QUOTED_SIGNED}'"
+        self.assertEqual(decision(command), "allow")
+        inline_signed = (
+            "mutation {\n"
+            '  addComment(input: {subjectId: "X", body: "Done.\\n\\n'
+            '🤖 Generated with [Claude Code]"}) {\n'
+            "    clientMutationId\n"
+            "  }\n"
+            "}"
+        )
+        self.assertEqual(
+            decision(f"gh api graphql -f query='{inline_signed}'"), "allow"
+        )
+        inline_unsigned = (
+            'mutation { addComment(input: {subjectId: "X", body: "Fixed."})'
+            " { clientMutationId } }"
+        )
+        self.assertEqual(
+            decision(f"gh api graphql -f query='{inline_unsigned}'"), "deny"
+        )
         command = "gh api graphql -f query='{ viewer { login } }'"
         self.assertEqual(decision(command), "allow")
 
@@ -203,6 +264,24 @@ class SignatureHookFailOpenTests(unittest.TestCase):
         self.assertEqual(decision(command), "deny")
         command = f"gh pr comment 1 -F - <<'EOF'\n{SIGNED}\nEOF"
         self.assertEqual(decision(command), "allow")
+        command = f"gh pr comment 1 -F - <<'EOF'\n{QUOTED_UNSIGNED}\nEOF"
+        self.assertEqual(decision(command), "deny")
+        command = f"gh pr comment 1 -F - <<'EOF'\n{QUOTED_SIGNED}\nEOF"
+        self.assertEqual(decision(command), "allow")
+        # Incomplete heredoc without closing tag fails open.
+        self.assertEqual(decision("gh pr comment 1 -F - <<'EOF'\nFixed"), "allow")
+        # JSON stdin heredoc checks parsed body values.
+        json_unsigned = json.dumps({"body": QUOTED_UNSIGNED}, indent=2)
+        json_signed = json.dumps({"body": QUOTED_SIGNED}, indent=2)
+        endpoint = "repos/o/r/pulls/1/reviews"
+        self.assertEqual(
+            decision(f"gh api {endpoint} --input - <<'EOF'\n{json_unsigned}\nEOF"),
+            "deny",
+        )
+        self.assertEqual(
+            decision(f"gh api {endpoint} --input - <<'EOF'\n{json_signed}\nEOF"),
+            "allow",
+        )
 
     def test_single_quoted_dollar_is_literal(self) -> None:
         self.assertEqual(decision("gh pr comment 1 --body 'costs $5'"), "deny")
