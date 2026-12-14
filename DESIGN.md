@@ -33,10 +33,11 @@ session state. State transitions contain no `await`; one event loop serializes
 their mutations. A poll result is discarded if its watch was removed while the
 API request was in flight.
 
-`GitHubClient` owns the HTTP connection. `ClaudeChannel` owns the active MCP
-transport. These resource lifecycles are mutable by nature and stay separate
-from PR state. No memoization cache is needed. Seen review comment IDs last for
-the life of the watch. They cover the REST cursor overlap and edits to reported
+`GitHubClient` owns the HTTP connection and a bounded transport cache of REST
+review-comment ETags. `ClaudeChannel` owns the active MCP transport. These
+resource lifecycles are mutable by nature and stay separate from PR state. No
+domain memoization cache is needed. Seen review comment IDs last for the life
+of the watch. They cover the REST cursor overlap and edits to reported
 comments, so each comment is reported once. This is session correctness state,
 not a performance cache.
 
@@ -47,10 +48,10 @@ not a performance cache.
 3. A background task batches first-page timeline polls across watched PRs into
    chunked aliased GraphQL requests, falling back to per-PR queries for
    pagination or to isolate partial errors. When `updatedAt` has not advanced
-   and no `pending_review_ids` remain (submitted reviews are pruned via
-   `fullDatabaseId`), it skips the REST review-comment call; otherwise it sends
-   `If-None-Match` (`ETag`) so unchanged lists return `304 Not Modified` at
-   zero rate-limit cost.
+   (and is at least one second older than the server clock, with no new
+   timeline items), it skips the REST review-comment call; otherwise
+   `GitHubClient` sends a cached `If-None-Match` (`ETag`) when available so
+   unchanged lists return `304 Not Modified` at zero rate-limit cost.
 4. `PullRequestSnapshot` and `WatchState` convert new timeline items, review
    comments, and state changes to events without mutating either input.
 5. Events enter the in-memory queue. A short `batch_window` follow-up re-polls
@@ -248,8 +249,7 @@ empty list while discovery is still running.
   comments created before the subscription are filtered by creation time.
   The exception is a review pending at subscription: the baseline records its
   ID, and its comments are reported when it is submitted, although they were
-  created earlier; once submitted, `fullDatabaseId` prunes it from
-  `pending_review_ids`.
+  created earlier.
   Overlap and edits to reported comments are filtered by the seen IDs, which
   last for the life of the watch. Edits are not reported.
 - Idle polls batch first-page GraphQL queries in chunks and skip REST comment

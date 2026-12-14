@@ -2,6 +2,7 @@
 
 import dataclasses
 import logging
+import math
 import random
 from collections.abc import Sequence
 
@@ -31,31 +32,20 @@ class _PollOutcome:
     had_rate_limit: bool = False
 
 
-def _is_rate_limit_error(exc: Exception) -> bool:
-    if not isinstance(exc, GitHubError):
-        return False
-    if exc.retry_after is not None:
-        return True
-    if exc.transient:
-        detail = str(exc).lower()
-        if "rate limit" in detail or "429" in detail:
-            return True
-    return False
-
-
 def _max_retry_after(first: float | None, second: float | None) -> float | None:
-    if first is None:
-        return second
-    if second is None:
+    if second is None or not math.isfinite(second):
         return first
+    if first is None or not math.isfinite(first):
+        return second
     return max(first, second)
 
 
 def _combine_outcomes(first: _PollOutcome, second: _PollOutcome) -> _PollOutcome:
+    pass2_outage = second.succeeded == 0 and second.transient_failures > 0
     return _PollOutcome(
         events=first.events + second.events,
         active_prs=first.active_prs,
-        succeeded=first.succeeded + second.succeeded,
+        succeeded=0 if pass2_outage else first.succeeded + second.succeeded,
         transient_failures=first.transient_failures + second.transient_failures,
         retry_after=_max_retry_after(first.retry_after, second.retry_after),
         had_rate_limit=first.had_rate_limit or second.had_rate_limit,
@@ -89,7 +79,12 @@ class PullRequestPoller:
         """
         outcome = await self._poll_once()
         batch = list(outcome.events)
-        if batch and self.batch_window > 0 and not outcome.had_rate_limit:
+        if (
+            batch
+            and self.batch_window > 0
+            and not outcome.had_rate_limit
+            and outcome.retry_after is None
+        ):
             await anyio.sleep(self.batch_window)
             followup = tuple(
                 watch
@@ -125,69 +120,61 @@ class PullRequestPoller:
             nonlocal transient_failures, retry_after, had_rate_limit
             if isinstance(exc, GitHubError):
                 retry_after = _max_retry_after(retry_after, exc.retry_after)
-                if _is_rate_limit_error(exc):
+                if exc.rate_limited:
                     had_rate_limit = True
                 if exc.transient:
                     transient_failures += 1
 
-        if hasattr(self.github, "observations"):
-            try:
-                results = await self.github.observations(targets)
-            except Exception as exc:
-                logger.exception("Batch poll failed")
-                record_failure(exc)
-                return _PollOutcome(
-                    (),
-                    (),
-                    succeeded=0,
-                    transient_failures=transient_failures,
-                    retry_after=retry_after,
-                    had_rate_limit=had_rate_limit,
-                )
-            for watch in targets:
-                if watch.pr not in results:
-                    logger.warning("Batch poll omitted result for %s", watch.pr)
-                    continue
-                result = results[watch.pr]
-                if isinstance(result, Exception):
+        try:
+            results = await self.github.observations(targets)
+        except Exception as exc:
+            logger.exception("Batch poll failed")
+            record_failure(exc)
+            return _PollOutcome(
+                (),
+                (),
+                succeeded=0,
+                transient_failures=transient_failures,
+                retry_after=retry_after,
+                had_rate_limit=had_rate_limit,
+            )
+
+        shared_error_prs: dict[int, list[PullRequestRef]] = {}
+        for watch in targets:
+            result = results.get(watch.pr)
+            if isinstance(result, Exception):
+                shared_error_prs.setdefault(id(result), []).append(watch.pr)
+
+        seen_errors: set[int] = set()
+        for watch in targets:
+            if watch.pr not in results:
+                logger.warning("Batch poll omitted result for %s", watch.pr)
+                continue
+            result = results[watch.pr]
+            if isinstance(result, Exception):
+                error_id = id(result)
+                if error_id not in seen_errors:
+                    seen_errors.add(error_id)
+                    affected = ", ".join(str(pr) for pr in shared_error_prs[error_id])
                     logger.error(
                         "Poll failed for %s: %s",
-                        watch.pr,
+                        affected,
                         result,
                         exc_info=result,
                     )
-                    record_failure(result)
-                    continue
-                try:
-                    events = self.state.record_poll(watch, result)
-                except Exception:
-                    logger.exception("Poll failed for %s", watch.pr)
-                    continue
-                succeeded += 1
-                if events:
-                    batch.extend(events)
-                    if watch.pr not in seen_active:
-                        seen_active.add(watch.pr)
-                        active_prs.append(watch.pr)
-        else:
-            for watch in targets:
-                try:
-                    result = await self.github.observation(watch)
-                except Exception as exc:
-                    logger.exception("Poll failed for %s", watch.pr)
-                    record_failure(exc)
-                    continue
-                try:
-                    events = self.state.record_poll(watch, result)
-                except Exception:
-                    logger.exception("Poll failed for %s", watch.pr)
-                    continue
-                succeeded += 1
-                if events:
-                    batch.extend(events)
-                    if watch.pr not in seen_active:
-                        seen_active.add(watch.pr)
-                        active_prs.append(watch.pr)
+                record_failure(result)
+                continue
+            try:
+                events = self.state.record_poll(watch, result)
+            except Exception:
+                logger.exception("Poll failed for %s", watch.pr)
+                continue
+            succeeded += 1
+            if events:
+                batch.extend(events)
+                if watch.pr not in seen_active:
+                    seen_active.add(watch.pr)
+                    active_prs.append(watch.pr)
 
         return _PollOutcome(
             events=tuple(batch),
@@ -200,20 +187,28 @@ class PullRequestPoller:
 
     def _next_delay(self, outcome: _PollOutcome) -> float:
         scope = f" for session {self.claude_session}" if self.claude_session else ""
-        if outcome.retry_after is not None:
+        if outcome.retry_after is not None and math.isfinite(outcome.retry_after):
             self._consecutive_failures += 1
             capped = min(max(outcome.retry_after, 0.0), _MAX_RATE_LIMIT_SECONDS)
             base = max(self.interval, capped)
             jitter = random.uniform(0.0, min(5.0, base * 0.1))
             upper = max(self.interval, _MAX_RATE_LIMIT_SECONDS)
             delay = min(base + jitter, upper)
-            logger.warning(
-                "GitHub rate limit reached%s; backing off for %.1fs "
-                "(retry-after %.1fs)",
-                scope,
-                delay,
-                outcome.retry_after,
-            )
+            if outcome.had_rate_limit:
+                logger.warning(
+                    "GitHub rate limit reached%s; backing off for %.1fs "
+                    "(retry-after %.1fs)",
+                    scope,
+                    delay,
+                    outcome.retry_after,
+                )
+            else:
+                logger.warning(
+                    "GitHub requested backoff%s; waiting %.1fs (retry-after %.1fs)",
+                    scope,
+                    delay,
+                    outcome.retry_after,
+                )
             return delay
 
         if outcome.had_rate_limit or (

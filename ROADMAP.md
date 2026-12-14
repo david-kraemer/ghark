@@ -278,13 +278,12 @@ workloads, eliminate rate-limit hammering, and tighten waiter efficiency.
 1. **Zero-quota idle REST polling (`models.py`, `github.py`)**:
    - Include `updatedAt` in `_PULL_REQUEST_FIELDS` and `fullDatabaseId` on
      `PullRequestReview`/`IssueComment` in `_ACTIVITY_QUERY`; track
-     `updated_at` and `comments_etag` on `WatchState`, and prune submitted
-     reviews from `pending_review_ids` in `after_poll()` so idle REST skipping
-     is not permanently defeated.
+     `updated_at` on `WatchState` and keep a bounded REST ETag cache on
+     `GitHubClient` (transport layer, keeping `WatchState` transport-agnostic).
    - Skip the REST `/pulls/{n}/comments` call when `updatedAt` has not advanced
-     (and no `pending_review_ids` are outstanding), and send `If-None-Match`
-     when fetching REST comments so `304 Not Modified` costs 0 rate-limit
-     points.
+     (and is at least one second older than the server clock, with no new
+     timeline entries), and send `If-None-Match` when fetching REST comments so
+     `304 Not Modified` costs 0 rate-limit points.
 2. **Aliased GraphQL batching (`github.py`, `watcher.py`)**:
    - Batch first-page `_ACTIVITY_QUERY` polls across all active watches in a
      single aliased GraphQL request (`pr0`, `pr1`, ...), falling back to

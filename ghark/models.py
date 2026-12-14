@@ -490,7 +490,6 @@ class PollResult:
     review_comments: tuple[ReviewComment, ...]
     failed_checks: tuple[CheckFailure, ...] = ()
     updated_at: str = ""
-    comments_etag: str | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -505,7 +504,6 @@ class WatchState:
     #: subscription but are new to the session once the review is submitted.
     pending_review_ids: frozenset[int] = frozenset()
     updated_at: str = ""
-    comments_etag: str | None = None
 
     def __post_init__(self) -> None:
         times = (self.review_cursor, self.subscribed_at)
@@ -551,15 +549,6 @@ class WatchState:
         return (event.for_reviewers(reviewers) for event in entries)
 
     def after_poll(self, result: PollResult) -> Self:
-        submitted_review_ids = frozenset(
-            entry.database_id
-            for entry in result.timeline_entries
-            if entry.kind is ActivityKind.REVIEW and entry.database_id is not None
-        ).union(
-            comment.review_id
-            for comment in result.review_comments
-            if comment.review_id is not None
-        )
         return dataclasses.replace(
             self,
             snapshot=result.snapshot.reconcile_with(self.snapshot),
@@ -568,9 +557,7 @@ class WatchState:
             seen_comment_ids=self.seen_comment_ids.union(
                 comment.comment_id for comment in result.review_comments
             ),
-            pending_review_ids=self.pending_review_ids - submitted_review_ids,
             updated_at=result.updated_at or self.updated_at,
-            comments_etag=result.comments_etag,
         )
 
     def as_dict(self) -> dict[str, str]:

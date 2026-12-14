@@ -248,6 +248,13 @@ async def _discover(
     for pr in prs:
         try:
             await _subscribe(str(pr), state, github)
+        except GitHubError as exc:
+            if exc.rate_limited:
+                logger.warning(
+                    "Discovery stopped at %s due to GitHub rate limit: %s", pr, exc
+                )
+                break
+            logger.exception("Discovery could not subscribe to %s", pr)
         except Exception:
             logger.exception("Discovery could not subscribe to %s", pr)
     subscribed = ", ".join(str(watch.pr) for watch in state.subscriptions())

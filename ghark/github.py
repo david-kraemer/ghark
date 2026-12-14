@@ -9,7 +9,6 @@ import math
 import os
 import pathlib
 import subprocess
-import time
 from collections.abc import Sequence
 from typing import Any, TypeVar
 
@@ -54,10 +53,12 @@ class GitHubError(RuntimeError):
         *,
         retry_after: float | None = None,
         transient: bool = False,
+        rate_limited: bool = False,
     ) -> None:
         super().__init__(message)
         self.retry_after = retry_after
         self.transient = transient
+        self.rate_limited = rate_limited
 
 
 def github_token() -> str:
@@ -78,6 +79,9 @@ class GitHubClient:
 
     token: str = dataclasses.field(repr=False)
     _client: httpx.AsyncClient = dataclasses.field(init=False, repr=False)
+    _comment_etags: dict[tuple[PullRequestRef, str], str] = dataclasses.field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         self._client = httpx.AsyncClient(
@@ -108,10 +112,13 @@ class GitHubClient:
             authored.extend(
                 _authored_pull_request(node) for node in connection["nodes"] if node
             )
-            page_info = connection["pageInfo"]
-            if not page_info["hasNextPage"]:
+            page_info = _dict(connection, "pageInfo")
+            if not page_info.get("hasNextPage"):
                 return tuple(authored)
-            variables["after"] = page_info["endCursor"]
+            next_cursor = _str(page_info, "endCursor") or None
+            if next_cursor is None or next_cursor == variables["after"]:
+                raise GitHubError("GitHub pagination cursor did not advance.")
+            variables["after"] = next_cursor
 
     async def baseline(self, pr: PullRequestRef) -> Baseline:
         """Read the initial snapshot and timeline cursor for a subscription."""
@@ -155,10 +162,10 @@ class GitHubClient:
         results: dict[PullRequestRef, PollResult | Exception] = {}
         for start in range(0, len(watches), _BATCH_QUERY_SIZE):
             chunk = watches[start : start + _BATCH_QUERY_SIZE]
-            rate_error = await self._observe_chunk(chunk, results)
-            if rate_error is not None:
+            abort_error = await self._observe_chunk(chunk, results)
+            if abort_error is not None:
                 for watch in watches[start + _BATCH_QUERY_SIZE :]:
-                    results[watch.pr] = rate_error
+                    results[watch.pr] = abort_error
                 break
         return results
 
@@ -176,11 +183,7 @@ class GitHubClient:
             for watch in chunk:
                 results[watch.pr] = exc
             if isinstance(exc, GitHubError) and (
-                exc.retry_after is not None
-                or (
-                    exc.transient
-                    and ("429" in str(exc) or "rate limit" in str(exc).lower())
-                )
+                exc.rate_limited or exc.retry_after is not None or exc.transient
             ):
                 return exc
             return None
@@ -193,6 +196,7 @@ class GitHubClient:
                 detail or "GraphQL rate limit exceeded",
                 retry_after=rate_limit_retry,
                 transient=True,
+                rate_limited=True,
             )
             for watch in chunk:
                 results[watch.pr] = rate_error
@@ -228,11 +232,17 @@ class GitHubClient:
                 logger.warning(
                     "Batch GraphQL poll returned no data; falling back to per-PR polls"
                 )
-            for watch in chunk:
+            for i, watch in enumerate(chunk):
                 try:
                     results[watch.pr] = await self.observation(watch)
                 except Exception as exc:
                     results[watch.pr] = exc
+                    if isinstance(exc, GitHubError) and (
+                        exc.rate_limited or exc.retry_after is not None
+                    ):
+                        for remaining_watch in chunk[i + 1 :]:
+                            results[remaining_watch.pr] = exc
+                        return exc
             return None
 
         if untargeted_errors:
@@ -261,6 +271,12 @@ class GitHubClient:
                 )
             except Exception as exc:
                 results[watch.pr] = exc
+                if isinstance(exc, GitHubError) and (
+                    exc.rate_limited or exc.retry_after is not None
+                ):
+                    for remaining_watch in chunk[i + 1 :]:
+                        results[remaining_watch.pr] = exc
+                    return exc
         return None
 
     async def _finish_observation(
@@ -273,22 +289,26 @@ class GitHubClient:
         connection = _dict(record, "timelineItems")
         nodes: list[Any] = list(connection.get("nodes") or ())
         page_info = _dict(connection, "pageInfo")
-        cursor = _str(page_info, "endCursor") or watch.timeline_cursor
+        cursor = watch.timeline_cursor
+        next_cursor = _str(page_info, "endCursor") or None
 
         if page_info.get("hasNextPage"):
             variables: dict[str, Any] = _graphql_variables(watch.pr)
             while page_info.get("hasNextPage"):
-                if cursor is None:
+                if next_cursor is None or next_cursor == cursor:
                     raise GitHubError(
-                        "GitHub returned a timeline page without a cursor."
+                        "GitHub timeline pagination cursor did not advance."
                     )
+                cursor = next_cursor
                 variables["after"] = cursor
                 data = await self._graphql(_ACTIVITY_QUERY, variables)
                 record = _pr_from_data(data, watch.pr)
                 connection = _dict(record, "timelineItems")
                 nodes.extend(connection.get("nodes") or ())
                 page_info = _dict(connection, "pageInfo")
-                cursor = _str(page_info, "endCursor") or cursor
+                next_cursor = _str(page_info, "endCursor") or None
+
+        cursor = next_cursor or cursor
 
         snapshot = _snapshot(record)
         updated_at = _str(record, "updatedAt")
@@ -300,38 +320,28 @@ class GitHubClient:
         ):
             failed_checks = await self._failed_checks_for(watch.pr)
 
+        updated_at_dt = _parse_iso_utc(updated_at)
         idle = (
             bool(watch.updated_at)
             and updated_at == watch.updated_at
-            and not watch.pending_review_ids
             and not timeline_entries
+            and updated_at_dt is not None
+            and (server_now - updated_at_dt) >= datetime.timedelta(seconds=1)
         )
         if idle:
             comments: tuple[ReviewComment, ...] = ()
             review_cursor = watch.review_cursor
-            comments_etag = watch.comments_etag
         else:
-            records, response_etag, not_modified = await self._review_comment_records(
+            records, not_modified, etag_cached = await self._review_comment_records(
                 watch.pr,
                 watch.review_cursor - datetime.timedelta(seconds=1),
-                etag=watch.comments_etag,
             )
-            if not_modified:
+            if not_modified or (not records and etag_cached):
                 comments = ()
                 review_cursor = watch.review_cursor
-                comments_etag = response_etag
-            elif records:
-                comments = _review_comments(records, pr=watch.pr)
-                review_cursor = poll_started
-                comments_etag = None
-            elif response_etag:
-                comments = ()
-                review_cursor = watch.review_cursor
-                comments_etag = response_etag
             else:
-                comments = ()
+                comments = _review_comments(records, pr=watch.pr) if records else ()
                 review_cursor = poll_started
-                comments_etag = None
 
         return PollResult(
             snapshot=snapshot,
@@ -341,7 +351,6 @@ class GitHubClient:
             review_comments=comments,
             failed_checks=failed_checks,
             updated_at=updated_at,
-            comments_etag=comments_etag,
         )
 
     async def _failed_checks_for(self, pr: PullRequestRef) -> tuple[CheckFailure, ...]:
@@ -350,6 +359,8 @@ class GitHubClient:
             data = await self._graphql(_FAILED_CHECKS_QUERY, _graphql_variables(pr))
             record = _pr_from_data(data, pr)
         except GitHubError as exc:
+            if exc.rate_limited or exc.retry_after is not None:
+                raise
             logger.warning("Could not fetch failed checks for %s: %s", pr, exc)
             return ()
         return _failed_checks(_latest_rollup(record))
@@ -374,7 +385,15 @@ class GitHubClient:
             raise GitHubError(f"GitHub request failed: {exc}") from exc
         if not isinstance(result, dict):
             raise GitHubError("GitHub returned an invalid GraphQL response.")
-        return result, _response_time(response), _retry_after_seconds(response)
+        server_now = _response_time(response)
+        rate_limit_retry: float | None = None
+        if raw_errors := result.get("errors"):
+            error_list = raw_errors if isinstance(raw_errors, list) else [raw_errors]
+            if _has_rate_limit_error(error_list):
+                rate_limit_retry = _retry_after_seconds(
+                    response, now=server_now.timestamp(), force_reset=True
+                )
+        return result, server_now, rate_limit_retry
 
     async def _graphql_with_time(
         self, query: str, variables: dict[str, Any]
@@ -385,7 +404,7 @@ class GitHubClient:
         if errors := result.get("errors"):
             error_list = errors if isinstance(errors, list) else [errors]
             detail = "; ".join(
-                error.get("message", "GraphQL error")
+                _str(error, "message", "GraphQL error")
                 for error in error_list
                 if isinstance(error, dict)
             )
@@ -394,6 +413,7 @@ class GitHubClient:
                     detail or "GraphQL rate limit exceeded",
                     retry_after=rate_limit_retry,
                     transient=True,
+                    rate_limited=True,
                 )
             raise GitHubError(detail or "GraphQL error")
         data = result.get("data")
@@ -421,17 +441,32 @@ class GitHubClient:
             errors = []
         return data, errors, server_now, rate_limit_retry
 
+    def _cache_comment_etag(self, key: tuple[PullRequestRef, str], etag: str) -> None:
+        self._comment_etags.pop(key, None)
+        self._comment_etags[key] = etag
+        while len(self._comment_etags) > _MAX_ETAG_CACHE:
+            self._comment_etags.pop(next(iter(self._comment_etags)))
+
+    def _evict_comment_etags(self, pr: PullRequestRef) -> None:
+        for key in [k for k in self._comment_etags if k[0] == pr]:
+            del self._comment_etags[key]
+
     async def _review_comment_records(
         self,
         pr: PullRequestRef,
         since: datetime.datetime,
-        *,
-        etag: str | None = None,
-    ) -> tuple[list[dict[str, Any]], str | None, bool]:
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
         """Read all review-thread comments newer than the supplied cursor."""
         url = f"{_REST_URL}/repos/{pr.owner}/{pr.repo}/pulls/{pr.number}/comments"
+        since_iso = (
+            since.astimezone(datetime.UTC)
+            .isoformat(timespec="seconds")
+            .replace("+00:00", "Z")
+        )
+        cache_key = (pr, since_iso)
+        etag = self._comment_etags.get(cache_key)
         params = {
-            "since": since.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "since": since_iso,
             "per_page": _REVIEW_COMMENT_PAGE_SIZE,
         }
         comments: list[dict[str, Any]] = []
@@ -444,7 +479,9 @@ class GitHubClient:
                     url, params=params | {"page": page}, headers=headers
                 )
                 if page == 1 and response.status_code == 304:
-                    return [], etag, True
+                    if refreshed := response.headers.get("ETag"):
+                        self._cache_comment_etag(cache_key, refreshed)
+                    return [], True, True
                 response.raise_for_status()
                 if page == 1:
                     page1_etag = response.headers.get("ETag") or None
@@ -453,7 +490,14 @@ class GitHubClient:
                     raise GitHubError("GitHub returned an invalid review comment list.")
                 comments.extend(records)
                 if len(records) < _REVIEW_COMMENT_PAGE_SIZE:
-                    return comments, page1_etag, False
+                    if comments:
+                        self._evict_comment_etags(pr)
+                        return comments, False, False
+                    if page1_etag:
+                        self._cache_comment_etag(cache_key, page1_etag)
+                        return [], False, True
+                    self._comment_etags.pop(cache_key, None)
+                    return [], False, False
                 page += 1
         except httpx.HTTPError as exc:
             raise _http_error(exc, "GitHub review comment request failed") from exc
@@ -512,6 +556,8 @@ _GRAPHQL_URL = "https://api.github.com/graphql"
 _REST_URL = "https://api.github.com"
 _REVIEW_COMMENT_PAGE_SIZE = 100
 _BATCH_QUERY_SIZE = 20
+_BATCH_TIMELINE_PAGE_SIZE = 20
+_MAX_ETAG_CACHE = 512
 
 _PULL_REQUEST_FIELDS = """
       url
@@ -569,10 +615,12 @@ query PullRequest($owner: String!, $name: String!, $number: Int!) {{
 }}
 """
 
-_TIMELINE_FIELDS = """
+
+def _timeline_fields(*, after: str = "$after", first: int = 100) -> str:
+    return f"""
       timelineItems(
-        first: 100
-        after: $after
+        first: {first}
+        after: {after}
         itemTypes: [
           PULL_REQUEST_COMMIT,
           PULL_REQUEST_REVIEW,
@@ -581,23 +629,24 @@ _TIMELINE_FIELDS = """
           REOPENED_EVENT,
           MERGED_EVENT
         ]
-      ) {
-        nodes {
+      ) {{
+        nodes {{
           __typename
-          ... on PullRequestCommit {
-            commit { messageHeadline author { name } }
-          }
-          ... on PullRequestReview {
-            fullDatabaseId state body url author { login }
-          }
-          ... on IssueComment { fullDatabaseId body url author { login } }
-          ... on ClosedEvent { actor { login } }
-          ... on ReopenedEvent { actor { login } }
-          ... on MergedEvent { actor { login } }
-        }
-        pageInfo { hasNextPage endCursor }
-      }
+          ... on PullRequestCommit {{
+            commit {{ messageHeadline author {{ name }} }}
+          }}
+          ... on PullRequestReview {{
+            fullDatabaseId state body url author {{ login }}
+          }}
+          ... on IssueComment {{ fullDatabaseId body url author {{ login }} }}
+          ... on ClosedEvent {{ actor {{ login }} }}
+          ... on ReopenedEvent {{ actor {{ login }} }}
+          ... on MergedEvent {{ actor {{ login }} }}
+        }}
+        pageInfo {{ hasNextPage endCursor }}
+      }}
 """
+
 
 _ACTIVITY_QUERY = f"""
 query PullRequestEvents(
@@ -606,7 +655,7 @@ query PullRequestEvents(
   repository(owner: $owner, name: $name) {{
     pullRequest(number: $number) {{
 {_PULL_REQUEST_FIELDS}
-{_TIMELINE_FIELDS}
+{_timeline_fields()}
     }}
   }}
 }}
@@ -625,7 +674,7 @@ def _batch_activity_query(
             f"  $owner{i}: String!, $name{i}: String!, "
             f"$number{i}: Int!, $after{i}: String"
         )
-        timeline = _TIMELINE_FIELDS.replace("after: $after", f"after: $after{i}", 1)
+        timeline = _timeline_fields(after=f"$after{i}", first=_BATCH_TIMELINE_PAGE_SIZE)
         selections.append(
             f"  pr{i}: repository(owner: $owner{i}, name: $name{i}) {{\n"
             f"    pullRequest(number: $number{i}) {{\n"
@@ -646,6 +695,18 @@ def _batch_activity_query(
 EnumValue = TypeVar("EnumValue", bound=enum.StrEnum)
 
 
+def _parse_iso_utc(value: str) -> datetime.datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(datetime.UTC)
+
+
 def _response_time(response: httpx.Response) -> datetime.datetime:
     """Server time from an HTTP ``Date`` header in UTC, else the local clock."""
     date = response.headers.get("Date")
@@ -662,18 +723,20 @@ def _response_time(response: httpx.Response) -> datetime.datetime:
 
 
 def _retry_after_seconds(
-    response: httpx.Response, *, now: float | None = None
+    response: httpx.Response,
+    *,
+    now: float | None = None,
+    force_reset: bool = False,
 ) -> float | None:
     """Return server-requested retry wait in seconds from rate-limit headers."""
-    current = time.time() if now is None else now
-    raw_retry = response.headers.get("Retry-After")
+    current = _response_time(response).timestamp() if now is None else now
+    raw_retry = (response.headers.get("Retry-After") or "").strip()
     if raw_retry:
-        candidate = raw_retry.strip()
         try:
-            seconds = float(candidate)
+            seconds = float(raw_retry)
         except ValueError:
             try:
-                parsed = email.utils.parsedate_to_datetime(candidate)
+                parsed = email.utils.parsedate_to_datetime(raw_retry)
             except (TypeError, ValueError):
                 parsed = None
             if parsed is not None:
@@ -685,14 +748,14 @@ def _retry_after_seconds(
                 return seconds
 
     remaining = (response.headers.get("X-RateLimit-Remaining") or "").strip()
-    if remaining == "0":
-        raw_reset = response.headers.get("X-RateLimit-Reset")
+    if remaining == "0" or force_reset:
+        raw_reset = (response.headers.get("X-RateLimit-Reset") or "").strip()
         if raw_reset:
             try:
-                reset = float(raw_reset.strip())
+                reset = float(raw_reset)
             except ValueError:
                 return None
-            if math.isfinite(reset):
+            if math.isfinite(reset) and reset >= 0:
                 return max(0.0, reset - current) + 1.0
     return None
 
@@ -701,27 +764,28 @@ def _http_error(exc: httpx.HTTPError, prefix: str) -> GitHubError:
     """Translate an httpx error into a ``GitHubError`` with retry metadata."""
     if isinstance(exc, httpx.HTTPStatusError):
         response = exc.response
-        retry_after = (
-            _retry_after_seconds(response)
-            if response.status_code in {403, 429, 503}
-            else None
-        )
-        try:
-            body_text = response.text
-        except httpx.ResponseNotRead:
-            body_text = ""
-        remaining = (response.headers.get("X-RateLimit-Remaining") or "").strip()
-        is_rate_limit = response.status_code == 429 or (
-            response.status_code == 403
-            and (
-                retry_after is not None
-                or remaining == "0"
-                or "rate limit" in body_text.lower()
+        if response.status_code in {403, 429, 503}:
+            try:
+                body_text = response.text
+            except httpx.ResponseNotRead:
+                body_text = ""
+            remaining = (response.headers.get("X-RateLimit-Remaining") or "").strip()
+            is_rate_limit = response.status_code == 429 or (
+                response.status_code == 403
+                and (remaining == "0" or "rate limit" in body_text.lower())
             )
-        )
+            retry_after = _retry_after_seconds(response, force_reset=is_rate_limit)
+            if response.status_code == 403 and retry_after is not None:
+                is_rate_limit = True
+        else:
+            is_rate_limit = False
+            retry_after = None
         transient = is_rate_limit or response.status_code in {500, 502, 503, 504}
         return GitHubError(
-            f"{prefix}: {exc}", retry_after=retry_after, transient=transient
+            f"{prefix}: {exc}",
+            retry_after=retry_after,
+            transient=transient,
+            rate_limited=is_rate_limit,
         )
     if isinstance(exc, httpx.TransportError):
         return GitHubError(f"{prefix}: {exc}", transient=True)
@@ -730,7 +794,11 @@ def _http_error(exc: httpx.HTTPError, prefix: str) -> GitHubError:
 
 def _has_rate_limit_error(errors: Sequence[Any]) -> bool:
     return any(
-        isinstance(error, dict) and error.get("type") == "RATE_LIMITED"
+        isinstance(error, dict)
+        and (
+            error.get("type") == "RATE_LIMITED"
+            or "rate limit" in _str(error, "message").lower()
+        )
         for error in errors
     )
 
