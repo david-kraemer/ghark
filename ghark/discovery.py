@@ -43,6 +43,31 @@ class LocalCheckout:
         )
 
 
+def _candidate_dirs(
+    project_dir: pathlib.Path,
+    working_dirs: pathlib.Path | Sequence[pathlib.Path | None] | None,
+) -> tuple[pathlib.Path, ...]:
+    if working_dirs is None:
+        return ()
+    raw: Sequence[pathlib.Path | None] = (
+        (working_dirs,) if isinstance(working_dirs, pathlib.Path) else working_dirs
+    )
+    try:
+        resolved_project = project_dir.resolve()
+    except OSError:
+        return ()
+    candidates: list[pathlib.Path] = []
+    for candidate in raw:
+        if candidate is None:
+            continue
+        try:
+            if candidate.is_dir() and candidate.resolve() != resolved_project:
+                candidates.append(candidate)
+        except OSError:
+            continue
+    return tuple(candidates)
+
+
 async def resolve_checkout_dir(
     project_dir: pathlib.Path,
     working_dirs: pathlib.Path | Sequence[pathlib.Path | None] | None = None,
@@ -56,36 +81,19 @@ async def resolve_checkout_dir(
     worktree's branch without letting an unrelated directory (for example the
     ``ghark`` checkout under ``uv run --directory``) hijack discovery.
     """
-    if working_dirs is None:
+    candidates = _candidate_dirs(project_dir, working_dirs)
+    if not candidates:
         return project_dir
-    candidates: Sequence[pathlib.Path | None] = (
-        (working_dirs,) if isinstance(working_dirs, pathlib.Path) else working_dirs
-    )
     try:
-        resolved_project = project_dir.resolve()
-    except OSError:
+        project_common = await git_common_dir(project_dir)
+    except (RuntimeError, TimeoutError, OSError):
         return project_dir
-
-    project_common: pathlib.Path | None = None
     for candidate in candidates:
-        if candidate is None:
-            continue
         try:
-            if not candidate.is_dir() or candidate.resolve() == resolved_project:
-                continue
-        except OSError:
-            continue
-        if project_common is None:
-            try:
-                project_common = await git_common_dir(project_dir)
-            except (RuntimeError, TimeoutError, OSError):
-                return project_dir
-        try:
-            candidate_common = await git_common_dir(candidate)
+            if await git_common_dir(candidate) == project_common:
+                return candidate
         except (RuntimeError, TimeoutError, OSError):
             continue
-        if candidate_common == project_common:
-            return candidate
     return project_dir
 
 

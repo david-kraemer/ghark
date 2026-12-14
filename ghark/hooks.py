@@ -160,6 +160,73 @@ def _denial_reason(source: str) -> str:
     )
 
 
+def _match_heredoc_opener(
+    line: str, pos: int, counter: int
+) -> tuple[str, int, int, tuple[str, str, bool, bool] | None]:
+    if line.startswith("<<<", pos):
+        return "<<<", pos + 3, counter, None
+    if match := _HEREDOC_OPENER.match(line, pos):
+        key = f"__GHARK_HEREDOC_{counter}__"
+        tag = match.group("qtag") or match.group("tag")
+        quoted = bool(match.group("q") or match.group("esc"))
+        strip_tabs = bool(match.group("dash"))
+        return f"<<{key}", match.end(), counter + 1, (key, tag, strip_tabs, quoted)
+    return "<<", pos + 2, counter, None
+
+
+def _scan_heredoc_line(
+    line: str, quote: str | None, counter: int
+) -> tuple[str, str | None, int, list[tuple[str, str, bool, bool]]]:
+    pending: list[tuple[str, str, bool, bool]] = []
+    rebuilt: list[str] = []
+    j = 0
+    n = len(line)
+    while j < n:
+        ch = line[j]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                end = min(j + 2, n)
+                rebuilt.append(line[j:end])
+                j = end
+                continue
+            if ch == quote:
+                quote = None
+            rebuilt.append(ch)
+            j += 1
+            continue
+        if ch == "\\":
+            end = min(j + 2, n)
+            rebuilt.append(line[j:end])
+            j = end
+        elif ch in ("'", '"'):
+            quote = ch
+            rebuilt.append(ch)
+            j += 1
+        elif ch == "<" and line.startswith("<<", j):
+            chunk, j, counter, spec = _match_heredoc_opener(line, j, counter)
+            rebuilt.append(chunk)
+            if spec is not None:
+                pending.append(spec)
+        else:
+            rebuilt.append(ch)
+            j += 1
+    return "".join(rebuilt), quote, counter, pending
+
+
+def _consume_heredoc_body(
+    lines: list[str], idx: int, tag: str, strip_tabs: bool, quoted: bool
+) -> tuple[int, tuple[bool, str]]:
+    body_lines: list[str] = []
+    while idx < len(lines):
+        body_line = lines[idx].removesuffix("\r")
+        idx += 1
+        candidate = body_line.lstrip("\t") if strip_tabs else body_line
+        if candidate == tag:
+            return idx, (quoted, "\n".join(body_lines))
+        body_lines.append(candidate)
+    return idx, (False, "")
+
+
 def _extract_heredocs(command: str) -> tuple[str, dict[str, tuple[bool, str]]]:
     """Strip top-level heredoc bodies before shell lexing.
 
@@ -177,73 +244,12 @@ def _extract_heredocs(command: str) -> tuple[str, dict[str, tuple[bool, str]]]:
     while idx < len(lines):
         line = lines[idx]
         idx += 1
-        pending: list[tuple[str, str, bool, bool]] = []
-        rebuilt: list[str] = []
-        j = 0
-        n = len(line)
-
-        while j < n:
-            ch = line[j]
-            if quote is None:
-                if ch == "\\":
-                    end = min(j + 2, n)
-                    rebuilt.append(line[j:end])
-                    j = end
-                elif ch in ("'", '"'):
-                    quote = ch
-                    rebuilt.append(ch)
-                    j += 1
-                elif ch == "<" and j + 1 < n and line[j + 1] == "<":
-                    if j + 2 < n and line[j + 2] == "<":
-                        rebuilt.append("<<<")
-                        j += 3
-                    elif match := _HEREDOC_OPENER.match(line, j):
-                        key = f"__GHARK_HEREDOC_{counter}__"
-                        counter += 1
-                        tag = match.group("qtag") or match.group("tag")
-                        quoted = bool(match.group("q") or match.group("esc"))
-                        strip_tabs = bool(match.group("dash"))
-                        pending.append((key, tag, strip_tabs, quoted))
-                        rebuilt.append(f"<<{key}")
-                        j = match.end()
-                    else:
-                        rebuilt.append("<<")
-                        j += 2
-                else:
-                    rebuilt.append(ch)
-                    j += 1
-            elif quote == "'":
-                if ch == "'":
-                    quote = None
-                rebuilt.append(ch)
-                j += 1
-            else:
-                if ch == "\\":
-                    end = min(j + 2, n)
-                    rebuilt.append(line[j:end])
-                    j = end
-                elif ch == '"':
-                    quote = None
-                    rebuilt.append(ch)
-                    j += 1
-                else:
-                    rebuilt.append(ch)
-                    j += 1
-
-        out_lines.append("".join(rebuilt))
-
+        rebuilt, quote, counter, pending = _scan_heredoc_line(line, quote, counter)
+        out_lines.append(rebuilt)
         for key, tag, strip_tabs, quoted in pending:
-            body_lines: list[str] = []
-            closed = False
-            while idx < len(lines):
-                body_line = lines[idx].removesuffix("\r")
-                idx += 1
-                candidate = body_line.lstrip("\t") if strip_tabs else body_line
-                if candidate == tag:
-                    closed = True
-                    break
-                body_lines.append(candidate)
-            heredocs[key] = (quoted, "\n".join(body_lines)) if closed else (False, "")
+            idx, heredocs[key] = _consume_heredoc_body(
+                lines, idx, tag, strip_tabs, quoted
+            )
 
     return "\n".join(out_lines), heredocs
 
@@ -356,51 +362,50 @@ def _cli_bodies(args: list[str]) -> list[_Body]:
     return bodies
 
 
-def _api_bodies(args: list[str]) -> list[_Body]:
-    """Body sources of a ``gh api`` call that creates a comment or review."""
-    endpoint = None
-    method = None
+def _split_api_flag(arg: str) -> tuple[str, str, bool]:
+    if arg.startswith("--"):
+        flag, eq, inline = arg.partition("=")
+        return flag, inline, bool(eq)
+    if arg.startswith("-") and len(arg) > 2:
+        return arg[:2], arg[2:], True
+    return arg, "", False
+
+
+def _parse_api_args(
+    args: list[str],
+) -> tuple[str | None, str | None, list[tuple[str, str, str]], list[str]]:
+    endpoint: str | None = None
+    method: str | None = None
     fields: list[tuple[str, str, str]] = []  # (flag, key, value)
     inputs: list[str] = []
     i = 0
     while i < len(args):
         arg = args[i]
-        if arg.startswith("--"):
-            flag, eq, inline = arg.partition("=")
-            has_eq = bool(eq)
-        elif arg.startswith("-") and len(arg) > 2:
-            flag, inline, has_eq = arg[:2], arg[2:], True
+        flag, inline, has_eq = _split_api_flag(arg)
+        if flag not in _API_VALUE_FLAGS:
+            if not arg.startswith("-") and endpoint is None:
+                endpoint = arg
+            i += 1
+            continue
+        if has_eq:
+            value = inline
         else:
-            flag, inline, has_eq = arg, "", False
-        if flag in _API_VALUE_FLAGS:
-            if has_eq:
-                value = inline
-            elif i + 1 < len(args):
-                i += 1
-                value = args[i]
-            else:
-                value = ""
-            if flag in ("-X", "--method"):
-                method = value.upper()
-            elif flag in ("-f", "--raw-field", "-F", "--field"):
-                key, _, field_value = value.partition("=")
-                fields.append((flag, key, field_value))
-            elif flag == "--input":
-                inputs.append(value)
-        elif not arg.startswith("-") and endpoint is None:
-            endpoint = arg
+            i += 1
+            value = args[i] if i < len(args) else ""
+        if flag in ("-X", "--method"):
+            method = value.upper()
+        elif flag in ("-f", "--raw-field", "-F", "--field"):
+            key, _, field_value = value.partition("=")
+            fields.append((flag, key, field_value))
+        elif flag == "--input":
+            inputs.append(value)
         i += 1
-    if endpoint is None:
-        return []
-    if method is None:
-        method = "POST" if fields or inputs else "GET"
-    if method != "POST":
-        return []
-    path = endpoint.split("?", 1)[0].strip("/")
-    if path == "graphql" or path.endswith("/graphql"):
-        return _graphql_bodies(fields, inputs)
-    if not _COMMENT_ENDPOINT.search(path):
-        return []
+    return endpoint, method, fields, inputs
+
+
+def _rest_comment_bodies(
+    fields: list[tuple[str, str, str]], inputs: list[str]
+) -> list[_Body]:
     bodies: list[_Body] = [
         _FileBody(f"--input {path}", path, is_json=True) for path in inputs
     ]
@@ -412,6 +417,23 @@ def _api_bodies(args: list[str]) -> list[_Body]:
         else:
             bodies.append(_LiteralBody(f"field {key}", value, key=key))
     return bodies
+
+
+def _api_bodies(args: list[str]) -> list[_Body]:
+    """Body sources of a ``gh api`` call that creates a comment or review."""
+    endpoint, method, fields, inputs = _parse_api_args(args)
+    if endpoint is None:
+        return []
+    if method is None:
+        method = "POST" if fields or inputs else "GET"
+    if method != "POST":
+        return []
+    path = endpoint.split("?", 1)[0].strip("/")
+    if path == "graphql" or path.endswith("/graphql"):
+        return _graphql_bodies(fields, inputs)
+    if not _COMMENT_ENDPOINT.search(path):
+        return []
+    return _rest_comment_bodies(fields, inputs)
 
 
 def _graphql_bodies(

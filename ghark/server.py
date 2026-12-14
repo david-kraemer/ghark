@@ -36,7 +36,7 @@ from .wake import (
 )
 from .watcher import PullRequestPoller
 
-__all__ = ["create_server", "serve", "main"]
+__all__ = ["create_server", "main", "serve"]
 
 __version__ = "0.1.0"
 
@@ -140,6 +140,81 @@ class _StatePersister:
             self.dirty = False
 
 
+def _validated_session(claude_session: str | None) -> str | None:
+    if claude_session is not None and not is_valid_session_id(claude_session):
+        logger.warning(
+            "Ignoring invalid Claude session ID %r; serving without wake or state.",
+            claude_session,
+        )
+        return None
+    return claude_session
+
+
+def _restore_session(
+    state: SessionState,
+    claude_session: str | None,
+    state_dir: pathlib.Path | None,
+) -> bool:
+    if claude_session is None or state_dir is None:
+        return False
+    saved = load_session(state_dir, claude_session)
+    if saved is None:
+        return False
+    count = state.restore(saved.watches, saved.reviewers)
+    logger.info(
+        "Restored %d watch(es) for session %s from %s",
+        count,
+        claude_session,
+        state_dir,
+    )
+    return True
+
+
+async def _dispatch_tool(
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    state: SessionState,
+    github: GitHubClient,
+    claude_session: str | None,
+    state_dir: pathlib.Path | None,
+    persister: _StatePersister,
+    discovered: anyio.Event,
+) -> dict[str, Any] | CallToolResult:
+    try:
+        match ToolName(name):
+            case ToolName.SUBSCRIBE:
+                return await _subscribe(
+                    arguments["pr"],
+                    state,
+                    github,
+                    claude_session=claude_session,
+                    state_dir=state_dir,
+                    persister=persister,
+                )
+            case ToolName.UNSUBSCRIBE:
+                return _unsubscribe(
+                    arguments["pr"],
+                    state,
+                    claude_session=claude_session,
+                    state_dir=state_dir,
+                    persister=persister,
+                )
+            case ToolName.SUBSCRIPTIONS:
+                with anyio.move_on_after(DISCOVERY_WAIT_SECONDS):
+                    await discovered.wait()
+                return _subscriptions(state)
+            case ToolName.PENDING_EVENTS:
+                return _pending_events(
+                    state,
+                    claude_session,
+                    state_dir=state_dir,
+                    persister=persister,
+                )
+    except (ValueError, GitHubError) as exc:
+        return _tool_error(str(exc))
+
+
 def create_server(
     state: SessionState,
     github: GitHubClient,
@@ -148,26 +223,8 @@ def create_server(
     claude_session: str | None,
     state_dir: pathlib.Path | None = None,
 ) -> Server:
-    if claude_session is not None and not is_valid_session_id(claude_session):
-        logger.warning(
-            "Ignoring invalid Claude session ID %r; serving without wake or state.",
-            claude_session,
-        )
-        claude_session = None
-
-    restored = False
-    if claude_session is not None and state_dir is not None:
-        saved = load_session(state_dir, claude_session)
-        if saved is not None:
-            count = state.restore(saved.watches, saved.reviewers)
-            restored = True
-            logger.info(
-                "Restored %d watch(es) for session %s from %s",
-                count,
-                claude_session,
-                state_dir,
-            )
-
+    claude_session = _validated_session(claude_session)
+    restored = _restore_session(state, claude_session, state_dir)
     persister = _StatePersister(state, claude_session, state_dir)
 
     poller = PullRequestPoller(
@@ -228,38 +285,16 @@ def create_server(
         name: str, arguments: dict[str, Any]
     ) -> dict[str, Any] | CallToolResult:
         _attach_channel()
-        try:
-            match ToolName(name):
-                case ToolName.SUBSCRIBE:
-                    return await _subscribe(
-                        arguments["pr"],
-                        state,
-                        github,
-                        claude_session=claude_session,
-                        state_dir=state_dir,
-                        persister=persister,
-                    )
-                case ToolName.UNSUBSCRIBE:
-                    return _unsubscribe(
-                        arguments["pr"],
-                        state,
-                        claude_session=claude_session,
-                        state_dir=state_dir,
-                        persister=persister,
-                    )
-                case ToolName.SUBSCRIPTIONS:
-                    with anyio.move_on_after(DISCOVERY_WAIT_SECONDS):
-                        await discovered.wait()
-                    return _subscriptions(state)
-                case ToolName.PENDING_EVENTS:
-                    return _pending_events(
-                        state,
-                        claude_session,
-                        state_dir=state_dir,
-                        persister=persister,
-                    )
-        except (ValueError, GitHubError) as exc:
-            return _tool_error(str(exc))
+        return await _dispatch_tool(
+            name,
+            arguments,
+            state=state,
+            github=github,
+            claude_session=claude_session,
+            state_dir=state_dir,
+            persister=persister,
+            discovered=discovered,
+        )
 
     return server
 

@@ -112,9 +112,7 @@ class PullRequestRef:
     @classmethod
     def from_input(cls, value: str) -> Self:
         value = value.strip()
-        if match := _PR_URL.fullmatch(value):
-            owner, repo, number = match.groups()
-        elif match := _PR_REF.fullmatch(value):
+        if (match := _PR_URL.fullmatch(value)) or (match := _PR_REF.fullmatch(value)):
             owner, repo, number = match.groups()
         else:
             raise ValueError("Use a GitHub PR URL or OWNER/REPO#NUMBER.")
@@ -451,7 +449,22 @@ class ActivityEvent:
         return f"{detail} (by {self.actor})" if self.actor else detail
 
     def as_dict(self) -> dict[str, Any]:
-        result: dict[str, Any] = {
+        optional: tuple[tuple[str, Any], ...] = (
+            ("body", bound_body(self.body) if self.body.strip() else None),
+            ("comment_id", self.comment_id),
+            ("in_reply_to_id", self.in_reply_to_id),
+            ("review_id", self.review_id),
+            ("path", self.path or None),
+            ("line", self.line),
+            ("diff_hunk", self.diff_hunk or None),
+            ("comment_url", self.comment_url or None),
+            ("review_state", self.review_state or None),
+            (
+                "failed_checks",
+                [check.as_dict() for check in self.failed_checks] or None,
+            ),
+        )
+        return {
             "pr": str(self.pr),
             "url": self.snapshot.url,
             "title": self.snapshot.title,
@@ -459,28 +472,8 @@ class ActivityEvent:
             "summary": self.summary,
             "actor": self.actor,
             "actionable": self.actionable,
+            **{key: value for key, value in optional if value is not None},
         }
-        if self.body.strip():
-            result["body"] = bound_body(self.body)
-        if self.comment_id is not None:
-            result["comment_id"] = self.comment_id
-        if self.in_reply_to_id is not None:
-            result["in_reply_to_id"] = self.in_reply_to_id
-        if self.review_id is not None:
-            result["review_id"] = self.review_id
-        if self.path:
-            result["path"] = self.path
-        if self.line is not None:
-            result["line"] = self.line
-        if self.diff_hunk:
-            result["diff_hunk"] = self.diff_hunk
-        if self.comment_url:
-            result["comment_url"] = self.comment_url
-        if self.review_state:
-            result["review_state"] = self.review_state
-        if self.failed_checks:
-            result["failed_checks"] = [check.as_dict() for check in self.failed_checks]
-        return result
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

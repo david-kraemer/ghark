@@ -220,6 +220,9 @@ silently drop events.
   persistence load/save, channel send, flag write, skipped timeline nodes,
   rate-limit backoffs) must log at `WARNING` or `ERROR` with the relevant PR or
   session identifier.
+- **Strict static checks**: Strict `ruff` linting (including McCabe
+  `max-complexity = 10`, `SIM`, `PERF`, and `RUF`) is enforced across `ghark/`
+  and `tests/`.
 
 ---
 

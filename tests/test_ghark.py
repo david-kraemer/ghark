@@ -2776,9 +2776,9 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ctx.exception.rate_limited)
         self.assertEqual(ctx.exception.retry_after, 31.0)
 
-    async def test_secondary_403_and_mid_batch_rate_limits_short_circuit_chunks(
+    def _sample_watches(
         self,
-    ) -> None:
+    ) -> tuple[list[ghark.models.PullRequestRef], list[ghark.models.WatchState]]:
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         prs = [ghark.models.PullRequestRef("owner", "repo", n) for n in (1, 2, 3, 4)]
         watches = [
@@ -2787,6 +2787,24 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             ).watch(pr)
             for pr in prs
         ]
+        return prs, watches
+
+    def _assert_rate_limited(
+        self,
+        results: dict[ghark.models.PullRequestRef, Any],
+        prs: list[ghark.models.PullRequestRef],
+        *,
+        retry_after: float | None,
+    ) -> None:
+        for pr in prs:
+            err = results[pr]
+            self.assertIsInstance(err, ghark.github.GitHubError)
+            assert isinstance(err, ghark.github.GitHubError)
+            self.assertTrue(err.rate_limited)
+            self.assertEqual(err.retry_after, retry_after)
+
+    async def test_secondary_403_and_chunk_502_short_circuit_chunks(self) -> None:
+        prs, watches = self._sample_watches()
 
         # 1. 403 secondary rate limit (body only, no Retry-After/Reset) aborts chunk 2.
         calls_403 = 0
@@ -2805,14 +2823,32 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client_403.close()
         self.assertEqual(calls_403, 1)
-        for pr in prs:
-            err = res_403[pr]
-            self.assertIsInstance(err, ghark.github.GitHubError)
-            assert isinstance(err, ghark.github.GitHubError)
-            self.assertTrue(err.rate_limited)
-            self.assertIsNone(err.retry_after)
+        self._assert_rate_limited(res_403, prs, retry_after=None)
 
-        # 2. REST 429 in _finish_observation() short-circuits remaining PRs & chunks.
+        # 2. Chunk-level transient 502 aborts subsequent chunks.
+        outage_calls = 0
+
+        def chunk_502(request: httpx.Request) -> httpx.Response:
+            nonlocal outage_calls
+            outage_calls += 1
+            return httpx.Response(502)
+
+        outage_client = await _mock_client(chunk_502)
+        try:
+            with unittest.mock.patch.object(ghark.github, "_BATCH_QUERY_SIZE", 2):
+                res_outage = await outage_client.observations(watches)
+        finally:
+            await outage_client.close()
+        self.assertEqual(outage_calls, 1)
+        for pr in prs:
+            self.assertIs(res_outage[pr], res_outage[prs[0]])
+
+    async def test_mid_batch_rest_and_failed_checks_rate_limits_short_circuit(
+        self,
+    ) -> None:
+        prs, watches = self._sample_watches()
+
+        # 1. REST 429 in _finish_observation() short-circuits remaining PRs & chunks.
         rest_paths: list[str] = []
         gql_calls = 0
 
@@ -2859,16 +2895,11 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertIsInstance(res_rest[prs[0]], ghark.models.PollResult)
-        for pr in prs[1:]:
-            err = res_rest[pr]
-            self.assertIsInstance(err, ghark.github.GitHubError)
-            assert isinstance(err, ghark.github.GitHubError)
-            self.assertTrue(err.rate_limited)
-            self.assertEqual(err.retry_after, 60.0)
+        self._assert_rate_limited(res_rest, prs[1:], retry_after=60.0)
         self.assertIs(res_rest[prs[1]], res_rest[prs[2]])
         self.assertIs(res_rest[prs[1]], res_rest[prs[3]])
 
-        # 3. Rate limit inside _failed_checks_for() re-raises and short-circuits chunks.
+        # 2. Rate limit inside _failed_checks_for() re-raises and short-circuits chunks.
         fc_calls = 0
 
         def failed_checks_429(request: httpx.Request) -> httpx.Response:
@@ -2905,32 +2936,10 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             await fc_client.close()
         # 1 batch call + 1 failed-checks call for PR 1 -> aborts PRs 2, 3, 4.
         self.assertEqual(fc_calls, 2)
-        for pr in prs:
-            err = res_fc[pr]
-            self.assertIsInstance(err, ghark.github.GitHubError)
-            assert isinstance(err, ghark.github.GitHubError)
-            self.assertTrue(err.rate_limited)
-            self.assertEqual(err.retry_after, 45.0)
+        self._assert_rate_limited(res_fc, prs, retry_after=45.0)
 
-        # 4. Chunk-level transient 502 aborts subsequent chunks.
-        outage_calls = 0
-
-        def chunk_502(request: httpx.Request) -> httpx.Response:
-            nonlocal outage_calls
-            outage_calls += 1
-            return httpx.Response(502)
-
-        outage_client = await _mock_client(chunk_502)
-        try:
-            with unittest.mock.patch.object(ghark.github, "_BATCH_QUERY_SIZE", 2):
-                res_outage = await outage_client.observations(watches)
-        finally:
-            await outage_client.close()
-        self.assertEqual(outage_calls, 1)
-        for pr in prs:
-            self.assertIs(res_outage[pr], res_outage[prs[0]])
-
-        # 5. Rate limit in untargeted-error fallback loop short-circuits chunks.
+    async def test_fallback_rate_limit_short_circuits_chunks(self) -> None:
+        prs, watches = self._sample_watches()
         fallback_calls = 0
 
         def fallback_429(request: httpx.Request) -> httpx.Response:
@@ -2955,10 +2964,9 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             await fb_client.close()
         # 1 batch call + 1 fallback call for PR 1 -> aborts PRs 2, 3, 4.
         self.assertEqual(fallback_calls, 2)
+        self._assert_rate_limited(res_fb, prs, retry_after=30.0)
         for pr in prs:
             self.assertIs(res_fb[pr], res_fb[prs[0]])
-            assert isinstance(res_fb[pr], ghark.github.GitHubError)
-            self.assertTrue(res_fb[pr].rate_limited)
 
     async def test_pagination_non_advancing_cursor_and_null_error_message(self) -> None:
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
@@ -4331,13 +4339,13 @@ class DiscoveryConfigTests(unittest.TestCase):
 class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
     """Discover PRs from a real git checkout and a mocked GitHub."""
 
-    AUTHORED = [
+    AUTHORED = (
         ("owner", "repo", 1, "feature-a"),  # Checked out, origin remote.
         ("owner", "repo", 2, "gone"),  # No local branch.
         ("other", "repo", 3, "feature-a"),  # Not a remote of the checkout.
         ("upstream", "repo", 4, "feature-a"),  # Checked out, upstream remote.
         ("owner", "repo", 5, "feature-b"),  # Local but not checked out.
-    ]
+    )
 
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
@@ -5962,17 +5970,19 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
                 ghark.server._wake_lease("s-lease") as first_held,
             ):
                 self.assertTrue(first_held)
-                with self.assertLogs("ghark", "WARNING"):
-                    with ghark.server._wake_lease("s-lease") as second_held:
-                        self.assertFalse(second_held)
+                with (
+                    self.assertLogs("ghark", "WARNING"),
+                    ghark.server._wake_lease("s-lease") as second_held,
+                ):
+                    self.assertFalse(second_held)
             with (
                 unittest.mock.patch(
                     "ghark.server.server_lease", side_effect=OSError("no perms")
                 ),
                 self.assertLogs("ghark", "ERROR") as logs,
+                ghark.server._wake_lease("s-err") as err_held,
             ):
-                with ghark.server._wake_lease("s-err") as err_held:
-                    self.assertFalse(err_held)
+                self.assertFalse(err_held)
             self.assertIn("s-err", logs.output[0])
 
     async def test_serve_disables_flag_and_state_dir_when_lease_not_held(self) -> None:
@@ -6055,16 +6065,18 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
         stale = pathlib.Path(log_dir.name) / "ghark" / "s1.pending"
         stale.parent.mkdir()
         stale.write_text("owner/repo#1\n")
-        async with asyncio.timeout(15):
-            async with stdio_client(parameters) as (read_stream, write_stream):
-                async with ClientSession(read_stream, write_stream) as client:
-                    await client.initialize()
-                    listed = await client.list_tools()
-                    subscriptions = await client.call_tool("subscriptions", {})
-                    pending = await client.call_tool("pending_events", {})
-                    unsubscribed = await client.call_tool(
-                        "unsubscribe", {"pr": "owner/repo#12"}
-                    )
+        async with (
+            asyncio.timeout(15),
+            stdio_client(parameters) as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as client,
+        ):
+            await client.initialize()
+            listed = await client.list_tools()
+            subscriptions = await client.call_tool("subscriptions", {})
+            pending = await client.call_tool("pending_events", {})
+            unsubscribed = await client.call_tool(
+                "unsubscribe", {"pr": "owner/repo#12"}
+            )
 
         self.assertEqual(
             {tool.name for tool in listed.tools},

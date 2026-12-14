@@ -11,7 +11,13 @@ import anyio
 
 from .channel import ClaudeChannel
 from .github import GitHubClient, GitHubError
-from .models import ActivityEvent, ActivityKind, PullRequestRef, WatchState
+from .models import (
+    ActivityEvent,
+    ActivityKind,
+    PollResult,
+    PullRequestRef,
+    WatchState,
+)
 from .session import SessionState
 from .wake import raise_flag
 
@@ -39,6 +45,44 @@ def _max_retry_after(first: float | None, second: float | None) -> float | None:
     if first is None or not math.isfinite(first):
         return second
     return max(first, second)
+
+
+def _failure_outcome(exc: Exception) -> _PollOutcome:
+    if not isinstance(exc, GitHubError):
+        return _PollOutcome((), ())
+    return _PollOutcome(
+        (),
+        (),
+        succeeded=0,
+        transient_failures=int(exc.transient),
+        retry_after=_max_retry_after(None, exc.retry_after),
+        had_rate_limit=exc.rate_limited,
+    )
+
+
+def _group_shared_errors(
+    targets: Sequence[WatchState],
+    results: dict[PullRequestRef, PollResult | Exception],
+) -> dict[int, list[PullRequestRef]]:
+    shared_error_prs: dict[int, list[PullRequestRef]] = {}
+    for watch in targets:
+        result = results.get(watch.pr)
+        if isinstance(result, Exception):
+            shared_error_prs.setdefault(id(result), []).append(watch.pr)
+    return shared_error_prs
+
+
+def _log_shared_poll_error(
+    error: Exception,
+    shared_error_prs: dict[int, list[PullRequestRef]],
+    seen_errors: set[int],
+) -> None:
+    error_id = id(error)
+    if error_id in seen_errors:
+        return
+    seen_errors.add(error_id)
+    affected = ", ".join(str(pr) for pr in shared_error_prs[error_id])
+    logger.error("Poll failed for %s: %s", affected, error, exc_info=error)
 
 
 def _combine_outcomes(first: _PollOutcome, second: _PollOutcome) -> _PollOutcome:
@@ -109,78 +153,52 @@ class PullRequestPoller:
         targets = self.state.subscriptions() if watches is None else watches
         if not targets:
             return _PollOutcome((), ())
+        if (failure := await self._ensure_reviewers()) is not None:
+            return failure
+        try:
+            results = await self.github.observations(targets)
+        except Exception as exc:
+            logger.exception("Batch poll failed")
+            return _failure_outcome(exc)
+        return self._record_batch_results(targets, results)
 
+    async def _ensure_reviewers(self) -> _PollOutcome | None:
+        if self.state.reviewers or not hasattr(self.github, "viewer_login"):
+            return None
+        try:
+            login = await self.github.viewer_login()
+        except Exception as exc:
+            logger.exception("Could not resolve default reviewer before polling")
+            return _failure_outcome(exc)
+        self.state.set_default_reviewers(frozenset({login.lower()}))
+        return None
+
+    def _record_batch_results(
+        self,
+        targets: Sequence[WatchState],
+        results: dict[PullRequestRef, PollResult | Exception],
+    ) -> _PollOutcome:
+        shared_error_prs = _group_shared_errors(targets, results)
         batch: list[ActivityEvent] = []
         active_prs: list[PullRequestRef] = []
         seen_active: set[PullRequestRef] = set()
+        seen_errors: set[int] = set()
         succeeded = 0
         transient_failures = 0
         retry_after: float | None = None
         had_rate_limit = False
 
-        def record_failure(exc: Exception) -> None:
-            nonlocal transient_failures, retry_after, had_rate_limit
-            if isinstance(exc, GitHubError):
-                retry_after = _max_retry_after(retry_after, exc.retry_after)
-                if exc.rate_limited:
-                    had_rate_limit = True
-                if exc.transient:
-                    transient_failures += 1
-
-        if not self.state.reviewers and hasattr(self.github, "viewer_login"):
-            try:
-                login = await self.github.viewer_login()
-            except Exception as exc:
-                logger.exception("Could not resolve default reviewer before polling")
-                record_failure(exc)
-                return _PollOutcome(
-                    (),
-                    (),
-                    succeeded=0,
-                    transient_failures=transient_failures,
-                    retry_after=retry_after,
-                    had_rate_limit=had_rate_limit,
-                )
-            self.state.set_default_reviewers(frozenset({login.lower()}))
-
-        try:
-            results = await self.github.observations(targets)
-        except Exception as exc:
-            logger.exception("Batch poll failed")
-            record_failure(exc)
-            return _PollOutcome(
-                (),
-                (),
-                succeeded=0,
-                transient_failures=transient_failures,
-                retry_after=retry_after,
-                had_rate_limit=had_rate_limit,
-            )
-
-        shared_error_prs: dict[int, list[PullRequestRef]] = {}
-        for watch in targets:
-            result = results.get(watch.pr)
-            if isinstance(result, Exception):
-                shared_error_prs.setdefault(id(result), []).append(watch.pr)
-
-        seen_errors: set[int] = set()
         for watch in targets:
             if watch.pr not in results:
                 logger.warning("Batch poll omitted result for %s", watch.pr)
                 continue
             result = results[watch.pr]
             if isinstance(result, Exception):
-                error_id = id(result)
-                if error_id not in seen_errors:
-                    seen_errors.add(error_id)
-                    affected = ", ".join(str(pr) for pr in shared_error_prs[error_id])
-                    logger.error(
-                        "Poll failed for %s: %s",
-                        affected,
-                        result,
-                        exc_info=result,
-                    )
-                record_failure(result)
+                _log_shared_poll_error(result, shared_error_prs, seen_errors)
+                if isinstance(result, GitHubError):
+                    retry_after = _max_retry_after(retry_after, result.retry_after)
+                    had_rate_limit = had_rate_limit or result.rate_limited
+                    transient_failures += int(result.transient)
                 continue
             try:
                 events = self.state.record_poll(watch, result)

@@ -507,6 +507,19 @@ def _session_is_active(session: str, now: float, *, state_dir: pathlib.Path) -> 
     return now - alive_stat.st_mtime < ABANDONED_AGE
 
 
+def _parse_triggers(raw_triggers: Any) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if not isinstance(raw_triggers, dict):
+        return ()
+    parsed: list[tuple[str, tuple[str, ...]]] = []
+    for key, value in raw_triggers.items():
+        if not isinstance(key, str) or not isinstance(value, list):
+            continue
+        refs = tuple(item for item in value if isinstance(item, str) and item)
+        if refs:
+            parsed.append((key, refs))
+    return tuple(parsed)
+
+
 def _read_flag(
     session: str,
     *,
@@ -519,12 +532,8 @@ def _read_flag(
     if expected is None:
         return None
     try:
-        raw = flag_path.read_text(encoding="utf-8")
-    except (FileNotFoundError, OSError, UnicodeDecodeError):
-        return None
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
+        payload = json.loads(flag_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not isinstance(payload, dict):
         return None
@@ -534,19 +543,10 @@ def _read_flag(
     lease_pid = _valid_pid(payload.get("lease_pid"))
     if lease_pid is None or lease_pid != expected:
         return None
-    raw_triggers = payload.get("triggers")
-    if not isinstance(raw_triggers, dict):
+    triggers = _parse_triggers(payload.get("triggers"))
+    if not triggers:
         return None
-    parsed: list[tuple[str, tuple[str, ...]]] = []
-    for key, value in raw_triggers.items():
-        if not isinstance(key, str) or not isinstance(value, list):
-            continue
-        refs = tuple(item for item in value if isinstance(item, str) and item)
-        if refs:
-            parsed.append((key, refs))
-    if not parsed:
-        return None
-    return WakeFlag(lease_pid=lease_pid, triggers=tuple(parsed))
+    return WakeFlag(lease_pid=lease_pid, triggers=triggers)
 
 
 def _served_session(

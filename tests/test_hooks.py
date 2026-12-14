@@ -709,7 +709,8 @@ class WakeDecisionTests(unittest.TestCase):
     def test_claude_pid_comes_from_the_environment(self) -> None:
         cases = [({"CLAUDE_PID": "11585"}, 11585), ({}, None)]
         cases += [
-            ({"CLAUDE_PID": bad}, None) for bad in ("", "1", "0", "-3", "x", "²", "١٢٣")
+            ({"CLAUDE_PID": bad}, None)
+            for bad in ("", "1", "0", "-3", "x", "²", "\u0661\u0662\u0663")
         ]
         for env, expected in cases:
             with self.subTest(env=env):
@@ -717,7 +718,8 @@ class WakeDecisionTests(unittest.TestCase):
 
     def test_unicode_digits_do_not_crash_pid_parsers(self) -> None:
         self.assertEqual(
-            ghark.wake._parse_ancestors("²\n4242\n١٢٣\n999\n"), (4242, 999)
+            ghark.wake._parse_ancestors("²\n4242\n\u0661\u0662\u0663\n999\n"),
+            (4242, 999),
         )
         self.assertEqual(ghark.wake._parse_lease("²\n999\n"), (None, (999,)))
         completed = subprocess.CompletedProcess(["ps"], 0, stdout="²\n", stderr="")
@@ -1088,9 +1090,9 @@ class WaiterTests(unittest.TestCase):
             mock.patch.object(
                 ghark.wake, "clear_flag", side_effect=[None, OSError("disk error")]
             ),
+            ghark.wake.server_lease("s1"),
         ):
-            with ghark.wake.server_lease("s1"):
-                pass
+            pass
         self.assertTrue(
             any("Could not clear wake flag" in line for line in logs.output)
         )
@@ -1108,11 +1110,13 @@ class WaiterTests(unittest.TestCase):
         ):
             self.assertTrue(first_held)
             ghark.wake.raise_flag("s1", [_pr(12)])
-            with self.assertLogs("ghark", "WARNING"):
-                with ghark.wake.server_lease("s1", ancestors=(30,)) as second_held:
-                    self.assertFalse(second_held)
-                    self.assertTrue(flag.exists())
-                    self.assertEqual(json.loads(flag.read_text()), expected)
+            with (
+                self.assertLogs("ghark", "WARNING"),
+                ghark.wake.server_lease("s1", ancestors=(30,)) as second_held,
+            ):
+                self.assertFalse(second_held)
+                self.assertTrue(flag.exists())
+                self.assertEqual(json.loads(flag.read_text()), expected)
             self.assertTrue(flag.exists())
             self.assertEqual(json.loads(flag.read_text()), expected)
 
@@ -1330,9 +1334,8 @@ class WaiterTests(unittest.TestCase):
                     ghark.wake.pending_flag(bad)
                 with self.assertRaises(ValueError):
                     ghark.wake.clear_flag(bad)
-                with self.assertRaises(ValueError):
-                    with ghark.wake.server_lease(bad):
-                        pass
+                with self.assertRaises(ValueError), ghark.wake.server_lease(bad):
+                    pass
                 with self.assertRaises(ValueError):
                     ghark.wake.wait(bad, _never())
                 with self.assertRaises(ValueError):
@@ -1345,9 +1348,11 @@ class WaiterTests(unittest.TestCase):
             with self.subTest(pid=bad_pid):
                 with self.assertRaises(ValueError):
                     ghark.wake.raise_flag("s1", [_pr(12)], lease_pid=bad_pid)
-                with self.assertRaises(ValueError):
-                    with ghark.wake.server_lease("s1", pid=bad_pid):
-                        pass
+                with (
+                    self.assertRaises(ValueError),
+                    ghark.wake.server_lease("s1", pid=bad_pid),
+                ):
+                    pass
 
     def test_explicit_state_dir_isolates_wake_files_from_xdg_env(self) -> None:
         default_dir = ghark.wake.ghark_state_dir()

@@ -10,7 +10,7 @@ import os
 import pathlib
 import subprocess
 from collections.abc import Sequence
-from typing import Any, TypeVar
+from typing import Any, TypeGuard, TypeVar
 
 import anyio
 import httpx
@@ -212,55 +212,58 @@ class GitHubClient:
                 results[watch.pr] = rate_error
             return rate_error
 
-        aliases = {f"pr{i}" for i in range(len(chunk))}
-        alias_errors: dict[str, list[str]] = {}
-        untargeted_errors: list[str] = []
-        for error in errors:
-            message = _str(error, "message", "GraphQL error")
-            path = error.get("path")
-            if (
-                isinstance(path, list)
-                and path
-                and isinstance(path[0], str)
-                and path[0] in aliases
-            ):
-                alias_errors.setdefault(path[0], []).append(message)
-            else:
-                untargeted_errors.append(message)
-
+        alias_errors, untargeted_errors = _partition_batch_errors(errors, len(chunk))
         has_usable_data = any(
             bool(_dict(_dict(data, f"pr{i}"), "pullRequest")) for i in range(len(chunk))
         )
         if not data or (untargeted_errors and not has_usable_data):
-            if untargeted_errors:
-                logger.warning(
-                    "Batch GraphQL poll returned untargeted errors (%s); "
-                    "falling back to per-PR polls",
-                    "; ".join(untargeted_errors),
-                )
-            else:
-                logger.warning(
-                    "Batch GraphQL poll returned no data; falling back to per-PR polls"
-                )
-            for i, watch in enumerate(chunk):
-                try:
-                    results[watch.pr] = await self.observation(watch)
-                except Exception as exc:
-                    results[watch.pr] = exc
-                    if isinstance(exc, GitHubError) and (
-                        exc.rate_limited or exc.retry_after is not None
-                    ):
-                        for remaining_watch in chunk[i + 1 :]:
-                            results[remaining_watch.pr] = exc
-                        return exc
-            return None
+            return await self._fallback_chunk(chunk, results, untargeted_errors)
 
         if untargeted_errors:
             logger.warning(
                 "Batch GraphQL poll returned untargeted errors with partial data: %s",
                 "; ".join(untargeted_errors),
             )
+        return await self._finish_chunk_records(
+            chunk, data, alias_errors, untargeted_errors, server_now, results
+        )
 
+    async def _fallback_chunk(
+        self,
+        chunk: Sequence[WatchState],
+        results: dict[PullRequestRef, PollResult | Exception],
+        untargeted_errors: list[str],
+    ) -> GitHubError | None:
+        if untargeted_errors:
+            logger.warning(
+                "Batch GraphQL poll returned untargeted errors (%s); "
+                "falling back to per-PR polls",
+                "; ".join(untargeted_errors),
+            )
+        else:
+            logger.warning(
+                "Batch GraphQL poll returned no data; falling back to per-PR polls"
+            )
+        for i, watch in enumerate(chunk):
+            try:
+                results[watch.pr] = await self.observation(watch)
+            except Exception as exc:
+                results[watch.pr] = exc
+                if _is_abortable_limit_error(exc):
+                    for remaining_watch in chunk[i + 1 :]:
+                        results[remaining_watch.pr] = exc
+                    return exc
+        return None
+
+    async def _finish_chunk_records(
+        self,
+        chunk: Sequence[WatchState],
+        data: dict[str, Any],
+        alias_errors: dict[str, list[str]],
+        untargeted_errors: list[str],
+        server_now: datetime.datetime,
+        results: dict[PullRequestRef, PollResult | Exception],
+    ) -> GitHubError | None:
         for i, watch in enumerate(chunk):
             alias = f"pr{i}"
             if messages := alias_errors.get(alias):
@@ -268,12 +271,12 @@ class GitHubClient:
                 continue
             record = _dict(_dict(data, alias), "pullRequest")
             if not record:
-                if untargeted_errors:
-                    results[watch.pr] = GitHubError("; ".join(untargeted_errors))
-                else:
-                    results[watch.pr] = GitHubError(
-                        f"Pull request not found: {watch.pr}"
-                    )
+                message = (
+                    "; ".join(untargeted_errors)
+                    if untargeted_errors
+                    else f"Pull request not found: {watch.pr}"
+                )
+                results[watch.pr] = GitHubError(message)
                 continue
             try:
                 results[watch.pr] = await self._finish_observation(
@@ -281,9 +284,7 @@ class GitHubClient:
                 )
             except Exception as exc:
                 results[watch.pr] = exc
-                if isinstance(exc, GitHubError) and (
-                    exc.rate_limited or exc.retry_after is not None
-                ):
+                if _is_abortable_limit_error(exc):
                     for remaining_watch in chunk[i + 1 :]:
                         results[remaining_watch.pr] = exc
                     return exc
@@ -461,6 +462,29 @@ class GitHubClient:
         for key in [k for k in self._comment_etags if k[0] == pr]:
             del self._comment_etags[key]
 
+    def _record_not_modified(
+        self, cache_key: tuple[PullRequestRef, str], response: httpx.Response
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        if refreshed := response.headers.get("ETag"):
+            self._cache_comment_etag(cache_key, refreshed)
+        return [], True, True
+
+    def _finish_comment_records(
+        self,
+        pr: PullRequestRef,
+        cache_key: tuple[PullRequestRef, str],
+        comments: list[dict[str, Any]],
+        page1_etag: str | None,
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        if comments:
+            self._evict_comment_etags(pr)
+            return comments, False, False
+        if page1_etag:
+            self._cache_comment_etag(cache_key, page1_etag)
+            return [], False, True
+        self._comment_etags.pop(cache_key, None)
+        return [], False, False
+
     async def _review_comment_records(
         self,
         pr: PullRequestRef,
@@ -484,14 +508,13 @@ class GitHubClient:
         page = 1
         try:
             while True:
-                headers = {"If-None-Match": etag} if page == 1 and etag else None
                 response = await self._client.get(
-                    url, params=params | {"page": page}, headers=headers
+                    url,
+                    params=params | {"page": page},
+                    headers=_page1_etag_headers(page, etag),
                 )
                 if page == 1 and response.status_code == 304:
-                    if refreshed := response.headers.get("ETag"):
-                        self._cache_comment_etag(cache_key, refreshed)
-                    return [], True, True
+                    return self._record_not_modified(cache_key, response)
                 response.raise_for_status()
                 if page == 1:
                     page1_etag = response.headers.get("ETag") or None
@@ -500,14 +523,9 @@ class GitHubClient:
                     raise GitHubError("GitHub returned an invalid review comment list.")
                 comments.extend(records)
                 if len(records) < _REVIEW_COMMENT_PAGE_SIZE:
-                    if comments:
-                        self._evict_comment_etags(pr)
-                        return comments, False, False
-                    if page1_etag:
-                        self._cache_comment_etag(cache_key, page1_etag)
-                        return [], False, True
-                    self._comment_etags.pop(cache_key, None)
-                    return [], False, False
+                    return self._finish_comment_records(
+                        pr, cache_key, comments, page1_etag
+                    )
                 page += 1
         except httpx.HTTPError as exc:
             raise _http_error(exc, "GitHub review comment request failed") from exc
@@ -609,6 +627,71 @@ def _response_time(response: httpx.Response) -> datetime.datetime:
     return datetime.datetime.now(datetime.UTC)
 
 
+def _is_abortable_limit_error(exc: Exception) -> TypeGuard[GitHubError]:
+    return isinstance(exc, GitHubError) and (
+        exc.rate_limited or exc.retry_after is not None
+    )
+
+
+def _partition_batch_errors(
+    errors: Sequence[dict[str, Any]], count: int
+) -> tuple[dict[str, list[str]], list[str]]:
+    aliases = {f"pr{i}" for i in range(count)}
+    alias_errors: dict[str, list[str]] = {}
+    untargeted_errors: list[str] = []
+    for error in errors:
+        message = _str(error, "message", "GraphQL error")
+        path = error.get("path")
+        if (
+            isinstance(path, list)
+            and path
+            and isinstance(path[0], str)
+            and path[0] in aliases
+        ):
+            alias_errors.setdefault(path[0], []).append(message)
+        else:
+            untargeted_errors.append(message)
+    return alias_errors, untargeted_errors
+
+
+def _page1_etag_headers(page: int, etag: str | None) -> dict[str, str] | None:
+    return {"If-None-Match": etag} if page == 1 and etag else None
+
+
+def _parse_retry_after_header(raw_retry: str, current: float) -> float | None:
+    if not raw_retry:
+        return None
+    try:
+        seconds = float(raw_retry)
+    except ValueError:
+        try:
+            parsed = email.utils.parsedate_to_datetime(raw_retry)
+        except (TypeError, ValueError):
+            return None
+        if parsed.utcoffset() is None:
+            parsed = parsed.replace(tzinfo=datetime.UTC)
+        return max(0.0, parsed.timestamp() - current)
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def _parse_rate_limit_reset(
+    headers: httpx.Headers, current: float, *, force_reset: bool
+) -> float | None:
+    remaining = (headers.get("X-RateLimit-Remaining") or "").strip()
+    if remaining != "0" and not force_reset:
+        return None
+    raw_reset = (headers.get("X-RateLimit-Reset") or "").strip()
+    if not raw_reset:
+        return None
+    try:
+        reset = float(raw_reset)
+    except ValueError:
+        return None
+    if math.isfinite(reset) and reset >= 0:
+        return max(0.0, reset - current) + 1.0
+    return None
+
+
 def _retry_after_seconds(
     response: httpx.Response,
     *,
@@ -618,33 +701,9 @@ def _retry_after_seconds(
     """Return server-requested retry wait in seconds from rate-limit headers."""
     current = _response_time(response).timestamp() if now is None else now
     raw_retry = (response.headers.get("Retry-After") or "").strip()
-    if raw_retry:
-        try:
-            seconds = float(raw_retry)
-        except ValueError:
-            try:
-                parsed = email.utils.parsedate_to_datetime(raw_retry)
-            except (TypeError, ValueError):
-                parsed = None
-            if parsed is not None:
-                if parsed.utcoffset() is None:
-                    parsed = parsed.replace(tzinfo=datetime.UTC)
-                return max(0.0, parsed.timestamp() - current)
-        else:
-            if math.isfinite(seconds) and seconds >= 0:
-                return seconds
-
-    remaining = (response.headers.get("X-RateLimit-Remaining") or "").strip()
-    if remaining == "0" or force_reset:
-        raw_reset = (response.headers.get("X-RateLimit-Reset") or "").strip()
-        if raw_reset:
-            try:
-                reset = float(raw_reset)
-            except ValueError:
-                return None
-            if math.isfinite(reset) and reset >= 0:
-                return max(0.0, reset - current) + 1.0
-    return None
+    if (retry := _parse_retry_after_header(raw_retry, current)) is not None:
+        return retry
+    return _parse_rate_limit_reset(response.headers, current, force_reset=force_reset)
 
 
 def _http_error(exc: httpx.HTTPError, prefix: str) -> GitHubError:
