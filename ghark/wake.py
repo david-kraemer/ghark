@@ -371,30 +371,59 @@ def _served_session(
 ) -> str | None:
     """The session ID under which a live server serves this session, if any.
 
-    Prefer the hook's own ID, then a still-leased cached fallback ID. Failing
-    both, scan for a leased server that descends from ``claude``.
+    Prefer the hook's own ID, then a still-leased cached fallback ID whose
+    ancestors still include ``claude``. Failing both, scan for a leased server
+    that descends from ``claude``.
     """
     if _leased(session):
         return session
-    if cached is not None and cached != session and _leased(cached):
-        return cached
     if claude is None:
         return None
-    for lease in sorted(ghark_state_dir().glob("*.alive")):
+    if cached is not None and cached != session:
+        ancestors = _live_lease_ancestors(cached)
+        if ancestors is not None and claude in ancestors:
+            return cached
+    try:
+        leases = sorted(ghark_state_dir().glob("*.alive"))
+    except OSError:
+        return None
+    for lease in leases:
         if not _SESSION_ID.fullmatch(lease.stem):
             continue
-        if claude in _lease_ancestors(lease) and _leased(lease.stem):
+        ancestors = _live_lease_ancestors(lease.stem)
+        if ancestors is not None and claude in ancestors:
             return lease.stem
     return None
+
+
+def _parse_ancestors(text: str) -> tuple[int, ...]:
+    return tuple(int(tok) for tok in text.split() if tok.isdigit())
+
+
+def _live_lease_ancestors(session: str) -> tuple[int, ...] | None:
+    """Ancestor IDs from a live server's lease, or ``None`` if not held."""
+    try:
+        with _lease_file(session).open() as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                try:
+                    text = lease.read()
+                except (OSError, UnicodeDecodeError):
+                    return ()
+                return _parse_ancestors(text)
+            return None
+    except OSError:
+        return None
 
 
 def _lease_ancestors(lease: pathlib.Path) -> tuple[int, ...]:
     """The ancestor IDs a server wrote into its lease; empty if unreadable."""
     try:
-        lines = lease.read_text().split()
+        text = lease.read_text()
     except (OSError, UnicodeDecodeError):
         return ()
-    return tuple(int(line) for line in lines if line.isdigit())
+    return _parse_ancestors(text)
 
 
 def _parent_pid(pid: int) -> int:
@@ -416,16 +445,7 @@ def _parent_pid(pid: int) -> int:
 
 def _leased(session: str) -> bool:
     """Whether a server holds this session's lease."""
-    try:
-        lease = _lease_file(session).open()
-    except FileNotFoundError:
-        return False
-    with lease:
-        try:
-            fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        return False
+    return _live_lease_ancestors(session) is not None
 
 
 @contextlib.contextmanager

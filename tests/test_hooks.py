@@ -758,9 +758,9 @@ class WaiterTests(unittest.TestCase):
             mock.patch.object(pathlib.Path, "glob", spy_glob),
             mock.patch.object(
                 ghark.wake,
-                "_lease_ancestors",
-                wraps=ghark.wake._lease_ancestors,
-            ) as ancestors,
+                "_live_lease_ancestors",
+                wraps=ghark.wake._live_lease_ancestors,
+            ) as live_ancestors,
             mock.patch.object(ghark.wake.time, "sleep", side_effect=fake_sleep),
         ):
             message = ghark.wake.wait("resumed-as", _never(), claude=999)
@@ -769,7 +769,12 @@ class WaiterTests(unittest.TestCase):
         self.assertIn("owner/repo#12", message)
         self.assertEqual(ticks, 3)
         self.assertEqual(glob_calls, 1)
-        self.assertEqual(ancestors.call_count, 1)
+        cached_checks = [
+            call.args[0]
+            for call in live_ancestors.call_args_list
+            if call.args == ("started-as",)
+        ]
+        self.assertEqual(len(cached_checks), 4)
 
     def test_fallback_lease_rescans_when_cached_lease_drops(self) -> None:
         real_glob = pathlib.Path.glob
@@ -842,6 +847,94 @@ class WaiterTests(unittest.TestCase):
         self.assertIn("owner/repo#56", message)
         self.assertEqual(ticks, 1)
         self.assertEqual(glob_calls, 1)
+
+    def test_cached_fallback_rejects_lease_reacquired_by_another_claude(self) -> None:
+        real_sleep = time.sleep
+        ticks = 0
+        with contextlib.ExitStack() as stack:
+            first_stack = contextlib.ExitStack()
+            first_stack.enter_context(
+                ghark.wake.server_lease("started-as", ancestors=(999,))
+            )
+            stack.push(first_stack)
+
+            def fake_sleep(seconds: float) -> None:
+                nonlocal ticks
+                ticks += 1
+                if ticks == 1:
+                    first_stack.close()
+                    stack.enter_context(
+                        ghark.wake.server_lease("started-as", ancestors=(888,))
+                    )
+                    ghark.wake.raise_flag("started-as", [_pr(99)])
+                real_sleep(seconds)
+
+            with mock.patch.object(ghark.wake.time, "sleep", side_effect=fake_sleep):
+                message = ghark.wake.wait("resumed-as", _never(), claude=999)
+
+        self.assertIsNone(message)
+        self.assertGreaterEqual(ticks, 1)
+
+    def test_cached_fallback_switches_when_reacquired_by_other_and_new_server_joins(
+        self,
+    ) -> None:
+        ticks = 0
+        with contextlib.ExitStack() as stack:
+            first_stack = contextlib.ExitStack()
+            first_stack.enter_context(
+                ghark.wake.server_lease("started-as", ancestors=(999,))
+            )
+            stack.push(first_stack)
+
+            def fake_sleep(_seconds: float) -> None:
+                nonlocal ticks
+                ticks += 1
+                if ticks == 1:
+                    first_stack.close()
+                    stack.enter_context(
+                        ghark.wake.server_lease("started-as", ancestors=(888,))
+                    )
+                    ghark.wake.raise_flag("started-as", [_pr(99)])
+                    stack.enter_context(
+                        ghark.wake.server_lease("replacement", ancestors=(999,))
+                    )
+                    ghark.wake.raise_flag("replacement", [_pr(42)])
+
+            with mock.patch.object(ghark.wake.time, "sleep", side_effect=fake_sleep):
+                message = ghark.wake.wait("resumed-as", _never(), claude=999)
+
+        assert message is not None
+        self.assertIn("owner/repo#42", message)
+        self.assertNotIn("owner/repo#99", message)
+        self.assertEqual(ticks, 1)
+
+    def test_stray_lease_directory_and_unreadable_state_dir_do_not_crash(self) -> None:
+        state_dir = ghark.wake.ghark_state_dir()
+        (state_dir / "bad.alive").mkdir(parents=True, exist_ok=True)
+
+        self.assertFalse(ghark.wake._leased("bad"))
+        self.assertIsNone(ghark.wake._live_lease_ancestors("bad"))
+        self.assertIsNone(ghark.wake._served_session("bad", 999))
+        with ghark.wake.server_lease("started-as", ancestors=(999,)):
+            self.assertEqual(
+                ghark.wake._served_session("resumed-as", 999), "started-as"
+            )
+
+        with mock.patch.object(
+            pathlib.Path, "glob", side_effect=PermissionError("denied")
+        ):
+            self.assertIsNone(ghark.wake._served_session("resumed-as", 999))
+
+    def test_served_session_ignores_cached_fallback_when_claude_is_none(self) -> None:
+        with ghark.wake.server_lease("started-as", ancestors=(999,)):
+            self.assertIsNone(
+                ghark.wake._served_session("resumed-as", None, cached="started-as")
+            )
+            with ghark.wake.server_lease("resumed-as"):
+                self.assertEqual(
+                    ghark.wake._served_session("resumed-as", None, cached="started-as"),
+                    "resumed-as",
+                )
 
     def test_fallback_scan_skips_invalid_session_id_lease_filenames(self) -> None:
         state_dir = ghark.wake.ghark_state_dir()
