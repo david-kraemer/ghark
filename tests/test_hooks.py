@@ -96,6 +96,16 @@ class SignatureHookCliTests(unittest.TestCase):
         self.assertEqual(decision(command), "allow")
         self.assertEqual(decision(command + "gh pr comment 1 -b 'again'"), "deny")
         self.assertEqual(decision("git push; /usr/bin/gh pr comment 1 -b x"), "deny")
+        self.assertEqual(
+            decision("GH_HOST=github.com gh pr comment 1 -b x"),
+            "deny",
+        )
+        self.assertEqual(
+            decision("FOO=1 GH_HOST=github.com gh pr comment 1 -b x"),
+            "deny",
+        )
+        self.assertEqual(decision("(gh pr comment 1 -b x)"), "deny")
+        self.assertEqual(decision('echo "run:" gh pr comment 1 -b x'), "allow")
 
     def test_body_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -245,6 +255,60 @@ class SignatureHookApiTests(unittest.TestCase):
         command = "gh api graphql -f query='{ viewer { login } }'"
         self.assertEqual(decision(command), "allow")
 
+    def test_graphql_raw_field_at_mention_and_endpoint_variants(self) -> None:
+        query = "mutation($id: ID!, $body: String!) { addComment(input: {subjectId: $id, body: $body}) { clientMutationId } }"  # noqa: E501
+        self.assertEqual(
+            decision(
+                f"gh api graphql -f query='{query}' -f id=X "
+                "-f body='@alice please review'"
+            ),
+            "deny",
+        )
+        self.assertEqual(
+            decision(
+                f"gh api graphql -f query='{query}' -f id=X "
+                f"-f body='@alice please review\n\n{SIGNED}'"
+            ),
+            "allow",
+        )
+        self.assertEqual(
+            decision(f"gh api graphql -f query='{query}' -f id=X -F body=@file.md"),
+            "allow",
+        )
+        for endpoint in ("/graphql", "https://api.github.com/graphql"):
+            with self.subTest(endpoint=endpoint):
+                self.assertEqual(
+                    decision(
+                        f"gh api {endpoint} -f query='{query}' -f id=X -f body='Fixed.'"
+                    ),
+                    "deny",
+                )
+                self.assertEqual(
+                    decision(
+                        f"gh api {endpoint} -f query='{query}' "
+                        f"-f id=X -f body='{SIGNED}'"
+                    ),
+                    "allow",
+                )
+        self.assertEqual(
+            decision(f"gh api graphql -f 'query={query}' -f id=X -f body='Fixed.'"),
+            "deny",
+        )
+
+    def test_rest_empty_flag_value_and_single_quoted_field(self) -> None:
+        self.assertEqual(
+            decision("gh api repos/o/r/issues/1/comments --jq=\"\" -f body='Fixed.'"),
+            "deny",
+        )
+        self.assertEqual(
+            decision("gh api repos/o/r/issues/1/comments --jq \"\" -f body='Fixed.'"),
+            "deny",
+        )
+        self.assertEqual(
+            decision("gh api repos/o/r/issues/1/comments -f 'body=costs $5'"),
+            "deny",
+        )
+
 
 class SignatureHookFailOpenTests(unittest.TestCase):
     def test_unknown_bodies_are_allowed(self) -> None:
@@ -283,6 +347,88 @@ class SignatureHookFailOpenTests(unittest.TestCase):
             "allow",
         )
 
+    def test_stdin_heredoc_edge_cases(self) -> None:
+        # Apostrophes inside a quoted stdin heredoc must not break lexing.
+        self.assertEqual(
+            decision("gh pr comment 1 -F - <<'EOF'\nIt's fixed.\nEOF"),
+            "deny",
+        )
+        self.assertEqual(
+            decision(f"gh pr comment 1 -F - <<'EOF'\nIt's fixed.\n\n{SIGNED}\nEOF"),
+            "allow",
+        )
+        # Mentioning a gh command inside a signed heredoc body is not an invocation.
+        self.assertEqual(
+            decision(
+                "gh pr comment 1 -F - <<'EOF'\n"
+                "Run: gh pr comment 1 -b 'hello'\n\n"
+                f"{SIGNED}\nEOF"
+            ),
+            "allow",
+        )
+        # Earlier unrelated heredocs must not leak into later gh invocations.
+        self.assertEqual(
+            decision(
+                "cat <<'NOTE'\ndraft\nNOTE\n"
+                f"gh pr comment 1 -F - <<'EOF'\n{SIGNED}\nEOF"
+            ),
+            "allow",
+        )
+        self.assertEqual(
+            decision(
+                "cat <<'NOTE'\ndraft\nNOTE\ngh pr comment 1 -F - <<'EOF'\nunsigned\nEOF"
+            ),
+            "deny",
+        )
+        self.assertEqual(
+            decision("cat <<'NOTE'\ndraft\nNOTE\ncat signed.md | gh pr comment 1 -F -"),
+            "allow",
+        )
+        # Indented EOF does not close <<'EOF' early; tab-indented EOF closes <<-'EOF'.
+        self.assertEqual(
+            decision(f"gh pr comment 1 -F - <<'EOF'\n  EOF\n{SIGNED}\nEOF"),
+            "allow",
+        )
+        self.assertEqual(
+            decision("gh pr comment 1 -F - <<-'EOF'\n\tFixed.\n\tEOF"),
+            "deny",
+        )
+        self.assertEqual(
+            decision(f"gh pr comment 1 -F - <<-'EOF'\n\t{SIGNED}\n\tEOF"),
+            "allow",
+        )
+        # Space-indented EOF does not close <<-'EOF'.
+        self.assertEqual(
+            decision(f"gh pr comment 1 -F - <<-'EOF'\n  EOF\n\t{SIGNED}\n\tEOF"),
+            "allow",
+        )
+        # CRLF line endings work for stdin heredocs.
+        self.assertEqual(
+            decision("gh pr comment 1 -F - <<'EOF'\r\nIt's fixed.\r\nEOF\r\n"),
+            "deny",
+        )
+        self.assertEqual(
+            decision(f"gh pr comment 1 -F - <<'EOF'\r\n{SIGNED}\r\nEOF\r\n"),
+            "allow",
+        )
+        # Unquoted heredoc fails open without breaking later commands.
+        self.assertEqual(
+            decision("gh pr comment 1 -F - <<EOF\nIt's fixed.\nEOF"),
+            "allow",
+        )
+        self.assertEqual(
+            decision(
+                "gh pr comment 1 -F - <<EOF\nIt's fixed.\nEOF\n"
+                "gh pr comment 2 -b 'unsigned'"
+            ),
+            "deny",
+        )
+        # Redirections alongside stdin heredoc do not break binding.
+        self.assertEqual(
+            decision("gh pr comment 1 -F - <<'EOF' 2>/dev/null\nFixed.\nEOF"),
+            "deny",
+        )
+
     def test_single_quoted_dollar_is_literal(self) -> None:
         self.assertEqual(decision("gh pr comment 1 --body 'costs $5'"), "deny")
 
@@ -295,6 +441,19 @@ class SignatureHookFailOpenTests(unittest.TestCase):
         with mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(stdout):
             ghark.hooks.signature_hook()
         self.assertEqual(stdout.getvalue(), "")
+
+    def test_non_string_cwd_does_not_crash(self) -> None:
+        payload = {
+            "cwd": 123,
+            "tool_name": "Bash",
+            "tool_input": {"command": "gh pr comment 1 -b 'Fixed.'"},
+        }
+        stdin = io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()))
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(stdout):
+            ghark.hooks.signature_hook()
+        output = json.loads(stdout.getvalue())["hookSpecificOutput"]
+        self.assertEqual(output["permissionDecision"], "deny")
 
 
 class SignatureHookEntryPointTests(unittest.TestCase):
@@ -323,7 +482,12 @@ PR_URL = "https://github.com/owner/repo/pull/12"
 
 class SubscribeContextTests(unittest.TestCase):
     def test_repo_flag_and_new_alias_count_as_create(self) -> None:
-        for command in ("gh -R owner/repo pr create --fill", "gh pr new --fill"):
+        for command in (
+            "gh -R owner/repo pr create --fill",
+            "gh -Rowner/repo pr create --fill",
+            "gh --repo=owner/repo pr create --fill",
+            "gh pr new --fill",
+        ):
             with self.subTest(command=command):
                 context = ghark.hooks.subscribe_context(_event(command=command))
                 self.assertIsNotNone(context)

@@ -4,14 +4,16 @@ Hooks run as short-lived processes on matching tool calls, so this module
 uses the standard library only.
 """
 
+import dataclasses
 import json
 import os
 import re
 import shlex
 import sys
+from collections.abc import Iterator
 from typing import Any
 
-from .models import CLAUDE_SIGNATURE, has_agent_signature
+from .models import contains_agent_signature, has_agent_signature
 
 __all__ = ["signature_hook", "subscribe_context", "subscribe_hook", "unsigned_comment"]
 
@@ -39,11 +41,12 @@ def signature_hook() -> None:
     try:
         payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
         command = payload["tool_input"]["command"]
-        cwd = payload.get("cwd") or os.getcwd()
+        raw_cwd = payload.get("cwd")
     except (ValueError, KeyError, TypeError):
         return
     if payload.get("tool_name") != "Bash" or not isinstance(command, str):
         return
+    cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else os.getcwd()
     problem = unsigned_comment(command, cwd)
     if problem is None:
         return
@@ -66,41 +69,68 @@ def unsigned_comment(command: str, cwd: str) -> str | None:
     """
     if not _MAYBE_COMMENT.search(command):
         return None
+    stripped, heredocs = _extract_heredocs(command)
     try:
-        tokens = _shell_tokens(command)
+        tokens = _shell_tokens(stripped)
     except ValueError:
-        # Unbalanced quotes, or a stdin heredoc whose text the lexer cannot
-        # read; the body is not recoverable, so allow.
+        # Unbalanced quotes; the body is not recoverable, so allow.
         return None
-    for args in _gh_invocations(tokens):
-        match _strip_global_flags(args):
+    for call in _gh_invocations(tokens, heredocs):
+        match _strip_global_flags(call.args):
             case ["pr", "comment" | "review", *rest] | ["issue", "comment", *rest]:
                 bodies = _cli_bodies(rest)
             case ["api", *rest]:
                 bodies = _api_bodies(rest)
             case _:
                 continue
-        for source, body in bodies:
-            if _is_unsigned(body, source, command, cwd):
-                return source
+        for body in bodies:
+            if _is_unsigned(body, stripped, cwd, call.heredoc):
+                return body.source
     return None
 
 
-# Body sources: ("--body", text), ("file", path), ("field body", text),
-# ("field-file body", path), ("--input", path), ("graphql", texts joined).
-_Body = tuple[str, str]
+@dataclasses.dataclass(frozen=True, slots=True)
+class _GhCall:
+    args: list[str]
+    heredoc: tuple[bool, str] | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _LiteralBody:
+    source: str
+    value: str
+    key: str = ""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _FileBody:
+    source: str
+    path: str
+    is_json: bool = False
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _GraphqlBody:
+    fields: tuple[tuple[str, str], ...]
+    source: str = "graphql"
+
+
+_Body = _LiteralBody | _FileBody | _GraphqlBody
 
 _MAYBE_COMMENT = re.compile(r"\bgh\b.*\b(?:comment|review|api)\b", re.DOTALL)
 _SEPARATORS = frozenset("();<>|&\n")
+_CMD_SEPARATORS = frozenset("();|&\n")
+_ENV_ASSIGN = re.compile(r"^[A-Za-z_]\w*=")
 _EXPANSION = re.compile(r"\$[({\w@*#?!-]|`")
 _HEREDOC = re.compile(
     r"\$\(\s*cat\s*<<-?\s*(?P<q>['\"]?)(?P<tag>\w+)(?P=q)[ \t]*\n"
     r"(?P<text>.*)\n[ \t]*(?P=tag)\s*\)",
     re.DOTALL,
 )
-_STDIN_HEREDOC = re.compile(
-    r"<<-?\s*(['\"])(?P<tag>\w+)\1[ \t]*\n(?P<text>.*?)\n[ \t]*(?P=tag)[ \t]*(?=\n|$)",
-    re.DOTALL,
+_HEREDOC_OPENER = re.compile(
+    r"<<(?P<dash>-?)[ \t]*"
+    r"(?:(?P<q>['\"])(?P<qtag>[A-Za-z_]\w*)(?P=q)|(?P<esc>\\)?(?P<tag>[A-Za-z_]\w*))"
+    r"(?=$|[ \t\r;|&)><])"
 )
 _COMMENT_ENDPOINT = re.compile(r"/(?:comments|reviews|replies)$|/reviews/\d+/events$")
 _GRAPHQL_COMMENT = re.compile(
@@ -130,10 +160,100 @@ def _denial_reason(source: str) -> str:
     )
 
 
+def _extract_heredocs(command: str) -> tuple[str, dict[str, tuple[bool, str]]]:
+    """Strip top-level heredoc bodies before shell lexing.
+
+    Each top-level heredoc opener is replaced with ``<<__GHARK_HEREDOC_n__``
+    and mapped to ``(quoted, body_text)``. Heredocs inside quoted strings
+    (such as ``"$(cat <<'EOF' ...)"``) are left untouched.
+    """
+    lines = command.split("\n")
+    out_lines: list[str] = []
+    heredocs: dict[str, tuple[bool, str]] = {}
+    quote: str | None = None
+    counter = 0
+    idx = 0
+
+    while idx < len(lines):
+        line = lines[idx]
+        idx += 1
+        pending: list[tuple[str, str, bool, bool]] = []
+        rebuilt: list[str] = []
+        j = 0
+        n = len(line)
+
+        while j < n:
+            ch = line[j]
+            if quote is None:
+                if ch == "\\":
+                    end = min(j + 2, n)
+                    rebuilt.append(line[j:end])
+                    j = end
+                elif ch in ("'", '"'):
+                    quote = ch
+                    rebuilt.append(ch)
+                    j += 1
+                elif ch == "<" and j + 1 < n and line[j + 1] == "<":
+                    if j + 2 < n and line[j + 2] == "<":
+                        rebuilt.append("<<<")
+                        j += 3
+                    elif match := _HEREDOC_OPENER.match(line, j):
+                        key = f"__GHARK_HEREDOC_{counter}__"
+                        counter += 1
+                        tag = match.group("qtag") or match.group("tag")
+                        quoted = bool(match.group("q") or match.group("esc"))
+                        strip_tabs = bool(match.group("dash"))
+                        pending.append((key, tag, strip_tabs, quoted))
+                        rebuilt.append(f"<<{key}")
+                        j = match.end()
+                    else:
+                        rebuilt.append("<<")
+                        j += 2
+                else:
+                    rebuilt.append(ch)
+                    j += 1
+            elif quote == "'":
+                if ch == "'":
+                    quote = None
+                rebuilt.append(ch)
+                j += 1
+            else:
+                if ch == "\\":
+                    end = min(j + 2, n)
+                    rebuilt.append(line[j:end])
+                    j = end
+                elif ch == '"':
+                    quote = None
+                    rebuilt.append(ch)
+                    j += 1
+                else:
+                    rebuilt.append(ch)
+                    j += 1
+
+        out_lines.append("".join(rebuilt))
+
+        for key, tag, strip_tabs, quoted in pending:
+            body_lines: list[str] = []
+            closed = False
+            while idx < len(lines):
+                body_line = lines[idx].removesuffix("\r")
+                idx += 1
+                candidate = body_line.lstrip("\t") if strip_tabs else body_line
+                if candidate == tag:
+                    closed = True
+                    break
+                body_lines.append(candidate)
+            heredocs[key] = (quoted, "\n".join(body_lines)) if closed else (False, "")
+
+    return "\n".join(out_lines), heredocs
+
+
 def _shell_tokens(command: str) -> list[str]:
     """Split ``command`` into words and one-token operators, newlines included."""
     lexer = shlex.shlex(
-        command.replace("\\\n", " "), posix=True, punctuation_chars="();<>|&\n"
+        command.replace("\\\r\n", " ").replace("\\\n", " "),
+        posix=True,
+        punctuation_chars="();<>|&\n",
     )
     lexer.whitespace_split = True
     lexer.whitespace = " \t\r"
@@ -141,17 +261,57 @@ def _shell_tokens(command: str) -> list[str]:
     return list(lexer)
 
 
-def _gh_invocations(tokens: list[str]) -> list[list[str]]:
-    """Return the arguments of each ``gh`` call, up to the next shell operator."""
-    calls = []
-    for i, token in enumerate(tokens):
-        if token == "gh" or token.endswith("/gh"):
-            args = []
-            for arg in tokens[i + 1 :]:
-                if set(arg) <= _SEPARATORS:
+def _is_cmd_separator(token: str) -> bool:
+    return bool(token) and set(token) <= _CMD_SEPARATORS
+
+
+def _is_operator(token: str) -> bool:
+    return bool(token) and set(token) <= _SEPARATORS
+
+
+def _gh_invocations(
+    tokens: list[str], heredocs: dict[str, tuple[bool, str]]
+) -> list[_GhCall]:
+    """Return each command-position ``gh`` call with its args and stdin heredoc."""
+    calls: list[_GhCall] = []
+    at_cmd = True
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if _is_cmd_separator(token):
+            at_cmd = not token.endswith(")")
+            i += 1
+            continue
+        if at_cmd and _ENV_ASSIGN.match(token):
+            i += 1
+            continue
+        if at_cmd and (token == "gh" or token.endswith("/gh")):
+            args: list[str] = []
+            heredoc: tuple[bool, str] | None = None
+            i += 1
+            while i < len(tokens):
+                arg = tokens[i]
+                if _is_cmd_separator(arg):
+                    at_cmd = not arg.endswith(")")
+                    i += 1
                     break
+                if arg == "<<" and i + 1 < len(tokens) and tokens[i + 1] in heredocs:
+                    heredoc = heredocs[tokens[i + 1]]
+                    i += 2
+                    continue
+                if _is_operator(arg):
+                    i += 1
+                    if i < len(tokens) and not _is_operator(tokens[i]):
+                        i += 1
+                    continue
                 args.append(arg)
-            calls.append(args)
+                i += 1
+            else:
+                at_cmd = False
+            calls.append(_GhCall(args, heredoc))
+            continue
+        at_cmd = False
+        i += 1
     return calls
 
 
@@ -171,26 +331,27 @@ def _strip_global_flags(args: list[str]) -> list[str]:
 
 def _cli_bodies(args: list[str]) -> list[_Body]:
     """Body sources of ``gh pr comment``, ``gh pr review`` or ``gh issue comment``."""
-    bodies = []
+    bodies: list[_Body] = []
     i = 0
     while i < len(args):
         arg = args[i]
         value = args[i + 1] if i + 1 < len(args) else None
         if arg in ("-b", "--body") and value is not None:
-            bodies.append(("--body", value))
+            bodies.append(_LiteralBody("--body", value))
             i += 1
         elif arg in ("-F", "--body-file") and value is not None:
-            bodies.append((f"file {value}", value))
+            bodies.append(_FileBody(f"file {value}", value))
             i += 1
         elif arg.startswith("--body="):
-            bodies.append(("--body", arg.removeprefix("--body=")))
+            bodies.append(_LiteralBody("--body", arg.removeprefix("--body=")))
         elif arg.startswith("--body-file="):
             path = arg.removeprefix("--body-file=")
-            bodies.append((f"file {path}", path))
+            bodies.append(_FileBody(f"file {path}", path))
         elif arg.startswith("-b") and len(arg) > 2:
-            bodies.append(("--body", arg[2:]))
+            bodies.append(_LiteralBody("--body", arg[2:]))
         elif arg.startswith("-F") and len(arg) > 2:
-            bodies.append((f"file {arg[2:]}", arg[2:]))
+            path = arg[2:]
+            bodies.append(_FileBody(f"file {path}", path))
         i += 1
     return bodies
 
@@ -199,23 +360,31 @@ def _api_bodies(args: list[str]) -> list[_Body]:
     """Body sources of a ``gh api`` call that creates a comment or review."""
     endpoint = None
     method = None
-    fields: list[tuple[str, str]] = []  # (flag, "key=value")
+    fields: list[tuple[str, str, str]] = []  # (flag, key, value)
     inputs: list[str] = []
     i = 0
     while i < len(args):
         arg = args[i]
-        flag, _, inline = arg.partition("=") if arg.startswith("--") else (arg, "", "")
-        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 2:
-            flag, inline = arg[:2], arg[2:]
+        if arg.startswith("--"):
+            flag, eq, inline = arg.partition("=")
+            has_eq = bool(eq)
+        elif arg.startswith("-") and len(arg) > 2:
+            flag, inline, has_eq = arg[:2], arg[2:], True
+        else:
+            flag, inline, has_eq = arg, "", False
         if flag in _API_VALUE_FLAGS:
-            value = inline
-            if not value and i + 1 < len(args):
+            if has_eq:
+                value = inline
+            elif i + 1 < len(args):
                 i += 1
                 value = args[i]
+            else:
+                value = ""
             if flag in ("-X", "--method"):
                 method = value.upper()
             elif flag in ("-f", "--raw-field", "-F", "--field"):
-                fields.append((flag, value))
+                key, _, field_value = value.partition("=")
+                fields.append((flag, key, field_value))
             elif flag == "--input":
                 inputs.append(value)
         elif not arg.startswith("-") and endpoint is None:
@@ -227,65 +396,78 @@ def _api_bodies(args: list[str]) -> list[_Body]:
         method = "POST" if fields or inputs else "GET"
     if method != "POST":
         return []
-    path = endpoint.split("?", 1)[0].rstrip("/")
-    if path == "graphql":
+    path = endpoint.split("?", 1)[0].strip("/")
+    if path == "graphql" or path.endswith("/graphql"):
         return _graphql_bodies(fields, inputs)
     if not _COMMENT_ENDPOINT.search(path):
         return []
-    bodies = [(f"--input {path}", path) for path in inputs]
-    for flag, field in fields:
-        key, _, value = field.partition("=")
+    bodies: list[_Body] = [
+        _FileBody(f"--input {path}", path, is_json=True) for path in inputs
+    ]
+    for flag, key, value in fields:
         if key != "body" and not key.endswith("[body]"):
             continue
         if flag in ("-F", "--field") and value.startswith("@"):
-            bodies.append((f"field-file {key}", value[1:]))
+            bodies.append(_FileBody(f"field-file {key}", value[1:]))
         else:
-            bodies.append((f"field {key}", value))
+            bodies.append(_LiteralBody(f"field {key}", value, key=key))
     return bodies
 
 
-def _graphql_bodies(fields: list[tuple[str, str]], inputs: list[str]) -> list[_Body]:
+def _graphql_bodies(
+    fields: list[tuple[str, str, str]], inputs: list[str]
+) -> list[_Body]:
     """Treat a comment mutation's fields as one body: signed if any field is."""
-    pairs = [
-        (key, value) for _, field in fields for key, _, value in (field.partition("="),)
-    ]
-    texts = [value for _, value in pairs]
-    if inputs or any(text.startswith("@") for text in texts):
+    if inputs or any(
+        flag in ("-F", "--field") and value.startswith("@") for flag, _, value in fields
+    ):
         return []  # Query or variables in a file; rare enough to allow.
+    texts = [value for _, _, value in fields]
     if not any(_GRAPHQL_COMMENT.search(text) for text in texts):
         return []
     if not any("body" in text for text in texts):
         return []  # A bare approval carries no comment text.
     if any(
-        key == "query" and CLAUDE_SIGNATURE.lower() in value.lower()
-        for key, value in pairs
+        key == "query" and contains_agent_signature(value) for _, key, value in fields
     ):
         return []  # Inline signature literal inside GraphQL query; fail open.
-    return [("graphql", "\x00".join(texts))]
+    return [_GraphqlBody(tuple((key, value) for _, key, value in fields))]
 
 
-def _is_unsigned(body: str, source: str, command: str, cwd: str) -> bool:
+def _is_unsigned(
+    body: _Body,
+    command: str,
+    cwd: str,
+    heredoc: tuple[bool, str] | None,
+) -> bool:
     """Whether ``body`` certainly lacks the signature once the shell runs."""
-    if source.startswith(("file ", "--input ", "field-file ")):
-        return _is_unsigned_file(body, source, command, cwd)
-    if source == "graphql":
-        resolved = [_literal_text(text, command) for text in body.split("\x00")]
-        if any(text is None for text in resolved):
-            return False
-        return not any(
-            has_agent_signature(text) for text in resolved if text is not None
-        )
-    text = _literal_text(body, command)
-    return text is not None and not has_agent_signature(text)
+    match body:
+        case _FileBody(path=path, is_json=is_json):
+            return _is_unsigned_file(path, is_json, command, cwd, heredoc)
+        case _GraphqlBody(fields=fields):
+            resolved = [_literal_text(value, command, key=key) for key, value in fields]
+            if any(text is None for text in resolved):
+                return False
+            return not any(
+                has_agent_signature(text) for text in resolved if text is not None
+            )
+        case _LiteralBody(value=value, key=key):
+            text = _literal_text(value, command, key=key)
+            return text is not None and not has_agent_signature(text)
 
 
-def _is_unsigned_file(path: str, source: str, command: str, cwd: str) -> bool:
+def _is_unsigned_file(
+    path: str,
+    is_json: bool,
+    command: str,
+    cwd: str,
+    heredoc: tuple[bool, str] | None,
+) -> bool:
     if path == "-":
-        # Stdin: only a complete quoted heredoc in the command is readable.
-        heredoc = _STDIN_HEREDOC.search(command)
-        if heredoc is None:
+        # Stdin: only a complete quoted heredoc attached to this gh call is readable.
+        if heredoc is None or not heredoc[0]:
             return False
-        text = heredoc["text"]
+        text = heredoc[1]
     else:
         if command.count(path) > 1:
             return False  # The command itself writes or copies this file first.
@@ -296,7 +478,7 @@ def _is_unsigned_file(path: str, source: str, command: str, cwd: str) -> bool:
                 text = f.read()
         except (OSError, UnicodeDecodeError):
             return False
-    if source.startswith("--input "):
+    if is_json:
         try:
             bodies = list(_json_bodies(json.loads(text)))
         except ValueError:
@@ -305,7 +487,7 @@ def _is_unsigned_file(path: str, source: str, command: str, cwd: str) -> bool:
     return not has_agent_signature(text)
 
 
-def _json_bodies(value: Any) -> Any:
+def _json_bodies(value: Any) -> Iterator[str]:
     """Yield every string under a ``body`` key in a JSON request payload."""
     if isinstance(value, dict):
         for key, item in value.items():
@@ -318,7 +500,7 @@ def _json_bodies(value: Any) -> Any:
             yield from _json_bodies(item)
 
 
-def _literal_text(value: str, command: str) -> str | None:
+def _literal_text(value: str, command: str, *, key: str = "") -> str | None:
     """Return the text the shell passes for ``value``, or ``None`` if unknown.
 
     The lexer drops quoting, so a ``$`` or backtick may be literal (single
@@ -326,8 +508,7 @@ def _literal_text(value: str, command: str) -> str | None:
     the command is literal; a ``$(cat <<'EOF' ...)`` body is literal; anything
     else with an expansion may receive the signature at run time.
     """
-    _, eq, field_value = value.partition("=")
-    if f"'{value}'" in command or (eq and f"'{field_value}'" in command):
+    if f"'{value}'" in command or (bool(key) and f"'{key}={value}'" in command):
         return value
     heredoc = _HEREDOC.fullmatch(value.strip())
     if heredoc is not None:
@@ -341,7 +522,9 @@ def _literal_text(value: str, command: str) -> str | None:
 
 SUBSCRIBE_TOOL = "mcp__ghark__subscribe"
 
-_PR_CREATE = re.compile(r"\bgh\s+(?:(?:-R|--repo)[\s=]\S+\s+)?pr\s+(?:create|new)\b")
+_PR_CREATE = re.compile(
+    r"\bgh\s+(?:(?:-R(?:\s+|=)?|--repo[\s=])\S+\s+)?pr\s+(?:create|new)\b"
+)
 _PR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 
 
