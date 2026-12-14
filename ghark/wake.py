@@ -37,14 +37,14 @@ import logging
 import math
 import os
 import pathlib
-import re
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, TextIO
 
-from .models import PullRequestRef
+from .models import PullRequestRef, is_valid_session_id, validate_session_id
 
 __all__ = [
     "FLAG_VERSION",
@@ -98,9 +98,6 @@ QUIET = 0
 #: launched this one from a shell.
 ANCESTOR_DEPTH = 2
 
-#: Session IDs name files, so only these characters are accepted.
-_SESSION_ID = re.compile(r"[\w-]{1,128}")
-
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class WakeFlag:
@@ -149,7 +146,13 @@ def wake_hook() -> None:
     sys.exit(WAKE)
 
 
-def wait(session: str, deadline: float, claude: int | None = None) -> str | None:
+def wait(
+    session: str,
+    deadline: float,
+    claude: int | None = None,
+    *,
+    state_dir: pathlib.Path | None = None,
+) -> str | None:
     """Block until this session should wake; return what to tell Claude.
 
     Return ``None`` at once when another waiter holds this session, and
@@ -159,8 +162,11 @@ def wait(session: str, deadline: float, claude: int | None = None) -> str | None
     :param deadline: ``time.monotonic()`` value at which to wake regardless.
     :param claude: Claude Code's process ID, which finds this session's server
         when the server knows the session by an earlier ID.
+    :param state_dir: State directory override; defaults to
+        ``ghark_state_dir()``.
     """
-    with _exclusive(_waiter_file(session)) as held:
+    directory = _resolve_state_dir(state_dir)
+    with _exclusive(_waiter_file(session, state_dir=directory)) as held:
         if not held:
             return None
         last_served = time.monotonic()
@@ -168,11 +174,15 @@ def wait(session: str, deadline: float, claude: int | None = None) -> str | None
         while True:
             now = time.monotonic()
             flag: WakeFlag | None = None
-            served = _served_session(session, claude, cached=cached)
+            served = _served_session(
+                session, claude, cached=cached, state_dir=directory
+            )
             cached = served.session if served is not None else None
             if served is not None:
                 last_served = now
-                flag = _read_flag(served.session, expected_pid=served.pid)
+                flag = _read_flag(
+                    served.session, expected_pid=served.pid, state_dir=directory
+                )
             if now - last_served >= SERVER_GRACE:
                 return None
             message = wake_message(flag, overdue=now >= deadline)
@@ -233,7 +243,7 @@ def hook_session_id(event: Any, environ: Mapping[str, str]) -> str | None:
     :param event: The decoded hook input, which may be malformed.
     """
     session = event.get("session_id") if isinstance(event, dict) else None
-    if isinstance(session, str) and _SESSION_ID.fullmatch(session):
+    if isinstance(session, str) and is_valid_session_id(session):
         return session
     return claude_session_id(environ)
 
@@ -256,27 +266,35 @@ def server_lease(
     ancestors: Sequence[int] = (),
     *,
     pid: int | None = None,
+    state_dir: pathlib.Path | None = None,
 ) -> Iterator[bool]:
     """Hold this session's lease while serving, after lowering a stale flag.
 
-    The flag is lowered before the lease is taken, so a waiter never trusts a
-    flag left by an earlier server. An earlier server that is still exiting
-    gets ``LEASE_WAIT`` seconds to let go; past that the server runs without
-    the lease, and waiters treat it as absent without touching the live
-    server's flag. Yields whether this server won the lease.
+    Any stale flag is cleared once the exclusive lease lock is acquired, before
+    recording this server's PID; waiters require ``lease_pid`` to match the
+    live lease, so they never trust a stale flag from an earlier server. An
+    earlier server that is still exiting gets ``LEASE_WAIT`` seconds to let go;
+    past that the server runs without the lease, and waiters treat it as absent
+    without touching the live server's flag. Yields whether this server won the
+    lease.
 
     :param ancestors: The server's ancestor process IDs, written into the lease
         so a waiter whose session ID has changed can still find it.
     :param pid: The server process ID to record in the lease; defaults to
         ``os.getpid()``.
+    :param state_dir: State directory override; defaults to
+        ``ghark_state_dir()``.
     """
-    if not _leased(session):
-        clear_flag(session)
-    lease_pid = os.getpid() if pid is None else pid
-    lease = _lease_file(session)
+    validate_session_id(session)
+    raw_pid = os.getpid() if pid is None else pid
+    lease_pid = _valid_pid(raw_pid)
+    if lease_pid is None:
+        raise ValueError(f"Invalid server PID: {raw_pid!r}")
+    directory = _resolve_state_dir(state_dir)
+    lease = _lease_file(session, state_dir=directory)
     with _exclusive(lease, wait=LEASE_WAIT) as lock:
         if lock is not None:
-            clear_flag(session)
+            clear_flag(session, state_dir=directory)
             payload = {
                 "version": LEASE_VERSION,
                 "pid": lease_pid,
@@ -292,7 +310,14 @@ def server_lease(
             yield lock is not None
         finally:
             if lock is not None:
-                clear_flag(session)
+                try:
+                    clear_flag(session, state_dir=directory)
+                except OSError:
+                    logger.warning(
+                        "Could not clear wake flag for session %s on exit.",
+                        session,
+                        exc_info=True,
+                    )
 
 
 def server_ancestors() -> tuple[int, ...]:
@@ -315,14 +340,18 @@ def raise_flag(
     merged: Iterable[PullRequestRef] = (),
     closed: Iterable[PullRequestRef] = (),
     lease_pid: int | None = None,
+    state_dir: pathlib.Path | None = None,
 ) -> None:
     """Flag unread review requests and PR outcomes for this session's waiter.
 
     Writes a versioned JSON payload with ``lease_pid`` and non-empty trigger
     lists atomically.
     """
-    if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
-        raise ValueError(f"Invalid session ID: {session!r}")
+    validate_session_id(session)
+    raw_pid = os.getpid() if lease_pid is None else lease_pid
+    resolved_pid = _valid_pid(raw_pid)
+    if resolved_pid is None:
+        raise ValueError(f"Invalid lease PID: {raw_pid!r}")
 
     triggers: dict[str, list[str]] = {}
     for name, refs in (
@@ -333,46 +362,64 @@ def raise_flag(
         pr_list = [str(pr) for pr in refs]
         if pr_list:
             triggers[name] = pr_list
+    if not triggers:
+        raise ValueError("At least one PR trigger is required to raise a wake flag.")
 
     payload = {
         "version": FLAG_VERSION,
-        "lease_pid": os.getpid() if lease_pid is None else lease_pid,
+        "lease_pid": resolved_pid,
         "triggers": triggers,
     }
     content = json.dumps(payload) + "\n"
 
-    flag = pending_flag(session)
+    flag = pending_flag(session, state_dir=state_dir)
     flag.parent.mkdir(parents=True, exist_ok=True)
-    staging = flag.with_name(f".{flag.name}.{os.getpid()}.tmp")
+    staging_path: pathlib.Path | None = None
     try:
-        staging.write_text(content, encoding="utf-8")
-        staging.replace(flag)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=flag.parent,
+            prefix=f".{flag.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as staging:
+            staging_path = pathlib.Path(staging.name)
+            staging.write(content)
+        os.replace(staging_path, flag)
     finally:
-        staging.unlink(missing_ok=True)
+        if staging_path is not None:
+            with contextlib.suppress(OSError):
+                staging_path.unlink(missing_ok=True)
 
 
-def clear_flag(session: str) -> None:
+def clear_flag(session: str, *, state_dir: pathlib.Path | None = None) -> None:
     """Lower this session's flag; ``pending_events`` has drained the queue."""
-    pending_flag(session).unlink(missing_ok=True)
+    pending_flag(session, state_dir=state_dir).unlink(missing_ok=True)
 
 
-def sweep_state(now: float) -> None:
+def sweep_state(now: float, *, state_dir: pathlib.Path | None = None) -> None:
     """Delete state files abandoned by sessions that ended long ago.
 
     A file is abandoned when it is older than ``ABANDONED_AGE`` and, if it is a
-    lock, unlocked. Persisted ``<session>.state.json`` files, staging ``.tmp``
-    files, and legacy ``<pid>.wake`` files go the same way.
+    lock, unlocked. Persisted ``<session>.state.json`` and ``<session>.pending``
+    files are preserved while their session lease is held or recently active.
+    Staging ``.tmp`` files and legacy ``<pid>.wake`` files go the same way.
 
     :param now: ``time.time()`` value to measure age from.
+    :param state_dir: State directory override; defaults to
+        ``ghark_state_dir()``.
     """
+    directory = _resolve_state_dir(state_dir)
     try:
-        entries = list(ghark_state_dir().iterdir())
+        entries = list(directory.iterdir())
     except OSError:
         return
     for path in entries:
+        is_state = path.name.endswith(".state.json")
         if not (
             path.suffix in {".alive", ".waiter", ".pending", ".tmp", ".wake"}
-            or path.name.endswith(".state.json")
+            or is_state
         ):
             continue
         with contextlib.suppress(OSError):
@@ -382,6 +429,15 @@ def sweep_state(now: float) -> None:
                 with _exclusive(path) as held:
                     if held:
                         path.unlink()
+            elif is_state or path.suffix == ".pending":
+                session_id = (
+                    path.name.removesuffix(".state.json") if is_state else path.stem
+                )
+                if is_valid_session_id(session_id) and _session_is_active(
+                    session_id, now, state_dir=directory
+                ):
+                    continue
+                path.unlink()
             else:
                 path.unlink()
 
@@ -389,9 +445,11 @@ def sweep_state(now: float) -> None:
 # --- Files and environment ----------------------------------------------------
 
 
-def pending_flag(session: str) -> pathlib.Path:
+def pending_flag(
+    session: str, *, state_dir: pathlib.Path | None = None
+) -> pathlib.Path:
     """Flag for this session's unread review requests, merges, or closes."""
-    return ghark_state_dir() / f"{session}.pending"
+    return _resolve_state_dir(state_dir) / f"{validate_session_id(session)}.pending"
 
 
 def claude_session_id(environ: Mapping[str, str] = os.environ) -> str | None:
@@ -400,13 +458,12 @@ def claude_session_id(environ: Mapping[str, str] = os.environ) -> str | None:
     An ID that could not safely name a file counts as absent.
     """
     session = environ.get("CLAUDE_CODE_SESSION_ID", "")
-    return session if _SESSION_ID.fullmatch(session) else None
+    return session if is_valid_session_id(session) else None
 
 
 def claude_pid(environ: Mapping[str, str] = os.environ) -> int | None:
     """Claude Code's process ID, which Claude Code sets in its hooks' env."""
-    pid = environ.get("CLAUDE_PID", "")
-    return int(pid) if pid.isdigit() and int(pid) > 1 else None
+    return _parse_ascii_pid(environ.get("CLAUDE_PID", ""))
 
 
 def ghark_state_dir() -> pathlib.Path:
@@ -415,18 +472,54 @@ def ghark_state_dir() -> pathlib.Path:
     return pathlib.Path(state) / "ghark"
 
 
-def _lease_file(session: str) -> pathlib.Path:
-    return ghark_state_dir() / f"{session}.alive"
+def _resolve_state_dir(state_dir: pathlib.Path | None) -> pathlib.Path:
+    return ghark_state_dir() if state_dir is None else state_dir
 
 
-def _waiter_file(session: str) -> pathlib.Path:
-    return ghark_state_dir() / f"{session}.waiter"
+def _lease_file(session: str, *, state_dir: pathlib.Path | None = None) -> pathlib.Path:
+    return _resolve_state_dir(state_dir) / f"{validate_session_id(session)}.alive"
 
 
-def _read_flag(session: str, *, expected_pid: int | None = None) -> WakeFlag | None:
-    """Read and validate ``session``'s ``.pending`` JSON flag, else ``None``."""
+def _waiter_file(
+    session: str, *, state_dir: pathlib.Path | None = None
+) -> pathlib.Path:
+    return _resolve_state_dir(state_dir) / f"{validate_session_id(session)}.waiter"
+
+
+def _valid_pid(value: Any) -> int | None:
+    return value if type(value) is int and value > 1 else None
+
+
+def _parse_ascii_pid(token: str, *, min_pid: int = 2) -> int | None:
+    if not (token.isascii() and token.isdigit()):
+        return None
+    pid = int(token)
+    return pid if pid >= min_pid else None
+
+
+def _session_is_active(session: str, now: float, *, state_dir: pathlib.Path) -> bool:
+    if _leased(session, state_dir=state_dir):
+        return True
     try:
-        raw = pending_flag(session).read_text(encoding="utf-8")
+        alive_stat = _lease_file(session, state_dir=state_dir).stat()
+    except OSError:
+        return False
+    return now - alive_stat.st_mtime < ABANDONED_AGE
+
+
+def _read_flag(
+    session: str,
+    *,
+    expected_pid: int | None = None,
+    state_dir: pathlib.Path | None = None,
+) -> WakeFlag | None:
+    """Read and validate ``session``'s ``.pending`` JSON flag, else ``None``."""
+    flag_path = pending_flag(session, state_dir=state_dir)
+    expected = _valid_pid(expected_pid)
+    if expected is None:
+        return None
+    try:
+        raw = flag_path.read_text(encoding="utf-8")
     except (FileNotFoundError, OSError, UnicodeDecodeError):
         return None
     try:
@@ -438,9 +531,8 @@ def _read_flag(session: str, *, expected_pid: int | None = None) -> WakeFlag | N
     version = payload.get("version")
     if type(version) is not int or version != FLAG_VERSION:
         return None
-    raw_pid = payload.get("lease_pid")
-    lease_pid = raw_pid if type(raw_pid) is int and raw_pid > 0 else None
-    if expected_pid is not None and lease_pid != expected_pid:
+    lease_pid = _valid_pid(payload.get("lease_pid"))
+    if lease_pid is None or lease_pid != expected:
         return None
     raw_triggers = payload.get("triggers")
     if not isinstance(raw_triggers, dict):
@@ -458,7 +550,11 @@ def _read_flag(session: str, *, expected_pid: int | None = None) -> WakeFlag | N
 
 
 def _served_session(
-    session: str, claude: int | None, *, cached: str | None = None
+    session: str,
+    claude: int | None,
+    *,
+    cached: str | None = None,
+    state_dir: pathlib.Path | None = None,
 ) -> _LiveLease | None:
     """The live server lease serving this session, if any.
 
@@ -466,30 +562,32 @@ def _served_session(
     ancestors still include ``claude``. Failing both, scan for a leased server
     that descends from ``claude``.
     """
-    own = _live_lease(session)
+    directory = _resolve_state_dir(state_dir)
+    own = _live_lease(session, state_dir=directory)
     if own is not None:
         return own
     if claude is None:
         return None
     if cached is not None and cached != session:
-        fallback = _live_lease(cached)
+        fallback = _live_lease(cached, state_dir=directory)
         if fallback is not None and claude in fallback.ancestors:
             return fallback
     try:
-        leases = sorted(ghark_state_dir().glob("*.alive"))
+        leases = sorted(directory.glob("*.alive"))
     except OSError:
         return None
     for lease_path in leases:
-        if not _SESSION_ID.fullmatch(lease_path.stem):
+        if not is_valid_session_id(lease_path.stem):
             continue
-        candidate = _live_lease(lease_path.stem)
+        candidate = _live_lease(lease_path.stem, state_dir=directory)
         if candidate is not None and claude in candidate.ancestors:
             return candidate
     return None
 
 
 def _parse_ancestors(text: str) -> tuple[int, ...]:
-    return tuple(int(tok) for tok in text.split() if tok.isdigit() and int(tok) > 0)
+    pids = (_parse_ascii_pid(tok) for tok in text.split())
+    return tuple(pid for pid in pids if pid is not None)
 
 
 def _parse_lease(text: str) -> tuple[int | None, tuple[int, ...]]:
@@ -506,24 +604,23 @@ def _parse_lease(text: str) -> tuple[int | None, tuple[int, ...]]:
     version = payload.get("version")
     if type(version) is not int or version != LEASE_VERSION:
         return None, ()
-    raw_pid = payload.get("pid")
-    pid = raw_pid if type(raw_pid) is int and raw_pid > 1 else None
+    pid = _valid_pid(payload.get("pid"))
     raw_ancestors = payload.get("ancestors")
     if isinstance(raw_ancestors, list):
         ancestors = tuple(
-            ancestor
-            for ancestor in raw_ancestors
-            if type(ancestor) is int and ancestor > 0
+            ancestor for ancestor in raw_ancestors if _valid_pid(ancestor) is not None
         )
     else:
         ancestors = ()
     return pid, ancestors
 
 
-def _live_lease(session: str) -> _LiveLease | None:
+def _live_lease(
+    session: str, *, state_dir: pathlib.Path | None = None
+) -> _LiveLease | None:
     """Live server lease metadata for ``session``, or ``None`` if not held."""
     try:
-        with _lease_file(session).open() as lease:
+        with _lease_file(session, state_dir=state_dir).open(encoding="utf-8") as lease:
             try:
                 fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -536,16 +633,6 @@ def _live_lease(session: str) -> _LiveLease | None:
             return None
     except OSError:
         return None
-
-
-def _lease_ancestors(lease: pathlib.Path) -> tuple[int, ...]:
-    """The ancestor IDs a server wrote into its lease; empty if unreadable."""
-    try:
-        text = lease.read_text()
-    except (OSError, UnicodeDecodeError):
-        return ()
-    _, ancestors = _parse_lease(text)
-    return ancestors
 
 
 def _parent_pid(pid: int) -> int:
@@ -562,12 +649,12 @@ def _parent_pid(pid: int) -> int:
     except (OSError, subprocess.SubprocessError):
         return 0
     parent = result.stdout.strip()
-    return int(parent) if parent.isdigit() else 0
+    return _parse_ascii_pid(parent, min_pid=1) or 0
 
 
-def _leased(session: str) -> bool:
+def _leased(session: str, *, state_dir: pathlib.Path | None = None) -> bool:
     """Whether a server holds this session's lease."""
-    return _live_lease(session) is not None
+    return _live_lease(session, state_dir=state_dir) is not None
 
 
 @contextlib.contextmanager
@@ -577,7 +664,7 @@ def _exclusive(path: pathlib.Path, wait: float = 0) -> Iterator[TextIO | None]:
     :param wait: Seconds to keep trying before giving up.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as lock:
+    with path.open("a+", encoding="utf-8") as lock:
         yield lock if _lock(lock, time.monotonic() + wait) else None
 
 

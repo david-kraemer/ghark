@@ -33,6 +33,8 @@ __all__ = [
     "bound_diff_hunk",
     "contains_agent_signature",
     "has_agent_signature",
+    "is_valid_session_id",
+    "validate_session_id",
 ]
 
 
@@ -695,10 +697,23 @@ def has_agent_signature(text: str) -> bool:
     return False
 
 
+def is_valid_session_id(session: str) -> bool:
+    """Whether ``session`` is a safe ASCII session identifier for state filenames."""
+    return isinstance(session, str) and bool(_SESSION_ID.fullmatch(session))
+
+
+def validate_session_id(session: str) -> str:
+    """Return ``session`` if valid for state filenames, else raise ``ValueError``."""
+    if not is_valid_session_id(session):
+        raise ValueError(f"Invalid session ID: {session!r}")
+    return session
+
+
 CLAUDE_SIGNATURE = "Generated with [Claude Code]"
 _REQUEST_KINDS = frozenset(
     {ActivityKind.REVIEW, ActivityKind.COMMENT, ActivityKind.THREAD_COMMENT}
 )
+_SESSION_ID = re.compile(r"[\w-]{1,128}", re.ASCII)
 _SLUG = re.compile(r"[A-Za-z0-9_.-]+")
 _PR_URL = re.compile(
     r"^https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9]\d*)"
