@@ -52,12 +52,46 @@ class PullRequestReferenceTests(unittest.TestCase):
             ),
             expected,
         )
+        for url in (
+            "https://github.com/owner/repo/pull/12/files",
+            "https://github.com/owner/repo/pull/12/files?w=1#diff-abc",
+            "https://github.com/owner/repo/pull/12/commits",
+            "https://github.com/owner/repo/pull/12/commits/0123abcd",
+            "https://github.com/owner/repo/pull/12/checks",
+            "https://github.com/owner/repo/pull/12#issuecomment-123",
+            "https://github.com/owner/repo/pull/12#pullrequestreview-456",
+            "https://github.com/owner/repo/pull/12#discussion_r789",
+            "https://github.com/owner/repo/pull/12/?foo=1#issuecomment-123",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(ghark.models.PullRequestRef.from_input(url), expected)
+
+    def test_identity_is_case_insensitive_while_preserving_display(self) -> None:
+        upper = ghark.models.PullRequestRef("Owner", "Repo", 12)
+        lower = ghark.models.PullRequestRef("owner", "repo", 12)
+        self.assertEqual(upper, lower)
+        self.assertEqual(hash(upper), hash(lower))
+        self.assertEqual(str(upper), "Owner/Repo#12")
+
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        state = ghark.session.SessionState()
+        self.assertTrue(
+            state.subscribe(upper, ghark.models.Baseline(_snapshot(), None, cursor))
+        )
+        self.assertFalse(
+            state.subscribe(lower, ghark.models.Baseline(_snapshot(), None, cursor))
+        )
+        self.assertIsNotNone(state.watch(lower))
+        self.assertTrue(state.unsubscribe(lower))
+        self.assertIsNone(state.watch(upper))
 
     def test_reject_invalid_reference(self) -> None:
-        with self.assertRaises(ValueError):
-            ghark.models.PullRequestRef.from_input(
-                "https://example.com/owner/repo/pull/12"
-            )
+        for bad in (
+            "https://example.com/owner/repo/pull/12",
+            "https://github.com/owner/repo/pull/12/unknown",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ghark.models.PullRequestRef.from_input(bad)
 
     def test_reject_invalid_direct_reference(self) -> None:
         with self.assertRaises(ValueError):
@@ -163,6 +197,30 @@ class DomainRecordTests(unittest.TestCase):
     def test_snapshot_requires_status_enums(self) -> None:
         with self.assertRaises(TypeError):
             dataclasses.replace(_snapshot(), status="MERGED")
+
+    def test_transient_unknown_mergeability_is_suppressed(self) -> None:
+        previous = _snapshot()
+        unknown = dataclasses.replace(
+            previous,
+            mergeable=ghark.models.Mergeability.UNKNOWN,
+            merge_state=ghark.models.MergeState.UNKNOWN,
+        )
+        conflicting = dataclasses.replace(
+            previous,
+            mergeable=ghark.models.Mergeability.CONFLICTING,
+            merge_state=ghark.models.MergeState.DIRTY,
+        )
+
+        self.assertEqual(unknown.changes_from(previous, ()), ())
+        self.assertEqual(
+            conflicting.changes_from(unknown, ()),
+            (
+                ghark.models.SnapshotChange(
+                    ghark.models.ActivityKind.MERGEABILITY,
+                    "Merge state: CONFLICTING, DIRTY",
+                ),
+            ),
+        )
 
 
 class SessionStateTests(unittest.TestCase):
@@ -624,10 +682,30 @@ class ReviewerRequestTests(unittest.TestCase):
     def test_signed_comment_is_not_actionable(self) -> None:
         body = "Renamed.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
         self.assertFalse(_event("THREAD_COMMENT", body, "reviewer").actionable)
+        self.assertFalse(_event("REVIEW", f"COMMENTED: {body}", "reviewer").actionable)
+
+    def test_reviewer_quoting_signed_comment_is_still_actionable(self) -> None:
+        quoted_above = (
+            "> Renamed.\n"
+            "> \n"
+            "> 🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n"
+            "Actually, keep the original name."
+        )
+        quoted_below = (
+            "Please revert this.\n\n"
+            "> Renamed.\n"
+            "> 🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+        )
+        self.assertTrue(_event("COMMENT", quoted_above, "reviewer").actionable)
+        self.assertTrue(_event("COMMENT", quoted_below, "reviewer").actionable)
 
     def test_bare_approval_is_not_actionable(self) -> None:
         self.assertFalse(_event("REVIEW", "APPROVED", "reviewer").actionable)
+        self.assertFalse(_event("REVIEW", "DISMISSED", "reviewer").actionable)
         self.assertTrue(_event("REVIEW", "CHANGES_REQUESTED", "reviewer").actionable)
+        self.assertTrue(
+            _event("REVIEW", "DISMISSED: Follow up here.", "reviewer").actionable
+        )
 
     def test_status_change_is_not_actionable(self) -> None:
         self.assertFalse(_event("CHECKS", "Checks: SUCCESS → FAILURE").actionable)

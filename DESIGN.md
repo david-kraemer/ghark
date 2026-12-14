@@ -170,12 +170,13 @@ the earlier Monitor design.
 
 ## Restart discovery
 
-Claude Code starts a new server process when a session resumes or restarts.
-The model has no reason to subscribe again. Without discovery, review on PRs
-that already exist would never wake it. Writing subscriptions to disk would
-require keying them to a session that outlives its process. Claude Code exposes
-no stable identifier for that. The git checkout is a durable record that
-already exists, so the server derives its subscriptions from it.
+Claude Code starts a new server process when a session restarts or is resumed
+in a new Claude Code process. The model has no reason to subscribe again.
+Without discovery, review on PRs that already exist would never wake it.
+Rather than persisting subscriptions on disk keyed by `CLAUDE_CODE_SESSION_ID`
+(which changes on `/resume` and would need lifecycle cleanup), the server
+derives its subscriptions from the git checkout, a durable record that already
+exists.
 
 At startup a background task in the server lifespan does the following. It
 starts after initialization, so initialization does not wait for it.
@@ -193,9 +194,9 @@ starts after initialization, so initialization does not wait for it.
    keeps the remotes on `github.com`.
 3. It makes one paginated GraphQL query for the viewer's open PRs. It keeps the
    PRs whose repository matches a remote, ignoring case, and whose head branch
-   is the checked-out branch. Matching every local branch subscribed each spade
-   session to ten open PRs, some long idle, so every review would have woken
-   every session in the repository.
+   is the checked-out branch. Matching every local branch would subscribe a
+   session in a busy repository to many open PRs, some long idle, so every
+   review would wake every session in the repository.
 4. It subscribes to each matching PR through the same path as the `subscribe`
    tool, which sets the baseline and resolves the default reviewer.
 

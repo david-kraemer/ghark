@@ -73,7 +73,7 @@ def unsigned_comment(command: str, cwd: str) -> str | None:
         # read; the body is not recoverable, so allow.
         return None
     for args in _gh_invocations(tokens):
-        match args:
+        match _strip_global_flags(args):
             case ["pr", "comment" | "review", *rest] | ["issue", "comment", *rest]:
                 bodies = _cli_bodies(rest)
             case ["api", *rest]:
@@ -149,6 +149,20 @@ def _gh_invocations(tokens: list[str]) -> list[list[str]]:
                 args.append(arg)
             calls.append(args)
     return calls
+
+
+def _strip_global_flags(args: list[str]) -> list[str]:
+    """Skip leading global ``gh`` flags such as ``-R`` / ``--repo``."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-R", "--repo"):
+            i += 2
+        elif arg.startswith("--repo=") or (arg.startswith("-R") and len(arg) > 2):
+            i += 1
+        else:
+            break
+    return args[i:]
 
 
 def _cli_bodies(args: list[str]) -> list[_Body]:

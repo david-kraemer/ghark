@@ -20,7 +20,8 @@ open. It stops when the session ends.
 ## Requirements
 
 - Python 3.11 or later
-- A GitHub personal access token in `GH_TOKEN` or `GITHUB_TOKEN`
+- A GitHub personal access token in `GH_TOKEN` or `GITHUB_TOKEN`, or an active
+  `gh` login (`gh auth token` is used as a fallback)
 - `uv` to run the server
 - Claude Code for channel delivery; other clients can use `pending_events`
 

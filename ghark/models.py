@@ -75,7 +75,7 @@ class CheckState(enum.StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
+@dataclasses.dataclass(frozen=True, slots=True, eq=False)
 class PullRequestRef:
     owner: str
     repo: str
@@ -86,6 +86,17 @@ class PullRequestRef:
             raise ValueError("PR owner and repository must be valid GitHub names.")
         if type(self.number) is not int or self.number < 1:
             raise ValueError("PR number must be positive.")
+
+    def _identity(self) -> tuple[str, str, int]:
+        return (self.owner.lower(), self.repo.lower(), self.number)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, PullRequestRef):
+            return NotImplemented
+        return self._identity() == other._identity()
+
+    def __hash__(self) -> int:
+        return hash(self._identity())
 
     def __str__(self) -> str:
         return f"{self.owner}/{self.repo}#{self.number}"
@@ -179,6 +190,9 @@ class PullRequestSnapshot:
         if (previous.mergeable, previous.merge_state) != (
             self.mergeable,
             self.merge_state,
+        ) and not (
+            self.mergeable is Mergeability.UNKNOWN
+            and self.merge_state is MergeState.UNKNOWN
         ):
             changes.append(
                 SnapshotChange(
@@ -243,8 +257,11 @@ class ActivityEvent:
         actionable = (
             self.kind in _REQUEST_KINDS
             and self.actor.lower() in reviewers
-            and self.raw_summary != _BARE_APPROVAL
-            and CLAUDE_SIGNATURE.lower() not in self.raw_summary.lower()
+            and not (
+                self.kind is ActivityKind.REVIEW
+                and self.raw_summary in _NON_ACTIONABLE_REVIEWS
+            )
+            and not _has_trailing_signature(self.raw_summary)
         )
         return dataclasses.replace(self, actionable=actionable)
 
@@ -471,13 +488,24 @@ class ChannelMessage:
         }
 
 
+def _has_trailing_signature(text: str) -> bool:
+    """Whether ``CLAUDE_SIGNATURE`` is on the last non-empty, non-quoted line."""
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(">"):
+            continue
+        return CLAUDE_SIGNATURE.lower() in stripped.lower()
+    return False
+
+
 CLAUDE_SIGNATURE = "Generated with [Claude Code]"
 _REQUEST_KINDS = frozenset(
     {ActivityKind.REVIEW, ActivityKind.COMMENT, ActivityKind.THREAD_COMMENT}
 )
-_BARE_APPROVAL = "APPROVED"
+_NON_ACTIONABLE_REVIEWS = frozenset({"APPROVED", "DISMISSED"})
 _SLUG = re.compile(r"[A-Za-z0-9_.-]+")
 _PR_URL = re.compile(
-    r"^https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9]\d*)/?(?:\?.*)?$"
+    r"^https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9]\d*)"
+    r"(?:/(?:files|commits(?:/[0-9a-fA-F]+)?|checks))?/?(?:\?[^#]*)?(?:#.*)?$"
 )
 _PR_REF = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([1-9]\d*)$")

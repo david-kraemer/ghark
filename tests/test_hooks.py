@@ -69,6 +69,24 @@ class SignatureHookCliTests(unittest.TestCase):
         self.assertEqual(decision("gh issue comment 9 --body 'ok'"), "deny")
         self.assertEqual(decision(f"gh issue comment 9 --body '{SIGNED}'"), "allow")
 
+    def test_global_repo_flags_before_subcommand(self) -> None:
+        for prefix in (
+            "gh -R owner/repo",
+            "gh --repo owner/repo",
+            "gh --repo=owner/repo",
+            "gh -Rowner/repo",
+        ):
+            for subcommand in (
+                "pr comment 12",
+                "pr review 12 --comment",
+                "issue comment 9",
+            ):
+                with self.subTest(prefix=prefix, subcommand=subcommand):
+                    self.assertEqual(decision(f"{prefix} {subcommand} -b 'hi'"), "deny")
+                    self.assertEqual(
+                        decision(f"{prefix} {subcommand} -b '{SIGNED}'"), "allow"
+                    )
+
     def test_compound_command_checks_each_gh_call(self) -> None:
         command = f"cd repo && git push && gh pr comment 1 -b '{SIGNED}'\n"
         self.assertEqual(decision(command), "allow")
