@@ -4822,15 +4822,15 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(raw["reviewers"], ["alice", "bob"])
         self.assertEqual(
             [entry["pr"]["number"] for entry in raw["watches"]],
-            [20, 3],
+            [3, 20],
         )
-        self.assertEqual(raw["watches"][0]["seen_comment_ids"], [10, 20, 30])
-        self.assertEqual(raw["watches"][0]["pending_review_ids"], [2, 7])
+        self.assertEqual(raw["watches"][1]["seen_comment_ids"], [10, 20, 30])
+        self.assertEqual(raw["watches"][1]["pending_review_ids"], [2, 7])
 
         loaded = ghark.store.load_session(self.state_dir, "session-1")
         assert loaded is not None
         self.assertEqual(loaded.reviewers, frozenset({"alice", "bob"}))
-        self.assertEqual(loaded.watches, (watch_b, watch_a))
+        self.assertEqual(loaded.watches, (watch_a, watch_b))
 
     def test_load_missing_file_returns_none_silently(self) -> None:
         with self.assertNoLogs("ghark", "WARNING"):
@@ -4839,12 +4839,15 @@ class SessionStoreTests(unittest.TestCase):
     def test_load_corrupt_wrong_version_and_non_dict_warn_and_return_none(self) -> None:
         path = ghark.store.state_file(self.state_dir, "s1")
         cases = [
-            ("{not json", "corrupt"),
-            ("[]", "root"),
+            ("{not json", "json"),
+            ("[]", "object"),
             (json.dumps({"version": 2, "watches": [], "reviewers": []}), "version"),
             (json.dumps({"version": True, "watches": [], "reviewers": []}), "version"),
+            (json.dumps({"version": "1", "watches": [], "reviewers": []}), "version"),
+            (json.dumps({"version": 1.0, "watches": [], "reviewers": []}), "version"),
             (json.dumps({"watches": []}), "version"),
             (json.dumps({"version": 1, "watches": "bad"}), "watches"),
+            (json.dumps({"version": 1, "watches": None}), "watches"),
         ]
         for content, expected_word in cases:
             with self.subTest(content=content):
@@ -4853,6 +4856,7 @@ class SessionStoreTests(unittest.TestCase):
                     self.assertIsNone(ghark.store.load_session(self.state_dir, "s1"))
                 self.assertIn("s1", logs.output[0])
                 self.assertIn(expected_word, logs.output[0].lower())
+                self.assertNotIn("\n", logs.output[0])
 
         # Invalid UTF-8 bytes also degrade gracefully with a warning.
         path.write_bytes(b"\xff\xfe\xfd")
@@ -5249,11 +5253,228 @@ class SessionStoreTests(unittest.TestCase):
             logs.output,
         )
 
+    def test_load_rejects_numeric_and_date_only_timestamps_and_normalizes_iso_offsets(
+        self,
+    ) -> None:
+        def watch_entry(
+            number: int, review_cursor: Any, subscribed_at: Any
+        ) -> dict[str, Any]:
+            return {
+                "pr": {"owner": "owner", "repo": "repo", "number": number},
+                "snapshot": {
+                    "status": "OPEN",
+                    "mergeable": "MERGEABLE",
+                    "merge_state": "CLEAN",
+                    "head_oid": "abc",
+                    "checks": "SUCCESS",
+                    "title": "Title",
+                    "url": f"https://github.com/owner/repo/pull/{number}",
+                },
+                "timeline_cursor": "c1",
+                "review_cursor": review_cursor,
+                "subscribed_at": subscribed_at,
+                "seen_comment_ids": [],
+                "pending_review_ids": [],
+                "updated_at": "",
+            }
+
+        bad_timestamps = (
+            "1800000000",
+            "1900000000.5",
+            "-1",
+            "1700000000000",
+            "2026-01-01",
+        )
+        bad_entries = [
+            watch_entry(i + 1, bad_ts, "2026-01-01T00:00:00Z")
+            for i, bad_ts in enumerate(bad_timestamps)
+        ] + [
+            watch_entry(i + 20, "2026-01-01T00:00:00Z", bad_ts)
+            for i, bad_ts in enumerate(bad_timestamps)
+        ]
+
+        valid_entries = [
+            watch_entry(101, "2026-01-01T00:00:00+05", "2026-01-01T00:00:00+05"),
+            watch_entry(102, "2026-01-01T00:00:00+05:30", "2026-01-01T00:00:00+05:30"),
+            watch_entry(103, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        ]
+
+        path = ghark.store.state_file(self.state_dir, "s-ts")
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "reviewers": [],
+                    "watches": [*bad_entries, *valid_entries],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with self.assertLogs("ghark", "WARNING") as logs:
+            loaded = ghark.store.load_session(self.state_dir, "s-ts")
+
+        assert loaded is not None
+        self.assertEqual(len(logs.output), len(bad_entries))
+        self.assertEqual([w.pr.number for w in loaded.watches], [101, 102, 103])
+        expected_times = [
+            datetime.datetime(2025, 12, 31, 19, 0, tzinfo=datetime.UTC),
+            datetime.datetime(2025, 12, 31, 18, 30, tzinfo=datetime.UTC),
+            datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC),
+        ]
+        for watch, expected_utc in zip(loaded.watches, expected_times, strict=True):
+            self.assertEqual(watch.review_cursor, expected_utc)
+            self.assertEqual(watch.subscribed_at, expected_utc)
+            self.assertIs(watch.review_cursor.tzinfo, datetime.UTC)
+            self.assertIs(watch.subscribed_at.tzinfo, datetime.UTC)
+
+    def test_load_coerces_non_string_enums_and_rejects_bad_types_and_owners(
+        self,
+    ) -> None:
+        def watch_entry(number: int, **overrides: Any) -> dict[str, Any]:
+            entry: dict[str, Any] = {
+                "pr": {"owner": "owner", "repo": "repo", "number": number},
+                "snapshot": {
+                    "status": "OPEN",
+                    "mergeable": "MERGEABLE",
+                    "merge_state": "CLEAN",
+                    "head_oid": "abc",
+                    "checks": "SUCCESS",
+                    "title": "Title",
+                    "url": f"https://github.com/owner/repo/pull/{number}",
+                },
+                "timeline_cursor": "c1",
+                "review_cursor": "2026-01-01T00:05:00Z",
+                "subscribed_at": "2026-01-01T00:00:00Z",
+                "seen_comment_ids": [],
+                "pending_review_ids": [],
+                "updated_at": "",
+            }
+            entry.update(overrides)
+            return entry
+
+        coerced_int_status = watch_entry(
+            1,
+            snapshot={
+                "status": 123,
+                "mergeable": None,
+                "merge_state": "CLEAN",
+                "head_oid": "abc",
+                "checks": "SUCCESS",
+                "title": "Int status",
+                "url": "https://github.com/owner/repo/pull/1",
+            },
+        )
+        coerced_null_status = watch_entry(
+            2,
+            snapshot={
+                "status": None,
+                "mergeable": "MERGEABLE",
+                "merge_state": 99,
+                "head_oid": "abc",
+                "checks": None,
+                "title": "Null status",
+                "url": "https://github.com/owner/repo/pull/2",
+            },
+        )
+        bad_entries = [
+            watch_entry(
+                3,
+                snapshot={
+                    "status": "OPEN",
+                    "title": 123,
+                },
+            ),
+            watch_entry(4, timeline_cursor=123),
+            watch_entry(5, updated_at=456),
+            watch_entry(6, pr={"owner": "bad owner!", "repo": "repo", "number": 6}),
+        ]
+
+        path = ghark.store.state_file(self.state_dir, "s-types")
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "reviewers": None,
+                    "watches": [coerced_int_status, coerced_null_status, *bad_entries],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with self.assertLogs("ghark", "WARNING") as logs:
+            loaded = ghark.store.load_session(self.state_dir, "s-types")
+
+        assert loaded is not None
+        self.assertEqual(loaded.reviewers, frozenset())
+        self.assertEqual([w.pr.number for w in loaded.watches], [1, 2])
+        self.assertIs(
+            loaded.watches[0].snapshot.status, ghark.models.PullRequestStatus.UNKNOWN
+        )
+        self.assertIs(
+            loaded.watches[0].snapshot.mergeable, ghark.models.Mergeability.UNKNOWN
+        )
+        self.assertIs(
+            loaded.watches[1].snapshot.status, ghark.models.PullRequestStatus.UNKNOWN
+        )
+        self.assertIs(
+            loaded.watches[1].snapshot.merge_state, ghark.models.MergeState.UNKNOWN
+        )
+        self.assertIs(
+            loaded.watches[1].snapshot.checks, ghark.models.CheckState.UNKNOWN
+        )
+        self.assertTrue(
+            any("malformed reviewers" in line.lower() for line in logs.output),
+            logs.output,
+        )
+        self.assertEqual(
+            sum("malformed watch entry" in line.lower() for line in logs.output),
+            len(bad_entries),
+        )
+
+    def test_save_session_normalizes_timestamps_to_utc_and_sorts_numerically(
+        self,
+    ) -> None:
+        ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+        sub_at = datetime.datetime(2026, 1, 1, 5, 30, tzinfo=ist)
+        cursor = datetime.datetime(2026, 1, 1, 5, 35, tzinfo=ist)
+        w10 = ghark.models.WatchState(
+            pr=ghark.models.PullRequestRef("Owner", "Repo", 10),
+            snapshot=_snapshot(),
+            timeline_cursor="c10",
+            review_cursor=cursor,
+            subscribed_at=sub_at,
+        )
+        w2 = ghark.models.WatchState(
+            pr=ghark.models.PullRequestRef("owner", "repo", 2),
+            snapshot=_snapshot(),
+            timeline_cursor="c2",
+            review_cursor=cursor,
+            subscribed_at=sub_at,
+        )
+
+        ghark.store.save_session(self.state_dir, "s-sort", [w10, w2], frozenset())
+
+        raw = json.loads(ghark.store.state_file(self.state_dir, "s-sort").read_text())
+        self.assertEqual([entry["pr"]["number"] for entry in raw["watches"]], [2, 10])
+        self.assertEqual(raw["watches"][0]["subscribed_at"], "2026-01-01T00:00:00Z")
+        self.assertEqual(raw["watches"][0]["review_cursor"], "2026-01-01T00:05:00Z")
+
+        loaded = ghark.store.load_session(self.state_dir, "s-sort")
+        assert loaded is not None
+        self.assertEqual([w.pr.number for w in loaded.watches], [2, 10])
+        self.assertEqual(
+            loaded.watches[0].subscribed_at,
+            datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC),
+        )
+        self.assertIs(loaded.watches[0].subscribed_at.tzinfo, datetime.UTC)
+
     def test_store_and_hook_layer_import_isolation(self) -> None:
         store_script = (
             "import sys, ghark.store; "
-            "forbidden = {'httpx', 'mcp', 'anyio', 'ghark.mcp', 'ghark.wake', "
-            "'ghark.config', 'ghark.github', 'ghark.session', 'ghark.server'}; "
+            "forbidden = {'graphql_query', 'jinja2', 'ghark.gql', 'ghark.github', "
+            "'ghark.wake', 'ghark.session', 'ghark.server', 'ghark.config', "
+            "'httpx', 'anyio', 'mcp'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"
         )
