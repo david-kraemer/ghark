@@ -44,13 +44,18 @@ not a performance cache.
 
 1. `subscribe` parses a PR URL or `OWNER/REPO#N` and loads its current state.
 2. The initial load sets the timeline cursor. Existing activity is not replayed.
-3. A background task polls each watched PR and reads timeline items after its
-   cursor. It reads review comments after a timestamp and checks current PR and
-   latest commit state.
+3. A background task batches first-page timeline polls across watched PRs into
+   chunked aliased GraphQL requests, falling back to per-PR queries for
+   pagination or to isolate partial errors. When `updatedAt` has not advanced
+   and no `pending_review_ids` remain (submitted reviews are pruned via
+   `fullDatabaseId`), it skips the REST review-comment call; otherwise it sends
+   `If-None-Match` (`ETag`) so unchanged lists return `304 Not Modified` at
+   zero rate-limit cost.
 4. `PullRequestSnapshot` and `WatchState` convert new timeline items, review
    comments, and state changes to events without mutating either input.
-5. Events enter the in-memory queue. A short batch window combines events for
-   each PR into one message.
+5. Events enter the in-memory queue. A short `batch_window` follow-up re-polls
+   only PRs that had activity in the first pass (skipped on rate limits) and
+   combines events for each PR into one message.
 6. If the client supports Claude Code channels, the server sends
    `notifications/claude/channel`. `pending_events` returns unread events for
    clients without channel support and acts as a recovery path for Claude Code.
@@ -139,6 +144,9 @@ servers, so subsequent hooks receive the resumed `session_id` while the running
 server keeps the ID it started with. When a waiter finds no live lease under
 its own session ID, it falls back to any live lease whose recorded ancestor
 PIDs include the hook's `CLAUDE_PID` and watches that server's flag instead.
+Once resolved, the waiter caches that fallback lease across ticks and re-scans
+`*.alive` only if that lease drops, while still switching back immediately if a
+server starts under its own session ID.
 
 The waiter, `ghark-hook-wake`, is an `asyncRewake` hook. Claude Code runs such
 a hook in the background and, when it exits with status 2, wakes Claude even
@@ -231,20 +239,23 @@ empty list while discovery is still running.
 
 ## Limits and failure behavior
 
-- GitHub rate limits and network failures delay a poll. The server keeps the
-  cursor and retries on the next interval.
+- Rate-limit responses (`403`/`429`, GraphQL `RATE_LIMITED`, `Retry-After`,
+  `X-RateLimit-Reset`) and transient `5xx` or network failures keep the cursor
+  and back off with jitter rather than retrying at the fixed interval.
 - GitHub timeline and REST comment pagination prevent fixed recent-item windows
   from silently dropping activity. The REST review-comment query uses its
   `since` timestamp, which matches edits as well as new comments. Edits to
   comments created before the subscription are filtered by creation time.
   The exception is a review pending at subscription: the baseline records its
   ID, and its comments are reported when it is submitted, although they were
-  created earlier.
+  created earlier; once submitted, `fullDatabaseId` prunes it from
+  `pending_review_ids`.
   Overlap and edits to reported comments are filtered by the seen IDs, which
   last for the life of the watch. Edits are not reported.
-- Review-comment polling uses one REST request per watched PR per poll, plus
-  extra pages when activity is high. Large watch lists can reach GitHub's
-  authenticated API rate limit sooner.
+- Idle polls batch first-page GraphQL queries in chunks and skip REST comment
+  calls while `updatedAt` is unchanged (or receive zero-quota `304 Not Modified`
+  via `ETag`). Active PRs with heavy comment traffic still paginate REST
+  requests per PR.
 - Check changes are detected from the latest commit's rollup. Older commit
   checks are not polled after the head changes.
 - The unread queue holds up to 1,000 events. If it fills, the server drops the

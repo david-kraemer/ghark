@@ -736,6 +736,124 @@ class WaiterTests(unittest.TestCase):
         assert message is not None
         self.assertIn("owner/repo#12", message)
 
+    def test_fallback_lease_is_cached_across_ticks(self) -> None:
+        real_glob = pathlib.Path.glob
+        glob_calls = 0
+
+        def spy_glob(path: pathlib.Path, pattern: str) -> Any:
+            nonlocal glob_calls
+            glob_calls += 1
+            return real_glob(path, pattern)
+
+        ticks = 0
+
+        def fake_sleep(_seconds: float) -> None:
+            nonlocal ticks
+            ticks += 1
+            if ticks == 3:
+                ghark.wake.raise_flag("started-as", [_pr(12)])
+
+        with (
+            ghark.wake.server_lease("started-as", ancestors=(4242, 999)),
+            mock.patch.object(pathlib.Path, "glob", spy_glob),
+            mock.patch.object(
+                ghark.wake,
+                "_lease_ancestors",
+                wraps=ghark.wake._lease_ancestors,
+            ) as ancestors,
+            mock.patch.object(ghark.wake.time, "sleep", side_effect=fake_sleep),
+        ):
+            message = ghark.wake.wait("resumed-as", _never(), claude=999)
+
+        assert message is not None
+        self.assertIn("owner/repo#12", message)
+        self.assertEqual(ticks, 3)
+        self.assertEqual(glob_calls, 1)
+        self.assertEqual(ancestors.call_count, 1)
+
+    def test_fallback_lease_rescans_when_cached_lease_drops(self) -> None:
+        real_glob = pathlib.Path.glob
+        glob_calls = 0
+
+        def spy_glob(path: pathlib.Path, pattern: str) -> Any:
+            nonlocal glob_calls
+            glob_calls += 1
+            return real_glob(path, pattern)
+
+        ticks = 0
+        with contextlib.ExitStack() as stack:
+            first_stack = contextlib.ExitStack()
+            first_stack.enter_context(
+                ghark.wake.server_lease("started-as", ancestors=(4242, 999))
+            )
+            stack.push(first_stack)
+
+            def fake_sleep(_seconds: float) -> None:
+                nonlocal ticks
+                ticks += 1
+                if ticks == 1:
+                    first_stack.close()
+                    stack.enter_context(
+                        ghark.wake.server_lease("replacement", ancestors=(4242, 999))
+                    )
+                elif ticks == 2:
+                    ghark.wake.raise_flag("replacement", [_pr(34)])
+
+            with (
+                mock.patch.object(pathlib.Path, "glob", spy_glob),
+                mock.patch.object(ghark.wake.time, "sleep", side_effect=fake_sleep),
+            ):
+                message = ghark.wake.wait("resumed-as", _never(), claude=999)
+
+        assert message is not None
+        self.assertIn("owner/repo#34", message)
+        self.assertEqual(ticks, 2)
+        self.assertEqual(glob_calls, 2)
+
+    def test_wait_switches_from_cached_fallback_to_own_session_lease(self) -> None:
+        real_glob = pathlib.Path.glob
+        glob_calls = 0
+
+        def spy_glob(path: pathlib.Path, pattern: str) -> Any:
+            nonlocal glob_calls
+            glob_calls += 1
+            return real_glob(path, pattern)
+
+        ticks = 0
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                ghark.wake.server_lease("started-as", ancestors=(4242, 999))
+            )
+
+            def fake_sleep(_seconds: float) -> None:
+                nonlocal ticks
+                ticks += 1
+                if ticks == 1:
+                    stack.enter_context(ghark.wake.server_lease("resumed-as"))
+                    ghark.wake.raise_flag("resumed-as", [_pr(56)])
+
+            with (
+                mock.patch.object(pathlib.Path, "glob", spy_glob),
+                mock.patch.object(ghark.wake.time, "sleep", side_effect=fake_sleep),
+            ):
+                message = ghark.wake.wait("resumed-as", _never(), claude=999)
+
+        assert message is not None
+        self.assertIn("owner/repo#56", message)
+        self.assertEqual(ticks, 1)
+        self.assertEqual(glob_calls, 1)
+
+    def test_fallback_scan_skips_invalid_session_id_lease_filenames(self) -> None:
+        state_dir = ghark.wake.ghark_state_dir()
+        state_dir.mkdir(parents=True, exist_ok=True)
+        bad_lease = state_dir / "bad.name.alive"
+        with ghark.wake._exclusive(bad_lease) as lock:
+            assert lock is not None
+            lock.write("999\n")
+            lock.flush()
+
+            self.assertIsNone(ghark.wake._served_session("resumed-as", 999))
+
     def test_another_claude_processes_server_is_not_ours(self) -> None:
         with ghark.wake.server_lease("other", ancestors=(4242, 888)):
             ghark.wake.raise_flag("other", [_pr(12)])

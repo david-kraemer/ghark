@@ -23,7 +23,7 @@ Code switches the conversation without restarting MCP servers, and the hooks
 then carry the resumed ID while the server keeps the one it started with. A
 waiter that finds no lease under its own ID therefore falls back to the lease
 of the server whose ancestors include its Claude Code process, ``CLAUDE_PID``,
-and watches that server's flag.
+caching that fallback lease until it drops, and watches that server's flag.
 """
 
 import contextlib
@@ -130,10 +130,12 @@ def wait(session: str, deadline: float, claude: int | None = None) -> str | None
         if not held:
             return None
         last_served = time.monotonic()
+        cached: str | None = None
         while True:
             now = time.monotonic()
             activity = None
-            served = _served_session(session, claude)
+            served = _served_session(session, claude, cached=cached)
+            cached = served
             if served is not None:
                 last_served = now
                 activity = _flag_text(served)
@@ -364,17 +366,23 @@ def _flag_text(session: str) -> str | None:
         return None
 
 
-def _served_session(session: str, claude: int | None) -> str | None:
+def _served_session(
+    session: str, claude: int | None, *, cached: str | None = None
+) -> str | None:
     """The session ID under which a live server serves this session, if any.
 
-    Prefer the hook's own ID. Failing that, take a leased server that descends
-    from ``claude``.
+    Prefer the hook's own ID, then a still-leased cached fallback ID. Failing
+    both, scan for a leased server that descends from ``claude``.
     """
     if _leased(session):
         return session
+    if cached is not None and cached != session and _leased(cached):
+        return cached
     if claude is None:
         return None
     for lease in sorted(ghark_state_dir().glob("*.alive")):
+        if not _SESSION_ID.fullmatch(lease.stem):
+            continue
         if claude in _lease_ancestors(lease) and _leased(lease.stem):
             return lease.stem
     return None
