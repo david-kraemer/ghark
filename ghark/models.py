@@ -15,6 +15,7 @@ __all__ = [
     "AuthoredPullRequest",
     "Baseline",
     "ChannelMessage",
+    "CheckFailure",
     "CheckState",
     "MergeState",
     "Mergeability",
@@ -27,6 +28,7 @@ __all__ = [
     "SnapshotChange",
     "TimelineEntry",
     "WatchState",
+    "bound_diff_hunk",
 ]
 
 
@@ -126,10 +128,19 @@ class TimelineEntry:
     kind: ActivityKind
     summary: str
     actor: str = ""
+    url: str = ""
+    review_state: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.kind, ActivityKind):
             raise TypeError("TimelineEntry.kind must be an ActivityKind.")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class CheckFailure:
+    name: str
+    conclusion: str
+    url: str = ""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -151,6 +162,7 @@ class PullRequestSnapshot:
     checks: CheckState
     title: str
     url: str
+    failed_checks: tuple[CheckFailure, ...] = ()
 
     def __post_init__(self) -> None:
         fields = (
@@ -227,6 +239,11 @@ class ReviewComment:
     body: str
     actor: str
     review_id: int | None = None
+    path: str = ""
+    line: int | None = None
+    diff_hunk: str = ""
+    in_reply_to_id: int | None = None
+    url: str = ""
 
     def __post_init__(self) -> None:
         if self.comment_id < 1:
@@ -486,6 +503,18 @@ class ChannelMessage:
                 "event_count": str(self.event_count),
             },
         }
+
+
+def bound_diff_hunk(hunk: str, *, max_lines: int = 20, max_chars: int = 2_000) -> str:
+    """Bound a diff hunk by keeping its trailing context near the commented line."""
+    if max_lines < 1 or max_chars < 1:
+        raise ValueError("Diff hunk bounds must be positive.")
+    lines = hunk.splitlines()
+    bounded = "…\n" + "\n".join(lines[-max_lines:]) if len(lines) > max_lines else hunk
+    if len(bounded) > max_chars:
+        tail = bounded[-(max_chars - 1) :] if max_chars > 1 else ""
+        return "…" + tail
+    return bounded
 
 
 def _has_trailing_signature(text: str) -> bool:

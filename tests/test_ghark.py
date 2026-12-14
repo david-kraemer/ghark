@@ -222,6 +222,44 @@ class DomainRecordTests(unittest.TestCase):
             ),
         )
 
+    def test_bound_diff_hunk_preserves_hunks_within_limits(self) -> None:
+        self.assertEqual(ghark.models.bound_diff_hunk(""), "")
+        exact_lines = "\n".join(f"line {i}" for i in range(20))
+        self.assertEqual(ghark.models.bound_diff_hunk(exact_lines), exact_lines)
+        exact_chars = "x" * 2_000
+        self.assertEqual(ghark.models.bound_diff_hunk(exact_chars), exact_chars)
+
+    def test_bound_diff_hunk_keeps_trailing_lines(self) -> None:
+        hunk = "\n".join(f"line {i}" for i in range(1, 31))
+
+        bounded = ghark.models.bound_diff_hunk(hunk)
+
+        expected = "…\n" + "\n".join(f"line {i}" for i in range(11, 31))
+        self.assertEqual(bounded, expected)
+        self.assertEqual(len(bounded.splitlines()), 21)
+
+    def test_bound_diff_hunk_keeps_trailing_chars(self) -> None:
+        hunk = "a" * 500 + "b" * 2_000
+
+        bounded = ghark.models.bound_diff_hunk(hunk)
+
+        self.assertEqual(len(bounded), 2_000)
+        self.assertTrue(bounded.startswith("…"))
+        self.assertEqual(bounded[1:], hunk[-1_999:])
+
+        # Line trimming followed by char trimming keeps only the trailing chars.
+        many_long_lines = "\n".join(f"{i:02d}:" + ("z" * 150) for i in range(25))
+        bounded_both = ghark.models.bound_diff_hunk(many_long_lines)
+        self.assertEqual(len(bounded_both), 2_000)
+        self.assertTrue(bounded_both.startswith("…"))
+        self.assertTrue(bounded_both.endswith("24:" + ("z" * 150)))
+
+    def test_bound_diff_hunk_rejects_non_positive_bounds(self) -> None:
+        with self.assertRaises(ValueError):
+            ghark.models.bound_diff_hunk("a", max_lines=0)
+        with self.assertRaises(ValueError):
+            ghark.models.bound_diff_hunk("a", max_chars=0)
+
 
 class SessionStateTests(unittest.TestCase):
     def test_record_and_flush_activity(self) -> None:
@@ -343,6 +381,244 @@ class SessionStateTests(unittest.TestCase):
         events = state.record_poll(watch, result)
 
         self.assertEqual([event.summary for event in events], ["Drafted."])
+
+
+class GitHubProjectionTests(unittest.TestCase):
+    def test_snapshot_extracts_failed_check_runs_and_status_contexts(self) -> None:
+        nodes = [
+            None,
+            {"__typename": "FutureContext", "state": "FAILURE"},
+            {
+                "__typename": "CheckRun",
+                "name": "unit-tests",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/owner/repo/actions/runs/1",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "lint",
+                "status": "COMPLETED",
+                "conclusion": "TIMED_OUT",
+                "detailsUrl": None,
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "approval-gate",
+                "status": "COMPLETED",
+                "conclusion": "ACTION_REQUIRED",
+                "detailsUrl": "https://example.test/gate",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "bootstrap",
+                "status": "COMPLETED",
+                "conclusion": "STARTUP_FAILURE",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "slow-job",
+                "status": "COMPLETED",
+                "conclusion": "CANCELLED",
+                "detailsUrl": "https://example.test/cancelled",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "in-progress",
+                "status": "IN_PROGRESS",
+                "conclusion": None,
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "passed",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "neutral",
+                "status": "COMPLETED",
+                "conclusion": "NEUTRAL",
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "skipped",
+                "status": "COMPLETED",
+                "conclusion": "SKIPPED",
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "ci/build",
+                "state": "FAILURE",
+                "targetUrl": "https://ci.example.test/1",
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "ci/deploy",
+                "state": "ERROR",
+                "targetUrl": None,
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "ci/ok",
+                "state": "SUCCESS",
+                "targetUrl": "https://ci.example.test/ok",
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "ci/pending",
+                "state": "PENDING",
+            },
+        ]
+        expected = (
+            ghark.models.CheckFailure(
+                "unit-tests",
+                "FAILURE",
+                "https://github.com/owner/repo/actions/runs/1",
+            ),
+            ghark.models.CheckFailure("lint", "TIMED_OUT", ""),
+            ghark.models.CheckFailure(
+                "approval-gate", "ACTION_REQUIRED", "https://example.test/gate"
+            ),
+            ghark.models.CheckFailure("bootstrap", "STARTUP_FAILURE", ""),
+            ghark.models.CheckFailure(
+                "slow-job", "CANCELLED", "https://example.test/cancelled"
+            ),
+            ghark.models.CheckFailure(
+                "ci/build", "FAILURE", "https://ci.example.test/1"
+            ),
+            ghark.models.CheckFailure("ci/deploy", "ERROR", ""),
+        )
+        for state in ("FAILURE", "ERROR"):
+            with self.subTest(rollup_state=state):
+                record = _pr_payload(timeline_items={})
+                record["commits"] = {
+                    "nodes": [
+                        {
+                            "commit": {
+                                "statusCheckRollup": {
+                                    "state": state,
+                                    "contexts": {"nodes": nodes},
+                                }
+                            }
+                        }
+                    ]
+                }
+
+                snapshot = ghark.github._snapshot(record)
+
+                self.assertEqual(snapshot.checks, ghark.models.CheckState(state))
+                self.assertEqual(snapshot.failed_checks, expected)
+
+    def test_snapshot_omits_failed_checks_when_passing_or_contexts_absent(
+        self,
+    ) -> None:
+        passing = _pr_payload(timeline_items={})
+        passing["commits"] = {
+            "nodes": [
+                {
+                    "commit": {
+                        "statusCheckRollup": {
+                            "state": "SUCCESS",
+                            "contexts": {
+                                "nodes": [
+                                    {
+                                        "__typename": "CheckRun",
+                                        "name": "cancelled",
+                                        "conclusion": "CANCELLED",
+                                    }
+                                ]
+                            },
+                        }
+                    }
+                }
+            ]
+        }
+        self.assertEqual(ghark.github._snapshot(passing).failed_checks, ())
+
+        no_contexts = _pr_payload(timeline_items={})
+        no_contexts["commits"] = {
+            "nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]
+        }
+        self.assertEqual(ghark.github._snapshot(no_contexts).failed_checks, ())
+
+    def test_timeline_entry_preserves_review_state_and_urls(self) -> None:
+        review = ghark.github._timeline_entry(
+            {
+                "__typename": "PullRequestReview",
+                "state": "CHANGES_REQUESTED",
+                "body": "Please fix this.",
+                "url": "https://github.com/owner/repo/pull/12#pullrequestreview-99",
+                "author": {"login": "reviewer"},
+            }
+        )
+        self.assertEqual(
+            review,
+            ghark.models.TimelineEntry(
+                ghark.models.ActivityKind.REVIEW,
+                "CHANGES_REQUESTED: Please fix this.",
+                "reviewer",
+                url="https://github.com/owner/repo/pull/12#pullrequestreview-99",
+                review_state="CHANGES_REQUESTED",
+            ),
+        )
+
+        comment = ghark.github._timeline_entry(
+            {
+                "__typename": "IssueComment",
+                "body": "Looks good.",
+                "url": "https://github.com/owner/repo/pull/12#issuecomment-55",
+                "author": {"login": "reviewer"},
+            }
+        )
+        self.assertEqual(
+            comment,
+            ghark.models.TimelineEntry(
+                ghark.models.ActivityKind.COMMENT,
+                "Looks good.",
+                "reviewer",
+                url="https://github.com/owner/repo/pull/12#issuecomment-55",
+            ),
+        )
+
+    def test_review_comment_extracts_rich_fields_and_fallbacks(self) -> None:
+        long_hunk = "\n".join(f"+line {i}" for i in range(1, 30))
+        record = {
+            "id": 42,
+            "created_at": "2026-01-01T00:00:10Z",
+            "body": "Please rename.",
+            "user": {"login": "reviewer"},
+            "pull_request_review_id": 99,
+            "path": "ghark/models.py",
+            "line": None,
+            "original_line": 88,
+            "diff_hunk": long_hunk,
+            "in_reply_to_id": 17,
+            "html_url": "https://github.com/owner/repo/pull/12#discussion_r42",
+        }
+
+        comment = ghark.github._review_comment(record)
+
+        self.assertEqual(comment.comment_id, 42)
+        self.assertEqual(comment.review_id, 99)
+        self.assertEqual(comment.path, "ghark/models.py")
+        self.assertEqual(comment.line, 88)
+        self.assertEqual(comment.in_reply_to_id, 17)
+        self.assertEqual(
+            comment.url, "https://github.com/owner/repo/pull/12#discussion_r42"
+        )
+        self.assertEqual(comment.diff_hunk, ghark.models.bound_diff_hunk(long_hunk))
+        self.assertTrue(comment.diff_hunk.startswith("…\n"))
+        self.assertTrue(comment.diff_hunk.endswith("+line 29"))
+
+        # Booleans and non-integers are rejected for line and in_reply_to_id.
+        bad_types = dict(
+            record, line=True, original_line=False, in_reply_to_id=True, html_url=None
+        )
+        sanitized = ghark.github._review_comment(bad_types)
+        self.assertIsNone(sanitized.line)
+        self.assertIsNone(sanitized.in_reply_to_id)
+        self.assertEqual(sanitized.url, "")
 
 
 class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
@@ -572,6 +848,37 @@ class RecordedGitHubTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertIn("\nhttps://github.com/cli/cli/pull/9000\n", message.content)
+        self.assertEqual(result.snapshot.failed_checks, ())
+
+        first_comment, second_comment = result.review_comments
+        self.assertEqual(first_comment.path, "pkg/cmd/attestation/verify/verify.go")
+        self.assertEqual(first_comment.line, 130)
+        self.assertIsNone(first_comment.in_reply_to_id)
+        self.assertEqual(
+            first_comment.url,
+            "https://github.com/cli/cli/pull/9000#discussion_r1583153997",
+        )
+        self.assertFalse(first_comment.diff_hunk.startswith("…\n"))
+        self.assertTrue(
+            first_comment.diff_hunk.endswith(
+                'cmdutil.DisableAuthCheckFlag(verifyCmd.Flags().Lookup("bundle"))'
+            )
+        )
+
+        self.assertEqual(second_comment.path, "pkg/cmdutil/auth_check_test.go")
+        self.assertEqual(second_comment.line, 113)
+        self.assertIsNone(second_comment.in_reply_to_id)
+        self.assertEqual(
+            second_comment.url,
+            "https://github.com/cli/cli/pull/9000#discussion_r1583234287",
+        )
+        self.assertTrue(second_comment.diff_hunk.startswith("…\n"))
+        self.assertEqual(len(second_comment.diff_hunk.splitlines()), 21)
+        self.assertTrue(
+            second_comment.diff_hunk.endswith(
+                "// IsAuthCheckEnabled assumes commands under test are subcommands"
+            )
+        )
 
     async def test_unknown_timeline_item_does_not_block_cursor(self) -> None:
         payload = _fixture("cli_cli_9000_events.json")
@@ -668,6 +975,17 @@ class RecordedPendingReviewTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ],
         )
+        (comment,) = result.review_comments
+        self.assertEqual(comment.comment_id, 4411924326)
+        self.assertEqual(comment.review_id, 5697166279)
+        self.assertEqual(comment.path, "SCRATCH.txt")
+        self.assertEqual(comment.line, 1)
+        self.assertEqual(comment.diff_hunk, "@@ -0,0 +1 @@\n+scratch")
+        self.assertIsNone(comment.in_reply_to_id)
+        self.assertEqual(
+            comment.url,
+            "https://github.com/david-kraemer/ghark/pull/1#discussion_r4411924326",
+        )
 
 
 class ReviewerRequestTests(unittest.TestCase):
@@ -722,7 +1040,9 @@ class ReviewerRequestTests(unittest.TestCase):
             entries,
             (
                 ghark.models.TimelineEntry(
-                    ghark.models.ActivityKind.REVIEW, "COMMENTED: x"
+                    ghark.models.ActivityKind.REVIEW,
+                    "COMMENTED: x",
+                    review_state="COMMENTED",
                 ),
             ),
         )

@@ -17,6 +17,7 @@ from .models import (
     ActivityKind,
     AuthoredPullRequest,
     Baseline,
+    CheckFailure,
     CheckState,
     Mergeability,
     MergeState,
@@ -27,6 +28,7 @@ from .models import (
     ReviewComment,
     TimelineEntry,
     WatchState,
+    bound_diff_hunk,
 )
 
 __all__ = [
@@ -257,7 +259,20 @@ _PULL_REQUEST_FIELDS = """
       mergeStateStatus
       headRefOid
       commits(last: 1) {
-        nodes { commit { statusCheckRollup { state } } }
+        nodes {
+          commit {
+            statusCheckRollup {
+              state
+              contexts(last: 50) {
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion detailsUrl }
+                  ... on StatusContext { context state targetUrl }
+                }
+              }
+            }
+          }
+        }
       }
 """
 
@@ -297,8 +312,8 @@ query PullRequestEvents(
           ... on PullRequestCommit {{
             commit {{ messageHeadline author {{ name }} }}
           }}
-          ... on PullRequestReview {{ state body author {{ login }} }}
-          ... on IssueComment {{ body author {{ login }} }}
+          ... on PullRequestReview {{ state body url author {{ login }} }}
+          ... on IssueComment {{ body url author {{ login }} }}
           ... on ClosedEvent {{ actor {{ login }} }}
           ... on ReopenedEvent {{ actor {{ login }} }}
           ... on MergedEvent {{ actor {{ login }} }}
@@ -342,15 +357,60 @@ def _known(
         return unknown
 
 
+_FAILED_CHECK_CONCLUSIONS = frozenset(
+    {"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "CANCELLED"}
+)
+_FAILED_STATUS_STATES = frozenset({"FAILURE", "ERROR"})
+
+
+def _optional_int(value: Any) -> int | None:
+    return value if type(value) is int else None
+
+
+def _failed_checks(
+    rollup: dict[str, Any], checks: CheckState
+) -> tuple[CheckFailure, ...]:
+    if checks not in {CheckState.FAILURE, CheckState.ERROR}:
+        return ()
+    nodes = (rollup.get("contexts") or {}).get("nodes") or ()
+    failures: list[CheckFailure] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        match node.get("__typename"):
+            case "CheckRun":
+                conclusion = node.get("conclusion")
+                if conclusion in _FAILED_CHECK_CONCLUSIONS:
+                    failures.append(
+                        CheckFailure(
+                            name=node.get("name") or "",
+                            conclusion=conclusion,
+                            url=node.get("detailsUrl") or "",
+                        )
+                    )
+            case "StatusContext":
+                state = node.get("state")
+                if state in _FAILED_STATUS_STATES:
+                    failures.append(
+                        CheckFailure(
+                            name=node.get("context") or "",
+                            conclusion=state,
+                            url=node.get("targetUrl") or "",
+                        )
+                    )
+    return tuple(failures)
+
+
 def _snapshot(record: dict[str, Any]) -> PullRequestSnapshot:
     status = (
         PullRequestStatus.MERGED
         if record.get("merged")
         else _known(PullRequestStatus, record.get("state"), PullRequestStatus.UNKNOWN)
     )
-    commits = record.get("commits", {}).get("nodes", [])
+    commits = (record.get("commits") or {}).get("nodes") or []
     latest = commits[-1] if commits else {}
-    rollup = latest.get("commit", {}).get("statusCheckRollup") or {}
+    rollup = ((latest or {}).get("commit") or {}).get("statusCheckRollup") or {}
+    checks = _known(CheckState, rollup.get("state"), CheckState.UNKNOWN)
     return PullRequestSnapshot(
         status=status,
         mergeable=_known(Mergeability, record.get("mergeable"), Mergeability.UNKNOWN),
@@ -358,9 +418,10 @@ def _snapshot(record: dict[str, Any]) -> PullRequestSnapshot:
             MergeState, record.get("mergeStateStatus"), MergeState.UNKNOWN
         ),
         head_oid=record.get("headRefOid", ""),
-        checks=_known(CheckState, rollup.get("state"), CheckState.UNKNOWN),
+        checks=checks,
         title=record.get("title", "(untitled)"),
         url=record.get("url", ""),
+        failed_checks=_failed_checks(rollup, checks),
     )
 
 
@@ -404,13 +465,16 @@ def _timeline_entry(node: dict[str, Any]) -> TimelineEntry | None:
                 ActivityKind.REVIEW,
                 f"{state}: {body}" if body else state,
                 author.get("login") or "",
+                url=node.get("url") or "",
+                review_state=state,
             )
         case "IssueComment":
             author = node.get("author") or {}
             return TimelineEntry(
                 ActivityKind.COMMENT,
-                node.get("body", ""),
-                author.get("login", ""),
+                node.get("body") or "",
+                author.get("login") or "",
+                url=node.get("url") or "",
             )
         case "ClosedEvent" | "ReopenedEvent" | "MergedEvent" as typename:
             kind, verb = {
@@ -425,14 +489,22 @@ def _timeline_entry(node: dict[str, Any]) -> TimelineEntry | None:
 
 
 def _review_comment(record: dict[str, Any]) -> ReviewComment:
+    line = _optional_int(record.get("line"))
+    if line is None:
+        line = _optional_int(record.get("original_line"))
     return ReviewComment(
         comment_id=record["id"],
         created_at=datetime.datetime.fromisoformat(
             record["created_at"].replace("Z", "+00:00")
         ),
-        body=record.get("body", ""),
-        actor=(record.get("user") or {}).get("login", ""),
-        review_id=record.get("pull_request_review_id"),
+        body=record.get("body") or "",
+        actor=(record.get("user") or {}).get("login") or "",
+        review_id=_optional_int(record.get("pull_request_review_id")),
+        path=record.get("path") or "",
+        line=line,
+        diff_hunk=bound_diff_hunk(record.get("diff_hunk") or ""),
+        in_reply_to_id=_optional_int(record.get("in_reply_to_id")),
+        url=record.get("html_url") or "",
     )
 
 
