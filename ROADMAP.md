@@ -26,7 +26,8 @@ Layer 4 (Composition / CLI):   __main__.py, server.py, cli.py (Track 4)
                                       │
 Layer 3 (Coordination):        watcher.py
                                       │
-Layer 2 (Adapters & Config):   github.py, gql.py, channel.py, discovery.py, store.py, config.py
+Layer 2 (Adapters & Config):   github.py, github_schema.py, gql.py, git.py,
+                               channel.py, discovery.py, store.py, config.py
                                       │
 Layer 1 (Core State & Stdlib): session.py, wake.py, hooks.py
                                       │
@@ -36,31 +37,51 @@ Layer 0 (Pure Domain):         models.py
 Specific module rules:
 
 - **`models.py` (Layer 0)**: Zero internal imports, stdlib only. Contains only
-  frozen `slots=True` data records, enums, parsers, and pure functions. Must
-  never perform I/O, read `os.environ`, or read wall-clock time (`datetime.now`).
+  frozen `slots=True` data records, enums, parsers, and pure functions
+  (including shared `normalize_reviewers`, `PullRequestRef.sort_key`, and
+  agent-signature predicates). Must never perform I/O, read `os.environ`, or
+  read wall-clock time (`datetime.now`).
 - **`session.py` (Layer 1)**: Imports only `models.py` and stdlib. No
   `async`/`await`, no I/O, no `os.environ`.
 - **`hooks.py` and `wake.py` (Layer 1)**: Import only `models.py` and stdlib
   (never `httpx`, `mcp`, `anyio`, `pydantic`, `graphql_query`, `jinja2`,
-  `github.py`, `gql.py`, `store.py`, or `config.py`). `ghark/__init__.py` must
-  remain empty/side-effect-free so hook entry points (`ghark-hook-*`) never
-  transitively import third-party packages.
-- **`store.py` (Layer 2)**: Uses `pydantic` for versioned `.state.json` schema
-  validation, imports only `models.py` internally, and takes
-  `state_dir: pathlib.Path` explicitly rather than reading `os.environ`
-  directly.
-- **`github.py` / `gql.py` / `channel.py` / `discovery.py` (Layer 2)**: Own
-  external transports, GraphQL query declarations (`gql.py` imports only
-  `graphql_query`, `models.py`, and stdlib), and subprocess adapters,
-  translating raw responses into frozen `models.py` records. Must never mutate
-  `SessionState` or read/write wake flags.
+  `typer`, `github.py`, `github_schema.py`, `gql.py`, `git.py`, `store.py`, or
+  `config.py`). `ghark/__init__.py` must remain empty/side-effect-free so hook
+  entry points (`ghark-hook-*`) never transitively import third-party packages.
+  Shared stdlib filesystem primitives (such as `write_text_atomic`) live in
+  Layer 1 so `wake.py`, `store.py`, and `cli.py` reuse one implementation.
+- **`git.py` (Layer 2)**: Owns local `git` and `gh` subprocess helpers
+  (`git*`, `gh*`, `github_token`). Depends only on stdlib and `anyio` so
+  `config.py`, `discovery.py`, and `cli.py` (`ghark doctor`) never transitively
+  import `httpx`, `pydantic`, or `graphql_query`.
+- **`gql.py` (Layer 2)**: Declarative, composable GraphQL query builders using
+  `graphql_query`, `models.py`, and stdlib only. Serves as the codebase's
+  exemplar for top-down layout and idiomatic Python builders.
+- **`github_schema.py` (Layer 2)**: Pydantic v2 wire-response models for GitHub
+  GraphQL and REST payloads (the inbound mirror of `gql.py`) plus shared
+  tolerant-enum coercion reused by `store.py`. Imports only `pydantic`,
+  `models.py`, and stdlib.
+- **`store.py` (Layer 2)**: Uses `pydantic` (and shared tolerant-enum helpers)
+  for versioned `.state.json` schema validation, imports only `models.py`,
+  `github_schema.py` (or shared schema helpers), and Layer 1 `write_text_atomic`
+  internally, and takes `state_dir: pathlib.Path` explicitly rather than reading
+  `os.environ` directly.
+- **`github.py` / `channel.py` / `discovery.py` (Layer 2)**: Own external
+  transports (`github.py` HTTP/GraphQL client, ETag cache, rate-limit handling,
+  and batch orchestration; `channel.py` MCP channel push) and checkout matching
+  (`discovery.py` over `git.py`), translating validated wire payloads into
+  frozen `models.py` records. Must never mutate `SessionState` or read/write
+  wake flags.
 - **`config.py` (Layer 2)**: Translates environment variables into frozen
-  `Settings`. No Layer 0 or Layer 1 module may import `config.py`.
-- **`watcher.py` (Layer 3)**: Coordinates polling, backoff, flagging, and
-  channel delivery. Must never hold a second copy of subscriptions, cursors, or
-  queues.
+  `Settings`, reading tokens via `git.py` (never importing `github.py`). No
+  Layer 0 or Layer 1 module may import `config.py`.
+- **`watcher.py` (Layer 3)**: Coordinates polling, backoff (`BackoffPolicy`),
+  flagging, and channel delivery. Must never hold a second copy of
+  subscriptions, cursors, or queues.
 - **`server.py` / `cli.py` (Layer 4)**: The only layer that wires dependencies
-  and reads startup environment configuration.
+  and reads startup environment configuration. `server.py` owns
+  `SessionService` and Pydantic-backed MCP tool schemas over low-level
+  `Server`; `cli.py` (Track 4) uses `typer` for `setup`, `doctor`, and `serve`.
 
 ### C2. State Containment and Single Source of Truth
 
@@ -76,11 +97,15 @@ Specific module rules:
   `@dataclass(frozen=True, slots=True)`. State evolution creates a new value
   via `dataclasses.replace`, never in-place mutation.
 - **Canonical internal data; format only at output boundaries**: Internal
-  domain records store structured canonical fields (for example, `review_state`
-  and unprefixed `body` separately; raw check/mergeability enums rather than
-  prose). Never pre-format a display string on ingestion that downstream
-  business logic must parse back out. Client-facing formatting (`summary`,
-  `ChannelMessage.content`, `as_dict()`) happens strictly at output edges.
+  domain records store structured canonical fields—using typed event payloads
+  (closed frozen-dataclass unions like `ChecksDetail`, `MergeabilityDetail`,
+  `ReviewDetail`) and enums (`ReviewState`, `CheckState`, `Mergeability`,
+  `MergeState`) rather than sparse bags of optional fields, positional tuples,
+  or pre-formatted prose. Never pre-format a display string on ingestion or
+  change detection that downstream business logic must inspect or parse back
+  out. Client-facing formatting (`summary`, `ChannelMessage.content`,
+  `as_dict()`, MCP tool payloads) and outbound GraphQL rendering
+  (`Operation.render()`) happen strictly at output/wire edges.
 - **Single-pass bounding & idempotent classification**: Field bounds
   (`bound_body`, `bound_diff_hunk`) are applied once at the domain boundary,
   never redundantly across layers and never inside classification methods.
@@ -222,11 +247,41 @@ silently drop events.
   session identifier.
 - **Strict static checks**: Strict `ruff` linting (including McCabe
   `max-complexity = 10`, `SIM`, `PERF`, and `RUF`) is enforced across `ghark/`
-  and `tests/`.
+  and `tests/` with zero `# noqa` suppressions in `ghark/`.
+
+### C9. Code Craft, Module Layout, and Library Boundaries
+
+`ghark/gql.py` is the reference exemplar for module structure and Python style
+across the codebase:
+
+- **Top-down ("newspaper") organization**: Every module opens with its public
+  API, primary domain types, and high-level entry points. Private helpers,
+  internal wire/disk schemas, low-level constants, and regexes live at the
+  bottom.
+- **Composable domain vocabulary over procedural soup**: Express concepts in
+  small, parameterized functions and named frozen dataclasses—never positional
+  multi-tuples, sparse 15+ field optional bags, deeply nested LISP-style
+  constructor trees, or 5-argument helper chains when a cohesive object owns the
+  context.
+- **Proven libraries over handrolling (within C1's layer boundary)**:
+  - In **Layers 2–4**, use `graphql-query` for outbound GraphQL, `pydantic` for
+    GitHub response models, `.state.json` persistence, and MCP tool
+    input/output schemas, and `typer` for the Track 4 CLI—never handroll JSON
+    Schema dicts or defensive raw-dict scraping helpers.
+  - Keep **Layers 0–1** (`models.py`, `session.py`, `wake.py`, `hooks.py`)
+    strictly stdlib-only to protect hook cold-start latency (`C1`/`C7`), and do
+    not pull in heavyweight libraries where plain Python is clearer (no
+    `bashlex`, `tenacity`, `pydantic-settings`, or private `FastMCP._mcp_server`
+    hacks).
+- **Single source of truth for shared primitives**: Atomic file writes
+  (`write_text_atomic`), reviewer normalization (`normalize_reviewers`),
+  tolerant enum coercion, canonical `PullRequestRef.sort_key`, and package
+  version metadata (`importlib.metadata`) each live in one place—no duplicated
+  variants across modules.
 
 ---
 
-## Implementation Roadmap (`1 → 2 → 3 → 4`)
+## Implementation Roadmap (`1 → 2 → 3 → 3.5 → 4`)
 
 ### Track 1: Rich `pending_events` and Domain Cleanups
 
@@ -357,6 +412,85 @@ files degrade cleanly without crashing.
 
 ---
 
+### Track 3.5: Typed Boundaries, Module Splits, and Craft Alignment
+
+**Goal**: Take the principles established in `gql.py` and `C9` to their logical
+conclusion across the entire codebase *before* Track 4 expands the event model,
+GraphQL queries, MCP tools, and CLI surface—eliminating handrolled wire
+scraping, sparse event bags, parameter-threading soup, and inverted module
+layouts.
+
+**Changes** (each an atomic commit):
+
+1. **Typed event payloads & shared domain primitives (`models.py`, `session.py`, `config.py`, `discovery.py`, `store.py`)**:
+   - Replace `ActivityEvent`'s 17-field sparse bag and `TimelineEntry` /
+     `SnapshotChange` pre-formatted prose with a closed stdlib frozen-dataclass
+     `ActivityDetail` union (`CommitDetail`, `CommentDetail`, `ReviewDetail`,
+     `ThreadCommentDetail`, `ChecksDetail`, `MergeabilityDetail`,
+     `LifecycleDetail`) and `ReviewState(StrEnum)`.
+   - Keep `ActivityEvent` as a thin frozen envelope (`pr`, `snapshot`, `detail`,
+     `actionable`) so `for_reviewers()`, Track 4's trigger evaluator, and
+     boundary formatting (`summary`, `as_dict()`) use exhaustive structural
+     `match` over real enums and fields—never pre-formatted strings or string
+     comparisons like `review_state == "DISMISSED"`.
+   - Centralize `normalize_reviewers()` and canonical `PullRequestRef.sort_key`
+     (case-insensitive, numeric PR order) in `models.py`, removing copies in
+     `config.py`, `session.py`, `discovery.py`, and `store.py`.
+
+2. **Split `github.py` into `git.py`, `github_schema.py`, and lean `github.py` (`git.py`, `github_schema.py`, `github.py`, `config.py`, `discovery.py`, `store.py`)**:
+   - Extract `ghark/git.py` (`git*`, `gh*`, `github_token`), breaking the
+     `config.py → github.py` and `discovery.py → github.py` subprocess coupling.
+   - Add `ghark/github_schema.py` with Pydantic v2 wire-response models
+     (inbound mirror of `gql.py`), replacing ~230 lines of handrolled `_str` /
+     `_dict` / `_dict_nodes` dict-scraping in `github.py`. Validate list nodes
+     individually via `TypeAdapter` to preserve `C4` cursor-advancing fault
+     isolation, share one tolerant-enum validator with `store.py`, and add a
+     unit test asserting every `__typename` requested in `gql.py` has a matching
+     response schema.
+   - Replace raw 3- and 4-tuples in `github.py` (`_post_graphql`,
+     `_graphql_batch`, `_review_comment_records`) with frozen `_GraphqlResponse`
+     and `_CommentPage` records, decompose `_finish_observation()` into focused
+     steps, and source version metadata from `importlib.metadata`.
+
+3. **`SessionService` + Pydantic MCP tool schemas + top-down layout (`server.py`)**:
+   - Extract a cohesive `SessionService` owning `(state, github, settings,
+     claude_session, state_dir, persister, discovered)` with methods
+     `restore()`, `discover()`, `subscribe()`, `unsubscribe()`,
+     `subscriptions()`, and `pending_events()`—deleting the 6-argument helper
+     threading and dual `if persister is not None:` branches.
+   - Replace handrolled `TOOLS` JSON-Schema dicts and raw `arguments["pr"]`
+     indexing with Pydantic input/output models over low-level `Server`
+     (preserving public `experimental_capabilities={"claude/channel": {}}`
+     without touching `FastMCP._mcp_server`), turning invalid tool arguments
+     into clean MCP tool errors.
+   - Reorder `server.py` top-down (`main` → `serve` → `create_server` →
+     `SessionService` → tool schemas & helpers).
+
+4. **Craft & top-down alignment across remaining modules (`watcher.py`, `store.py`, `wake.py`, `hooks.py`, `discovery.py`)**:
+   - `watcher.py`: Top-down layout (`PullRequestPoller` and extracted pure
+     `BackoffPolicy` first); make `_PollOutcome` a monoid (`.merge()`) to
+     eliminate the 8-accumulator loop in `_record_batch_results()`; replace
+     `hasattr(self.github, "viewer_login")` with a typed `Protocol`.
+   - `store.py` & `wake.py`: Top-down layout in `store.py` (`SavedSession`,
+     `state_file`, `save_session`, `load_session` first), consolidate
+     `_SessionEnvelope` / `_SavedSessionSchema` using `Literal[1]` for
+     `version`, and share one Layer 1 stdlib `write_text_atomic()` across
+     `wake.py`, `store.py`, and Track 4's `cli.py`.
+   - `hooks.py` & `discovery.py`: Replace positional 2-/4-tuples in `hooks.py`
+     with frozen `_Heredoc`, `_HeredocSpec`, `_ApiField`, and `_ApiRequest`
+     dataclasses; enforce top-down ordering in both modules.
+
+**Constraints exercised**: C1, C2, C4, C7, C8, C9.
+
+**Done when**: Every module follows top-down layout (`gql.py` exemplar);
+`github.py` has zero manual dict-scraping or raw multi-tuples and no longer
+owns `git`/`gh` subprocesses; `ActivityEvent` carries typed `ActivityDetail`
+payloads with zero pre-formatted prose on creation; `server.py` has zero
+handrolled JSON-Schema dicts or dual `persister` branches; strict `ruff` and
+all tests pass cleanly.
+
+---
+
 ### Track 4: Expanded Wake Triggers and Setup Ergonomics
 
 **Goal**: Turn `ghark` into a configurable PR autopilot (waking on CI failures
@@ -364,11 +498,17 @@ and merge conflicts by default, with opt-in triggers for other workflows) and
 remove manual JSON setup friction.
 
 **Changes**:
-1. **Trigger model & configuration (`models.py`, `config.py`, `session.py`, `watcher.py`, `wake.py`)**:
+1. **Trigger model & configuration (`models.py`, `gql.py`, `github_schema.py`, `config.py`, `session.py`, `watcher.py`, `wake.py`)**:
    - Introduce `WakeTrigger(StrEnum)` and configurable defaults via
      `GHARK_WAKE_ON` (supporting explicit lists or delta modifiers like
      `+approved,-conflict`) plus optional per-PR `wake_on` and `reviewers`
-     arguments on `subscribe`.
+     arguments on `subscribe` (typed via Pydantic tool args).
+   - Generalize `wake.raise_flag()` and `wake.wake_message()` to be data-driven
+     over `Mapping[WakeTrigger, Sequence[PullRequestRef]]` rather than hardcoding
+     per-trigger keyword arguments and `if` branches.
+   - Add new timeline event fragments in `gql.py` paired 1-to-1 with response
+     models in `github_schema.py` and typed `ActivityDetail` variants in
+     `models.py`.
 
    | Tier | Triggers | Default | Notes / Guardrails |
    |---|---|---|---|
@@ -380,19 +520,23 @@ remove manual JSON setup friction.
    - Recognize an optional invisible HTML marker (`<!-- ghark:agent -->`)
      alongside `CLAUDE_SIGNATURE` in the shared `has_agent_signature()` helper
      so Codex and other agents can reply without self-wake loops.
-3. **Setup, diagnostics, and inspection (`cli.py`, `server.py`)**:
-   - `ghark setup`: Idempotently installs/updates `ghark`'s Claude Code hooks in
-     `~/.claude/settings.json` (or `--project`) using direct console-script
-     paths rather than `uv run` to eliminate per-call `uv` overhead and venv
-     lock contention.
-   - `ghark doctor`: Checks GitHub auth/token scopes, `gh` availability, hook
-     wiring, state dir permissions, and active leases.
-   - Optional `poll_now` / `status` MCP tool (trigger an immediate poll and
-     inspect rate-limit / watch state; useful for Codex and debugging).
+3. **Setup, diagnostics, and inspection (`cli.py`, `server.py`, `git.py`)**:
+   - Build `cli.py` with `typer` (defaulting to `serve` for backwards
+     compatibility):
+     - `ghark setup`: Idempotently installs/updates `ghark`'s Claude Code hooks
+       in `~/.claude/settings.json` (or `--project`) via shared
+       `write_text_atomic()` using direct console-script paths rather than
+       `uv run` to eliminate per-call `uv` overhead and venv lock contention.
+     - `ghark doctor`: Uses `git.py` and state inspection to check GitHub
+       auth/token scopes, `gh` availability, hook wiring, state dir permissions,
+       and active leases.
+   - Optional `poll_now` / `status` MCP tools on `SessionService` (trigger an
+     immediate poll and inspect `BackoffPolicy` / rate-limit / watch state;
+     useful for Codex and debugging).
    - Optional `GHARK_HOST` / `GH_HOST` support for GitHub Enterprise Server
      when configured (defaulting to `github.com` / `api.github.com`).
 
-**Constraints exercised**: C1, C3, C4, C5, C6, C7, C8.
+**Constraints exercised**: C1, C3, C4, C5, C6, C7, C8, C9.
 
 **Done when**: `ci_failure` and `conflict` wake once per broken `head_oid` with
 full diagnostic context; opt-in triggers work via `GHARK_WAKE_ON` and
