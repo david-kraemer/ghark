@@ -115,6 +115,7 @@ class GitHubClient:
                 for node in _dict_nodes(record, "reviews")
                 if (review_id := _parse_int(node.get("fullDatabaseId"))) is not None
             ),
+            updated_at=_str(record, "updatedAt"),
         )
 
     async def observation(self, watch: WatchState) -> PollResult:
@@ -140,6 +141,8 @@ class GitHubClient:
             cursor = _str(page_info, "endCursor") or cursor
 
         snapshot = _snapshot(record)
+        updated_at = _str(record, "updatedAt")
+        timeline_entries = _timeline_entries(nodes, pr=watch.pr)
         failed_checks: tuple[CheckFailure, ...] = ()
         if snapshot.checks in {CheckState.FAILURE, CheckState.ERROR} and (
             watch.snapshot.checks != snapshot.checks
@@ -147,18 +150,48 @@ class GitHubClient:
         ):
             failed_checks = await self._failed_checks_for(watch.pr)
 
-        records = await self._review_comment_records(
-            watch.pr,
-            watch.review_cursor - datetime.timedelta(seconds=1),
+        idle = (
+            bool(watch.updated_at)
+            and updated_at == watch.updated_at
+            and not watch.pending_review_ids
+            and not timeline_entries
         )
-        comments = tuple(_review_comment(record) for record in records)
+        if idle:
+            comments: tuple[ReviewComment, ...] = ()
+            review_cursor = watch.review_cursor
+            comments_etag = watch.comments_etag
+        else:
+            records, response_etag, not_modified = await self._review_comment_records(
+                watch.pr,
+                watch.review_cursor - datetime.timedelta(seconds=1),
+                etag=watch.comments_etag,
+            )
+            if not_modified:
+                comments = ()
+                review_cursor = watch.review_cursor
+                comments_etag = response_etag
+            elif records:
+                comments = _review_comments(records, pr=watch.pr)
+                review_cursor = poll_started
+                comments_etag = None
+            elif response_etag:
+                comments = ()
+                review_cursor = watch.review_cursor
+                comments_etag = response_etag
+            else:
+                comments = ()
+                review_cursor = poll_started
+                comments_etag = None
+
         return PollResult(
             snapshot=snapshot,
             timeline_cursor=cursor,
-            review_cursor=poll_started,
-            timeline_entries=_timeline_entries(nodes, pr=watch.pr),
+            review_cursor=review_cursor,
+            timeline_entries=timeline_entries,
             review_comments=comments,
             failed_checks=failed_checks,
+            updated_at=updated_at,
+            comments_etag=comments_etag,
         )
 
     async def _failed_checks_for(self, pr: PullRequestRef) -> tuple[CheckFailure, ...]:
@@ -202,8 +235,12 @@ class GitHubClient:
         return data, _response_time(response)
 
     async def _review_comment_records(
-        self, pr: PullRequestRef, since: datetime.datetime
-    ) -> list[dict[str, Any]]:
+        self,
+        pr: PullRequestRef,
+        since: datetime.datetime,
+        *,
+        etag: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, bool]:
         """Read all review-thread comments newer than the supplied cursor."""
         url = f"{_REST_URL}/repos/{pr.owner}/{pr.repo}/pulls/{pr.number}/comments"
         params = {
@@ -211,17 +248,25 @@ class GitHubClient:
             "per_page": _REVIEW_COMMENT_PAGE_SIZE,
         }
         comments: list[dict[str, Any]] = []
+        page1_etag: str | None = None
         page = 1
         try:
             while True:
-                response = await self._client.get(url, params=params | {"page": page})
+                headers = {"If-None-Match": etag} if page == 1 and etag else None
+                response = await self._client.get(
+                    url, params=params | {"page": page}, headers=headers
+                )
+                if page == 1 and response.status_code == 304:
+                    return [], etag, True
                 response.raise_for_status()
+                if page == 1:
+                    page1_etag = response.headers.get("ETag") or None
                 records = response.json()
                 if not isinstance(records, list):
                     raise GitHubError("GitHub returned an invalid review comment list.")
                 comments.extend(records)
                 if len(records) < _REVIEW_COMMENT_PAGE_SIZE:
-                    return comments
+                    return comments, page1_etag, False
                 page += 1
         except (httpx.HTTPError, ValueError) as exc:
             raise GitHubError(f"GitHub review comment request failed: {exc}") from exc
@@ -286,6 +331,7 @@ _PULL_REQUEST_FIELDS = """
       mergeable
       mergeStateStatus
       headRefOid
+      updatedAt
       commits(last: 1) {
         nodes {
           commit {
@@ -357,8 +403,10 @@ query PullRequestEvents(
           ... on PullRequestCommit {{
             commit {{ messageHeadline author {{ name }} }}
           }}
-          ... on PullRequestReview {{ state body url author {{ login }} }}
-          ... on IssueComment {{ body url author {{ login }} }}
+          ... on PullRequestReview {{
+            fullDatabaseId state body url author {{ login }}
+          }}
+          ... on IssueComment {{ fullDatabaseId body url author {{ login }} }}
           ... on ClosedEvent {{ actor {{ login }} }}
           ... on ReopenedEvent {{ actor {{ login }} }}
           ... on MergedEvent {{ actor {{ login }} }}
@@ -545,6 +593,7 @@ def _timeline_entry(node: dict[str, Any]) -> TimelineEntry | None:
                 body=_str(node, "body"),
                 url=_str(node, "url"),
                 review_state=_str(node, "state", "REVIEWED"),
+                database_id=_parse_int(node.get("fullDatabaseId")),
             )
         case "IssueComment":
             author = _dict(node, "author")
@@ -553,6 +602,7 @@ def _timeline_entry(node: dict[str, Any]) -> TimelineEntry | None:
                 actor=_str(author, "login"),
                 body=_str(node, "body"),
                 url=_str(node, "url"),
+                database_id=_parse_int(node.get("fullDatabaseId")),
             )
         case "ClosedEvent" | "ReopenedEvent" | "MergedEvent" as typename:
             kind, verb = {
@@ -567,6 +617,25 @@ def _timeline_entry(node: dict[str, Any]) -> TimelineEntry | None:
             )
         case _:
             return None
+
+
+def _review_comments(
+    records: list[Any], *, pr: PullRequestRef | None = None
+) -> tuple[ReviewComment, ...]:
+    """Project REST review comments, skipping malformed records with a warning."""
+    comments: list[ReviewComment] = []
+    suffix = f" for {pr}" if pr is not None else ""
+    for record in records:
+        if not isinstance(record, dict):
+            logger.warning(
+                "Skipped unreadable GitHub review comment%s: %r", suffix, record
+            )
+            continue
+        try:
+            comments.append(_review_comment(record))
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            logger.warning("Skipped malformed GitHub review comment%s: %s", suffix, exc)
+    return tuple(comments)
 
 
 def _review_comment(record: dict[str, Any]) -> ReviewComment:

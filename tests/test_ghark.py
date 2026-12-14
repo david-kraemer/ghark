@@ -681,6 +681,73 @@ class SessionStateTests(unittest.TestCase):
         events = state.record_poll(watch, result)
 
         self.assertEqual([event.summary for event in events], ["Drafted."])
+        updated_watch = state.watch(pr)
+        assert updated_watch is not None
+        self.assertEqual(updated_watch.pending_review_ids, frozenset())
+
+    def test_after_poll_prunes_submitted_reviews_and_tracks_polling_metadata(
+        self,
+    ) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        snapshot = _snapshot()
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        watch = ghark.models.Baseline(
+            snapshot,
+            "c0",
+            cursor,
+            pending_review_ids=frozenset({50, 60, 70}),
+            updated_at="2026-01-01T00:00:00Z",
+        ).watch(pr)
+        self.assertEqual(watch.updated_at, "2026-01-01T00:00:00Z")
+        self.assertIsNone(watch.comments_etag)
+
+        # Submitted review timeline entry prunes 50; comment review_id prunes 60.
+        after_first = watch.after_poll(
+            ghark.models.PollResult(
+                snapshot=snapshot,
+                timeline_cursor="c1",
+                review_cursor=cursor + datetime.timedelta(seconds=10),
+                timeline_entries=(
+                    ghark.models.TimelineEntry(
+                        ghark.models.ActivityKind.REVIEW,
+                        actor="reviewer",
+                        review_state="COMMENTED",
+                        database_id=50,
+                    ),
+                    ghark.models.TimelineEntry(
+                        ghark.models.ActivityKind.COMMENT,
+                        actor="reviewer",
+                        body="Unrelated issue comment with matching ID.",
+                        database_id=70,
+                    ),
+                ),
+                review_comments=(
+                    ghark.models.ReviewComment(
+                        1, cursor, "Inline comment.", "reviewer", review_id=60
+                    ),
+                ),
+                updated_at="2026-01-01T00:01:00Z",
+                comments_etag='"etag-1"',
+            )
+        )
+        self.assertEqual(after_first.pending_review_ids, frozenset({70}))
+        self.assertEqual(after_first.updated_at, "2026-01-01T00:01:00Z")
+        self.assertEqual(after_first.comments_etag, '"etag-1"')
+
+        # Empty result.updated_at preserves previous updated_at; etag updates directly.
+        after_second = after_first.after_poll(
+            ghark.models.PollResult(
+                snapshot=snapshot,
+                timeline_cursor="c1",
+                review_cursor=after_first.review_cursor,
+                timeline_entries=(),
+                review_comments=(),
+                updated_at="",
+                comments_etag=None,
+            )
+        )
+        self.assertEqual(after_second.updated_at, "2026-01-01T00:01:00Z")
+        self.assertIsNone(after_second.comments_etag)
 
     def test_transient_unknown_mergeability_preserves_last_known_state(self) -> None:
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
@@ -1046,10 +1113,14 @@ class GitHubProjectionTests(unittest.TestCase):
         self.assertEqual(entries, ())
         self.assertIn("owner/repo#12", logs.output[0])
 
-    def test_timeline_entry_preserves_review_state_and_urls(self) -> None:
+    def test_timeline_entry_preserves_review_state_urls_and_database_ids(self) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        snapshot = _snapshot()
+
         review = ghark.github._timeline_entry(
             {
                 "__typename": "PullRequestReview",
+                "fullDatabaseId": "99",
                 "state": "CHANGES_REQUESTED",
                 "body": "Please fix this.",
                 "url": "https://github.com/owner/repo/pull/12#pullrequestreview-99",
@@ -1064,12 +1135,20 @@ class GitHubProjectionTests(unittest.TestCase):
                 body="Please fix this.",
                 url="https://github.com/owner/repo/pull/12#pullrequestreview-99",
                 review_state="CHANGES_REQUESTED",
+                database_id=99,
             ),
         )
+        assert review is not None
+        review_payload = ghark.models.ActivityEvent.from_timeline(
+            pr, snapshot, review
+        ).as_dict()
+        self.assertEqual(review_payload["review_id"], 99)
+        self.assertNotIn("comment_id", review_payload)
 
         comment = ghark.github._timeline_entry(
             {
                 "__typename": "IssueComment",
+                "fullDatabaseId": "55",
                 "body": "Looks good.",
                 "url": "https://github.com/owner/repo/pull/12#issuecomment-55",
                 "author": {"login": "reviewer"},
@@ -1082,8 +1161,15 @@ class GitHubProjectionTests(unittest.TestCase):
                 actor="reviewer",
                 body="Looks good.",
                 url="https://github.com/owner/repo/pull/12#issuecomment-55",
+                database_id=55,
             ),
         )
+        assert comment is not None
+        comment_payload = ghark.models.ActivityEvent.from_timeline(
+            pr, snapshot, comment
+        ).as_dict()
+        self.assertEqual(comment_payload["comment_id"], 55)
+        self.assertNotIn("review_id", comment_payload)
 
     def test_review_comment_extracts_rich_fields_and_fallbacks(self) -> None:
         long_hunk = "\n".join(f"+line {i}" for i in range(1, 30))
@@ -1436,6 +1522,342 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
                         await bad_client.baseline(pr)
                 finally:
                     await bad_client.close()
+
+    async def test_idle_poll_skips_rest_when_updated_at_is_unchanged(self) -> None:
+        rest_calls: list[httpx.Request] = []
+        pr_state = {
+            "updated_at": "2026-01-01T00:00:00Z",
+            "nodes": [],
+        }
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/graphql":
+                query = request.read().decode()
+                if "PullRequestEvents" in query:
+                    pr_record = _pr_payload(
+                        timeline_items={
+                            "nodes": pr_state["nodes"],
+                            "pageInfo": {"hasNextPage": False, "endCursor": "c1"},
+                        },
+                        updated_at=str(pr_state["updated_at"]),
+                    )
+                else:
+                    pr_record = _pr_payload(
+                        timeline_items={"pageInfo": {"endCursor": "c1"}},
+                        updated_at=str(pr_state["updated_at"]),
+                    )
+                return httpx.Response(
+                    200,
+                    headers={"Date": "Thu, 01 Jan 2026 00:00:10 GMT"},
+                    json={"data": {"repository": {"pullRequest": pr_record}}},
+                )
+            rest_calls.append(request)
+            return httpx.Response(200, headers={"ETag": '"e1"'}, json=[])
+
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        client = await _mock_client(respond)
+        try:
+            baseline = await client.baseline(pr)
+            watch = dataclasses.replace(baseline.watch(pr), comments_etag='"e0"')
+
+            idle_result = await client.observation(watch)
+            self.assertEqual(rest_calls, [])
+            self.assertEqual(idle_result.review_comments, ())
+            self.assertEqual(idle_result.review_cursor, watch.review_cursor)
+            self.assertEqual(idle_result.comments_etag, '"e0"')
+            self.assertEqual(idle_result.updated_at, "2026-01-01T00:00:00Z")
+
+            # Timeline entries still trigger REST even if updatedAt did not advance.
+            pr_state["nodes"] = [
+                {
+                    "__typename": "IssueComment",
+                    "fullDatabaseId": "101",
+                    "body": "Hi",
+                    "url": "https://github.com/owner/repo/pull/12#issuecomment-101",
+                    "author": {"login": "reviewer"},
+                }
+            ]
+            active_result = await client.observation(watch)
+            self.assertEqual(len(rest_calls), 1)
+            self.assertEqual(active_result.timeline_entries[0].database_id, 101)
+            self.assertEqual(active_result.comments_etag, '"e1"')
+        finally:
+            await client.close()
+
+    async def test_pending_reviews_bypass_idle_skip_until_pruned(self) -> None:
+        rest_calls: list[httpx.Request] = []
+        step = {"index": 0}
+        updated_at = "2026-01-01T00:00:00Z"
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/graphql":
+                query = request.read().decode()
+                if "PullRequestEvents" not in query:
+                    pr_record = _pr_payload(
+                        timeline_items={"pageInfo": {"endCursor": "c0"}},
+                        updated_at=updated_at,
+                    )
+                    pr_record["reviews"] = {
+                        "nodes": [{"fullDatabaseId": "50"}, {"fullDatabaseId": "60"}]
+                    }
+                else:
+                    nodes: list[dict[str, Any]] = []
+                    if step["index"] == 2:
+                        nodes = [
+                            {
+                                "__typename": "PullRequestReview",
+                                "fullDatabaseId": "50",
+                                "state": "COMMENTED",
+                                "body": "Submitted review 50.",
+                                "url": "https://github.com/owner/repo/pull/12#pullrequestreview-50",
+                                "author": {"login": "reviewer"},
+                            }
+                        ]
+                    pr_record = _pr_payload(
+                        timeline_items={
+                            "nodes": nodes,
+                            "pageInfo": {"hasNextPage": False, "endCursor": "c1"},
+                        },
+                        updated_at=updated_at,
+                    )
+                return httpx.Response(
+                    200,
+                    headers={"Date": "Thu, 01 Jan 2026 00:00:10 GMT"},
+                    json={"data": {"repository": {"pullRequest": pr_record}}},
+                )
+            rest_calls.append(request)
+            if step["index"] == 3:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "id": 900,
+                            "pull_request_review_id": 60,
+                            "created_at": "2025-12-31T23:59:50Z",
+                            "body": "Draft comment from review 60.",
+                            "user": {"login": "reviewer"},
+                        }
+                    ],
+                )
+            return httpx.Response(200, json=[])
+
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        client = await _mock_client(respond)
+        try:
+            baseline = await client.baseline(pr)
+            watch = baseline.watch(pr)
+            self.assertEqual(watch.pending_review_ids, frozenset({50, 60}))
+
+            # Poll 1: unchanged updatedAt, but pending reviews still bypass idle skip.
+            step["index"] = 1
+            res1 = await client.observation(watch)
+            self.assertEqual(len(rest_calls), 1)
+            watch = watch.after_poll(res1)
+            self.assertEqual(watch.pending_review_ids, frozenset({50, 60}))
+
+            # Poll 2: review 50 submitted via timeline entry -> pruned by after_poll().
+            step["index"] = 2
+            res2 = await client.observation(watch)
+            self.assertEqual(len(rest_calls), 2)
+            watch = watch.after_poll(res2)
+            self.assertEqual(watch.pending_review_ids, frozenset({60}))
+
+            # Poll 3: review 60 submitted via REST comment review_id -> pruned too.
+            step["index"] = 3
+            res3 = await client.observation(watch)
+            self.assertEqual(len(rest_calls), 3)
+            watch = watch.after_poll(res3)
+            self.assertEqual(watch.pending_review_ids, frozenset())
+
+            # Poll 4: unchanged updatedAt and empty pending_review_ids -> skips REST!
+            step["index"] = 4
+            res4 = await client.observation(watch)
+            self.assertEqual(len(rest_calls), 3)
+            self.assertEqual(res4.review_comments, ())
+        finally:
+            await client.close()
+
+    async def test_conditional_rest_etag_and_304_handling(self) -> None:
+        rest_requests: list[httpx.Request] = []
+        poll_steps = iter(
+            [
+                ("2026-01-01T00:01:00Z", "Thu, 01 Jan 2026 00:01:00 GMT"),
+                ("2026-01-01T00:02:00Z", "Thu, 01 Jan 2026 00:02:00 GMT"),
+                ("2026-01-01T00:03:00Z", "Thu, 01 Jan 2026 00:03:00 GMT"),
+                ("2026-01-01T00:04:00Z", "Thu, 01 Jan 2026 00:04:00 GMT"),
+            ]
+        )
+        rest_responses = iter(
+            [
+                httpx.Response(200, headers={"ETag": '"e1"'}, json=[]),
+                httpx.Response(304),
+                httpx.Response(
+                    200,
+                    headers={"ETag": '"e2"'},
+                    json=[
+                        {
+                            "id": 77,
+                            "created_at": "2026-01-01T00:02:30Z",
+                            "body": "Please rename.",
+                            "user": {"login": "reviewer"},
+                        }
+                    ],
+                ),
+                httpx.Response(200, json=[]),
+            ]
+        )
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/graphql":
+                query = request.read().decode()
+                if "PullRequestEvents" not in query:
+                    return httpx.Response(
+                        200,
+                        headers={"Date": "Thu, 01 Jan 2026 00:00:10 GMT"},
+                        json={
+                            "data": {
+                                "repository": {
+                                    "pullRequest": _pr_payload(
+                                        timeline_items={
+                                            "pageInfo": {"endCursor": "c0"}
+                                        },
+                                        updated_at="2026-01-01T00:00:00Z",
+                                    )
+                                }
+                            }
+                        },
+                    )
+                updated_at, date_header = next(poll_steps)
+                return httpx.Response(
+                    200,
+                    headers={"Date": date_header},
+                    json={
+                        "data": {
+                            "repository": {
+                                "pullRequest": _pr_payload(
+                                    timeline_items={
+                                        "nodes": [],
+                                        "pageInfo": {
+                                            "hasNextPage": False,
+                                            "endCursor": "c1",
+                                        },
+                                    },
+                                    updated_at=updated_at,
+                                )
+                            }
+                        }
+                    },
+                )
+            rest_requests.append(request)
+            return next(rest_responses)
+
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        client = await _mock_client(respond)
+        try:
+            baseline = await client.baseline(pr)
+            watch = baseline.watch(pr)
+            t0 = datetime.datetime(2026, 1, 1, 0, 0, 10, tzinfo=datetime.UTC)
+            self.assertEqual(watch.review_cursor, t0)
+
+            # Poll 1: 200 [] with ETag "e1" keeps review_cursor and stores "e1".
+            poll1 = await client.observation(watch)
+            self.assertEqual(poll1.review_comments, ())
+            self.assertEqual(poll1.comments_etag, '"e1"')
+            self.assertEqual(poll1.review_cursor, t0)
+            self.assertNotIn("If-None-Match", rest_requests[0].headers)
+            self.assertEqual(
+                rest_requests[0].url.params["since"], "2026-01-01T00:00:09Z"
+            )
+            watch = watch.after_poll(poll1)
+
+            # Poll 2: sends If-None-Match: "e1", receives 304 -> keeps cursor & "e1".
+            poll2 = await client.observation(watch)
+            self.assertEqual(poll2.review_comments, ())
+            self.assertEqual(poll2.comments_etag, '"e1"')
+            self.assertEqual(poll2.review_cursor, t0)
+            self.assertEqual(rest_requests[1].headers.get("If-None-Match"), '"e1"')
+            self.assertEqual(
+                rest_requests[1].url.params["since"], "2026-01-01T00:00:09Z"
+            )
+            watch = watch.after_poll(poll2)
+
+            # Poll 3: sends If-None-Match: "e1", receives 200 [comment] with ETag "e2"
+            # -> advances review_cursor to server_now and clears comments_etag.
+            poll3 = await client.observation(watch)
+            t3 = datetime.datetime(2026, 1, 1, 0, 3, 0, tzinfo=datetime.UTC)
+            self.assertEqual([c.comment_id for c in poll3.review_comments], [77])
+            self.assertEqual(poll3.review_cursor, t3)
+            self.assertIsNone(poll3.comments_etag)
+            self.assertEqual(rest_requests[2].headers.get("If-None-Match"), '"e1"')
+            self.assertEqual(
+                rest_requests[2].url.params["since"], "2026-01-01T00:00:09Z"
+            )
+            watch = watch.after_poll(poll3)
+
+            # Poll 4: 200 [] without ETag advances review_cursor without If-None-Match.
+            poll4 = await client.observation(watch)
+            t4 = datetime.datetime(2026, 1, 1, 0, 4, 0, tzinfo=datetime.UTC)
+            self.assertEqual(poll4.review_comments, ())
+            self.assertEqual(poll4.review_cursor, t4)
+            self.assertIsNone(poll4.comments_etag)
+            self.assertNotIn("If-None-Match", rest_requests[3].headers)
+            self.assertEqual(
+                rest_requests[3].url.params["since"], "2026-01-01T00:02:59Z"
+            )
+        finally:
+            await client.close()
+
+    async def test_malformed_rest_review_comments_are_logged_and_skipped(self) -> None:
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/graphql":
+                pr_record = _pr_payload(
+                    timeline_items={
+                        "nodes": [],
+                        "pageInfo": {"hasNextPage": False, "endCursor": "c1"},
+                    },
+                    updated_at="2026-01-01T00:01:00Z",
+                )
+                return httpx.Response(
+                    200,
+                    headers={"Date": "Thu, 01 Jan 2026 00:01:00 GMT"},
+                    json={"data": {"repository": {"pullRequest": pr_record}}},
+                )
+            return httpx.Response(
+                200,
+                json=[
+                    "not-a-dict",
+                    {"created_at": "2026-01-01T00:00:10Z", "body": "missing id"},
+                    {"id": True, "created_at": "2026-01-01T00:00:10Z", "body": "bool"},
+                    {"id": 10, "created_at": "not-a-date", "body": "bad time"},
+                    {"id": 11, "created_at": None, "body": "null time"},
+                    {
+                        "id": 77,
+                        "created_at": "2026-01-01T00:00:20Z",
+                        "body": "Valid comment.",
+                        "user": {"login": "reviewer"},
+                    },
+                ],
+            )
+
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        watch = ghark.models.Baseline(
+            _snapshot(),
+            "c0",
+            datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
+            updated_at="2026-01-01T00:00:00Z",
+        ).watch(pr)
+        client = await _mock_client(respond)
+        try:
+            with self.assertLogs("ghark", "WARNING") as logs:
+                result = await client.observation(watch)
+        finally:
+            await client.close()
+
+        self.assertEqual([c.comment_id for c in result.review_comments], [77])
+        self.assertEqual(result.review_comments[0].body, "Valid comment.")
+        self.assertEqual(len(logs.output), 5)
+        for line in logs.output:
+            self.assertIn("owner/repo#12", line)
 
 
 class RecordedGitHubTests(unittest.IsolatedAsyncioTestCase):
@@ -2428,8 +2850,10 @@ def _snapshot() -> ghark.models.PullRequestSnapshot:
     )
 
 
-def _pr_payload(*, timeline_items: dict[str, object]) -> dict[str, object]:
-    return {
+def _pr_payload(
+    *, timeline_items: dict[str, object], updated_at: str | None = None
+) -> dict[str, object]:
+    payload: dict[str, object] = {
         "url": "https://github.com/owner/repo/pull/12",
         "title": "Example change",
         "state": "OPEN",
@@ -2441,3 +2865,6 @@ def _pr_payload(*, timeline_items: dict[str, object]) -> dict[str, object]:
         "timelineItems": timeline_items,
         "reviews": {"nodes": []},
     }
+    if updated_at is not None:
+        payload["updatedAt"] = updated_at
+    return payload
