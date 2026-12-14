@@ -28,7 +28,6 @@ from .models import (
     ReviewComment,
     TimelineEntry,
     WatchState,
-    bound_diff_hunk,
 )
 
 __all__ = [
@@ -106,12 +105,15 @@ class GitHubClient:
             _BASELINE_QUERY, _graphql_variables(pr)
         )
         record = _pr_from_data(data, pr)
+        page_info = _dict(_dict(record, "timelineItems"), "pageInfo")
         return Baseline(
             snapshot=_snapshot(record),
-            timeline_cursor=record["timelineItems"]["pageInfo"].get("endCursor"),
+            timeline_cursor=_str(page_info, "endCursor") or None,
             review_cursor=review_cursor,
             pending_review_ids=frozenset(
-                int(node["fullDatabaseId"]) for node in record["reviews"]["nodes"]
+                review_id
+                for node in _dict_nodes(record, "reviews")
+                if (review_id := _parse_int(node.get("fullDatabaseId"))) is not None
             ),
         )
 
@@ -121,21 +123,29 @@ class GitHubClient:
         data, server_now = await self._graphql_with_time(_ACTIVITY_QUERY, variables)
         poll_started = max(watch.review_cursor, server_now)
         record = _pr_from_data(data, watch.pr)
-        connection = record["timelineItems"]
-        nodes = list(connection["nodes"])
-        page_info = connection["pageInfo"]
-        cursor = page_info.get("endCursor") or watch.timeline_cursor
+        connection = _dict(record, "timelineItems")
+        nodes: list[Any] = list(connection.get("nodes") or ())
+        page_info = _dict(connection, "pageInfo")
+        cursor = _str(page_info, "endCursor") or watch.timeline_cursor
 
-        while page_info["hasNextPage"]:
+        while page_info.get("hasNextPage"):
             if cursor is None:
                 raise GitHubError("GitHub returned a timeline page without a cursor.")
             variables["after"] = cursor
             data = await self._graphql(_ACTIVITY_QUERY, variables)
             record = _pr_from_data(data, watch.pr)
-            connection = record["timelineItems"]
-            nodes.extend(connection["nodes"])
-            page_info = connection["pageInfo"]
-            cursor = page_info.get("endCursor") or cursor
+            connection = _dict(record, "timelineItems")
+            nodes.extend(connection.get("nodes") or ())
+            page_info = _dict(connection, "pageInfo")
+            cursor = _str(page_info, "endCursor") or cursor
+
+        snapshot = _snapshot(record)
+        failed_checks: tuple[CheckFailure, ...] = ()
+        if snapshot.checks in {CheckState.FAILURE, CheckState.ERROR} and (
+            watch.snapshot.checks != snapshot.checks
+            or watch.snapshot.head_oid != snapshot.head_oid
+        ):
+            failed_checks = await self._failed_checks_for(watch.pr)
 
         records = await self._review_comment_records(
             watch.pr,
@@ -143,12 +153,23 @@ class GitHubClient:
         )
         comments = tuple(_review_comment(record) for record in records)
         return PollResult(
-            snapshot=_snapshot(record),
+            snapshot=snapshot,
             timeline_cursor=cursor,
             review_cursor=poll_started,
-            timeline_entries=_timeline_entries(nodes),
+            timeline_entries=_timeline_entries(nodes, pr=watch.pr),
             review_comments=comments,
+            failed_checks=failed_checks,
         )
+
+    async def _failed_checks_for(self, pr: PullRequestRef) -> tuple[CheckFailure, ...]:
+        """Fetch failing check runs and status contexts for the latest commit."""
+        try:
+            data = await self._graphql(_FAILED_CHECKS_QUERY, _graphql_variables(pr))
+            record = _pr_from_data(data, pr)
+        except GitHubError as exc:
+            logger.warning("Could not fetch failed checks for %s: %s", pr, exc)
+            return ()
+        return _failed_checks(_latest_rollup(record))
 
     async def _graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         data, _ = await self._graphql_with_time(query, variables)
@@ -166,12 +187,19 @@ class GitHubClient:
             result = response.json()
         except (httpx.HTTPError, ValueError) as exc:
             raise GitHubError(f"GitHub request failed: {exc}") from exc
+        if not isinstance(result, dict):
+            raise GitHubError("GitHub returned an invalid GraphQL response.")
         if errors := result.get("errors"):
             detail = "; ".join(
-                error.get("message", "GraphQL error") for error in errors
+                error.get("message", "GraphQL error")
+                for error in errors
+                if isinstance(error, dict)
             )
-            raise GitHubError(detail)
-        return result["data"], _response_time(response)
+            raise GitHubError(detail or "GraphQL error")
+        data = result.get("data")
+        if not isinstance(data, dict):
+            raise GitHubError("GitHub GraphQL response is missing data.")
+        return data, _response_time(response)
 
     async def _review_comment_records(
         self, pr: PullRequestRef, since: datetime.datetime
@@ -263,10 +291,24 @@ _PULL_REQUEST_FIELDS = """
           commit {
             statusCheckRollup {
               state
-              contexts(last: 50) {
+            }
+          }
+        }
+      }
+"""
+
+_FAILED_CHECKS_QUERY = """
+query PullRequestFailedChecks($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              contexts(last: 100) {
                 nodes {
                   __typename
-                  ... on CheckRun { name status conclusion detailsUrl }
+                  ... on CheckRun { name conclusion detailsUrl }
                   ... on StatusContext { context state targetUrl }
                 }
               }
@@ -274,6 +316,9 @@ _PULL_REQUEST_FIELDS = """
           }
         }
       }
+    }
+  }
+}
 """
 
 _BASELINE_QUERY = f"""
@@ -348,11 +393,11 @@ def _graphql_variables(pr: PullRequestRef) -> dict[str, str | int]:
     return {"owner": pr.owner, "name": pr.repo, "number": pr.number}
 
 
-def _known(
-    enum_type: type[EnumValue], value: str | None, unknown: EnumValue
-) -> EnumValue:
+def _known(enum_type: type[EnumValue], value: Any, unknown: EnumValue) -> EnumValue:
+    if not isinstance(value, str) or not value:
+        return unknown
     try:
-        return enum_type(value) if value else unknown
+        return enum_type(value)
     except ValueError:
         return unknown
 
@@ -363,39 +408,67 @@ _FAILED_CHECK_CONCLUSIONS = frozenset(
 _FAILED_STATUS_STATES = frozenset({"FAILURE", "ERROR"})
 
 
+def _str(record: dict[str, Any], key: str, default: str = "") -> str:
+    value = record.get(key)
+    return value if isinstance(value, str) and value else default
+
+
+def _dict(record: dict[str, Any], key: str) -> dict[str, Any]:
+    value = record.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _dict_nodes(record: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    nodes = _dict(record, key).get("nodes")
+    if not isinstance(nodes, list):
+        return []
+    return [node for node in nodes if isinstance(node, dict)]
+
+
 def _optional_int(value: Any) -> int | None:
     return value if type(value) is int else None
 
 
-def _failed_checks(
-    rollup: dict[str, Any], checks: CheckState
-) -> tuple[CheckFailure, ...]:
-    if checks not in {CheckState.FAILURE, CheckState.ERROR}:
-        return ()
-    nodes = (rollup.get("contexts") or {}).get("nodes") or ()
+def _parse_int(value: Any) -> int | None:
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _latest_rollup(record: dict[str, Any]) -> dict[str, Any]:
+    commits = _dict_nodes(record, "commits")
+    if not commits:
+        return {}
+    return _dict(_dict(commits[-1], "commit"), "statusCheckRollup")
+
+
+def _failed_checks(rollup: dict[str, Any]) -> tuple[CheckFailure, ...]:
     failures: list[CheckFailure] = []
-    for node in nodes:
-        if not isinstance(node, dict):
-            continue
+    for node in _dict_nodes(rollup, "contexts"):
         match node.get("__typename"):
             case "CheckRun":
-                conclusion = node.get("conclusion")
+                conclusion = _str(node, "conclusion")
                 if conclusion in _FAILED_CHECK_CONCLUSIONS:
                     failures.append(
                         CheckFailure(
-                            name=node.get("name") or "",
+                            name=_str(node, "name"),
                             conclusion=conclusion,
-                            url=node.get("detailsUrl") or "",
+                            url=_str(node, "detailsUrl"),
                         )
                     )
             case "StatusContext":
-                state = node.get("state")
+                state = _str(node, "state")
                 if state in _FAILED_STATUS_STATES:
                     failures.append(
                         CheckFailure(
-                            name=node.get("context") or "",
+                            name=_str(node, "context"),
                             conclusion=state,
-                            url=node.get("targetUrl") or "",
+                            url=_str(node, "targetUrl"),
                         )
                     )
     return tuple(failures)
@@ -407,9 +480,7 @@ def _snapshot(record: dict[str, Any]) -> PullRequestSnapshot:
         if record.get("merged")
         else _known(PullRequestStatus, record.get("state"), PullRequestStatus.UNKNOWN)
     )
-    commits = (record.get("commits") or {}).get("nodes") or []
-    latest = commits[-1] if commits else {}
-    rollup = ((latest or {}).get("commit") or {}).get("statusCheckRollup") or {}
+    rollup = _latest_rollup(record)
     checks = _known(CheckState, rollup.get("state"), CheckState.UNKNOWN)
     return PullRequestSnapshot(
         status=status,
@@ -417,15 +488,16 @@ def _snapshot(record: dict[str, Any]) -> PullRequestSnapshot:
         merge_state=_known(
             MergeState, record.get("mergeStateStatus"), MergeState.UNKNOWN
         ),
-        head_oid=record.get("headRefOid", ""),
+        head_oid=_str(record, "headRefOid"),
         checks=checks,
-        title=record.get("title", "(untitled)"),
-        url=record.get("url", ""),
-        failed_checks=_failed_checks(rollup, checks),
+        title=_str(record, "title", "(untitled)"),
+        url=_str(record, "url"),
     )
 
 
-def _timeline_entries(nodes: list[dict[str, Any]]) -> tuple[TimelineEntry, ...]:
+def _timeline_entries(
+    nodes: list[Any], *, pr: PullRequestRef | None = None
+) -> tuple[TimelineEntry, ...]:
     """Project timeline nodes, skipping any this version cannot read.
 
     A node that cannot be read is logged and skipped rather than failing the
@@ -436,12 +508,20 @@ def _timeline_entries(nodes: list[dict[str, Any]]) -> tuple[TimelineEntry, ...]:
     the cursor.
     """
     entries: list[TimelineEntry] = []
+    suffix = f" for {pr}" if pr is not None else ""
     for node in nodes:
+        if not isinstance(node, dict):
+            logger.warning(
+                "Skipped unreadable GitHub timeline item%s: %r", suffix, node
+            )
+            continue
         if node.get("state") == "PENDING":
             continue  # The viewer's unsubmitted draft review.
         entry = _timeline_entry(node)
         if entry is None:
-            logger.warning("Skipped GitHub timeline item: %s", node.get("__typename"))
+            logger.warning(
+                "Skipped GitHub timeline item%s: %s", suffix, node.get("__typename")
+            )
         else:
             entries.append(entry)
     return tuple(entries)
@@ -450,31 +530,29 @@ def _timeline_entries(nodes: list[dict[str, Any]]) -> tuple[TimelineEntry, ...]:
 def _timeline_entry(node: dict[str, Any]) -> TimelineEntry | None:
     match node.get("__typename"):
         case "PullRequestCommit":
-            commit = node.get("commit") or {}
-            author = commit.get("author") or {}
+            commit = _dict(node, "commit")
+            author = _dict(commit, "author")
             return TimelineEntry(
                 ActivityKind.COMMIT,
-                commit.get("messageHeadline") or "New commit",
-                author.get("name") or "",
+                _str(commit, "messageHeadline", "New commit"),
+                _str(author, "name"),
             )
         case "PullRequestReview":
-            author = node.get("author") or {}
-            state = node.get("state") or "REVIEWED"
-            body = node.get("body") or ""
+            author = _dict(node, "author")
             return TimelineEntry(
                 ActivityKind.REVIEW,
-                f"{state}: {body}" if body else state,
-                author.get("login") or "",
-                url=node.get("url") or "",
-                review_state=state,
+                actor=_str(author, "login"),
+                body=_str(node, "body"),
+                url=_str(node, "url"),
+                review_state=_str(node, "state", "REVIEWED"),
             )
         case "IssueComment":
-            author = node.get("author") or {}
+            author = _dict(node, "author")
             return TimelineEntry(
                 ActivityKind.COMMENT,
-                node.get("body") or "",
-                author.get("login") or "",
-                url=node.get("url") or "",
+                actor=_str(author, "login"),
+                body=_str(node, "body"),
+                url=_str(node, "url"),
             )
         case "ClosedEvent" | "ReopenedEvent" | "MergedEvent" as typename:
             kind, verb = {
@@ -482,8 +560,11 @@ def _timeline_entry(node: dict[str, Any]) -> TimelineEntry | None:
                 "ReopenedEvent": (ActivityKind.REOPENED, "reopened"),
                 "MergedEvent": (ActivityKind.MERGED, "merged"),
             }[typename]
-            actor = (node.get("actor") or {}).get("login", "")
-            return TimelineEntry(kind, f"Pull request {verb}", actor)
+            return TimelineEntry(
+                kind,
+                f"Pull request {verb}",
+                _str(_dict(node, "actor"), "login"),
+            )
         case _:
             return None
 
@@ -497,20 +578,20 @@ def _review_comment(record: dict[str, Any]) -> ReviewComment:
         created_at=datetime.datetime.fromisoformat(
             record["created_at"].replace("Z", "+00:00")
         ),
-        body=record.get("body") or "",
-        actor=(record.get("user") or {}).get("login") or "",
+        body=_str(record, "body"),
+        actor=_str(_dict(record, "user"), "login"),
         review_id=_optional_int(record.get("pull_request_review_id")),
-        path=record.get("path") or "",
+        path=_str(record, "path"),
         line=line,
-        diff_hunk=bound_diff_hunk(record.get("diff_hunk") or ""),
+        diff_hunk=_str(record, "diff_hunk"),
         in_reply_to_id=_optional_int(record.get("in_reply_to_id")),
-        url=record.get("html_url") or "",
+        url=_str(record, "html_url"),
     )
 
 
 def _pr_from_data(data: dict[str, Any], pr: PullRequestRef) -> dict[str, Any]:
-    record = (data.get("repository") or {}).get("pullRequest")
-    if record is None:
+    record = _dict(data, "repository").get("pullRequest")
+    if not isinstance(record, dict):
         raise GitHubError(f"Pull request not found: {pr}")
     return record
 

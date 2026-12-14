@@ -31,6 +31,7 @@ __all__ = [
     "WatchState",
     "bound_body",
     "bound_diff_hunk",
+    "contains_agent_signature",
     "has_agent_signature",
 ]
 
@@ -129,8 +130,9 @@ class AuthoredPullRequest:
 @dataclasses.dataclass(frozen=True, slots=True)
 class TimelineEntry:
     kind: ActivityKind
-    summary: str
+    summary: str = ""
     actor: str = ""
+    body: str = ""
     url: str = ""
     review_state: str = ""
 
@@ -171,7 +173,6 @@ class PullRequestSnapshot:
     checks: CheckState
     title: str
     url: str
-    failed_checks: tuple[CheckFailure, ...] = ()
 
     def __post_init__(self) -> None:
         fields = (
@@ -187,6 +188,40 @@ class PullRequestSnapshot:
     def is_terminal(self) -> bool:
         return self.status in {PullRequestStatus.CLOSED, PullRequestStatus.MERGED}
 
+    def reconcile_with(self, previous: Self) -> Self:
+        """Carry forward known check and mergeability states across UNKNOWN."""
+        checks = (
+            previous.checks
+            if self.checks is CheckState.UNKNOWN
+            and previous.checks is not CheckState.UNKNOWN
+            and self.head_oid == previous.head_oid
+            else self.checks
+        )
+        mergeable = (
+            previous.mergeable
+            if self.mergeable is Mergeability.UNKNOWN
+            and previous.mergeable is not Mergeability.UNKNOWN
+            else self.mergeable
+        )
+        merge_state = (
+            previous.merge_state
+            if self.merge_state is MergeState.UNKNOWN
+            and previous.merge_state is not MergeState.UNKNOWN
+            else self.merge_state
+        )
+        if (
+            checks is self.checks
+            and mergeable is self.mergeable
+            and merge_state is self.merge_state
+        ):
+            return self
+        return dataclasses.replace(
+            self,
+            checks=checks,
+            mergeable=mergeable,
+            merge_state=merge_state,
+        )
+
     def changes_from(
         self,
         previous: Self,
@@ -201,7 +236,14 @@ class PullRequestSnapshot:
                     "Pull request head changed; commit details unavailable",
                 )
             )
-        if previous.checks != self.checks and self.checks is not CheckState.UNKNOWN:
+        if self.checks is not CheckState.UNKNOWN and (
+            previous.checks != self.checks
+            or (
+                bool(self.head_oid)
+                and previous.head_oid != self.head_oid
+                and self.checks in {CheckState.FAILURE, CheckState.ERROR}
+            )
+        ):
             changes.append(
                 SnapshotChange(
                     ActivityKind.CHECKS,
@@ -255,7 +297,7 @@ class ReviewComment:
     url: str = ""
 
     def __post_init__(self) -> None:
-        if self.comment_id < 1:
+        if type(self.comment_id) is not int or self.comment_id < 1:
             raise ValueError("Review comment ID must be positive.")
         if self.created_at.utcoffset() is None:
             raise ValueError("Review comment time must include a timezone.")
@@ -266,9 +308,11 @@ class ActivityEvent:
     pr: PullRequestRef
     snapshot: PullRequestSnapshot
     kind: ActivityKind
-    raw_summary: str
+    text: str = ""
     actor: str = ""
     actionable: bool = False
+    body: str = ""
+    signed: bool = False
     comment_id: int | None = None
     in_reply_to_id: int | None = None
     review_id: int | None = None
@@ -289,38 +333,31 @@ class ActivityEvent:
         Claude posts with the reviewer's token, so its own comments carry the
         reviewer's login; the Claude Code signature tells them apart.
         """
+        is_non_actionable_review = self.kind is ActivityKind.REVIEW and (
+            self.review_state == "DISMISSED"
+            or (self.review_state == "APPROVED" and not self.body.strip())
+        )
+        signed = self.signed or has_agent_signature(self.body)
         actionable = (
             self.kind in _REQUEST_KINDS
             and self.actor.lower() in reviewers
-            and not (
-                self.kind is ActivityKind.REVIEW
-                and self.raw_summary in _NON_ACTIONABLE_REVIEWS
-            )
-            and not has_agent_signature(self.raw_summary)
+            and not is_non_actionable_review
+            and not signed
         )
-        return dataclasses.replace(
-            self,
-            raw_summary=bound_body(self.raw_summary),
-            actionable=actionable,
-        )
+        return dataclasses.replace(self, actionable=actionable)
 
     @property
     def summary(self) -> str:
-        summary = " ".join(self.raw_summary.split())
-        return summary if len(summary) <= 180 else summary[:179] + "…"
-
-    @property
-    def body(self) -> str:
-        if self.kind in {ActivityKind.COMMENT, ActivityKind.THREAD_COMMENT}:
-            return bound_body(self.raw_summary)
         if self.kind is ActivityKind.REVIEW:
-            if not self.review_state:
-                return bound_body(self.raw_summary)
-            prefix = f"{self.review_state}: "
-            if self.raw_summary.startswith(prefix):
-                return bound_body(self.raw_summary.removeprefix(prefix))
-            return ""
-        return ""
+            raw = (
+                f"{self.review_state}: {self.body}"
+                if self.review_state and self.body.strip()
+                else self.review_state or self.body or self.text
+            )
+        else:
+            raw = self.body or self.text
+        summary = " ".join(raw.split())
+        return summary if len(summary) <= 180 else summary[:179] + "…"
 
     @classmethod
     def from_timeline(
@@ -329,12 +366,20 @@ class ActivityEvent:
         snapshot: PullRequestSnapshot,
         entry: TimelineEntry,
     ) -> Self:
+        if entry.kind in {ActivityKind.COMMENT, ActivityKind.REVIEW}:
+            signed = has_agent_signature(entry.body)
+            body = bound_body(entry.body) if entry.body.strip() else ""
+        else:
+            signed = False
+            body = ""
         return cls(
             pr,
             snapshot,
             entry.kind,
-            entry.summary,
-            entry.actor,
+            text=entry.summary,
+            actor=entry.actor,
+            body=body,
+            signed=signed,
             comment_url=entry.url,
             review_state=entry.review_state,
         )
@@ -345,16 +390,15 @@ class ActivityEvent:
         pr: PullRequestRef,
         snapshot: PullRequestSnapshot,
         change: SnapshotChange,
+        *,
+        failed_checks: tuple[CheckFailure, ...] = (),
     ) -> Self:
-        failed_checks = (
-            snapshot.failed_checks if change.kind is ActivityKind.CHECKS else ()
-        )
         return cls(
             pr,
             snapshot,
             change.kind,
-            change.summary,
-            failed_checks=failed_checks,
+            text=change.summary,
+            failed_checks=failed_checks if change.kind is ActivityKind.CHECKS else (),
         )
 
     @classmethod
@@ -368,8 +412,9 @@ class ActivityEvent:
             pr,
             snapshot,
             ActivityKind.THREAD_COMMENT,
-            comment.body,
-            comment.actor,
+            actor=comment.actor,
+            body=bound_body(comment.body) if comment.body.strip() else "",
+            signed=has_agent_signature(comment.body),
             comment_id=comment.comment_id,
             in_reply_to_id=comment.in_reply_to_id,
             review_id=comment.review_id,
@@ -406,8 +451,8 @@ class ActivityEvent:
             "actor": self.actor,
             "actionable": self.actionable,
         }
-        if body := self.body:
-            result["body"] = body
+        if self.body.strip():
+            result["body"] = bound_body(self.body)
         if self.comment_id is not None:
             result["comment_id"] = self.comment_id
         if self.in_reply_to_id is not None:
@@ -436,6 +481,7 @@ class PollResult:
     review_cursor: datetime.datetime
     timeline_entries: tuple[TimelineEntry, ...]
     review_comments: tuple[ReviewComment, ...]
+    failed_checks: tuple[CheckFailure, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -460,23 +506,29 @@ class WatchState:
     def events_from(
         self, result: PollResult, reviewers: frozenset[str]
     ) -> Iterator[ActivityEvent]:
+        reconciled = result.snapshot.reconcile_with(self.snapshot)
         timeline = result.timeline_entries
-        if result.snapshot.status is PullRequestStatus.MERGED:
+        if reconciled.status is PullRequestStatus.MERGED:
             timeline = tuple(
                 entry for entry in timeline if entry.kind is not ActivityKind.CLOSED
             )
 
         entries = itertools.chain(
             (
-                ActivityEvent.from_timeline(self.pr, result.snapshot, entry)
+                ActivityEvent.from_timeline(self.pr, reconciled, entry)
                 for entry in timeline
             ),
             (
-                ActivityEvent.from_change(self.pr, result.snapshot, change)
-                for change in result.snapshot.changes_from(self.snapshot, timeline)
+                ActivityEvent.from_change(
+                    self.pr,
+                    reconciled,
+                    change,
+                    failed_checks=result.failed_checks,
+                )
+                for change in reconciled.changes_from(self.snapshot, timeline)
             ),
             (
-                ActivityEvent.from_review_comment(self.pr, result.snapshot, comment)
+                ActivityEvent.from_review_comment(self.pr, reconciled, comment)
                 for comment in result.review_comments
                 if comment.comment_id not in self.seen_comment_ids
                 and (
@@ -488,28 +540,9 @@ class WatchState:
         return (event.for_reviewers(reviewers) for event in entries)
 
     def after_poll(self, result: PollResult) -> Self:
-        snapshot = result.snapshot
-        preserved: dict[str, Any] = {}
-        if (
-            snapshot.checks is CheckState.UNKNOWN
-            and self.snapshot.checks is not CheckState.UNKNOWN
-        ):
-            preserved["checks"] = self.snapshot.checks
-            if snapshot.head_oid == self.snapshot.head_oid:
-                preserved["failed_checks"] = self.snapshot.failed_checks
-        if (
-            snapshot.mergeable is Mergeability.UNKNOWN
-            and snapshot.merge_state is MergeState.UNKNOWN
-            and (self.snapshot.mergeable, self.snapshot.merge_state)
-            != (Mergeability.UNKNOWN, MergeState.UNKNOWN)
-        ):
-            preserved["mergeable"] = self.snapshot.mergeable
-            preserved["merge_state"] = self.snapshot.merge_state
-        if preserved:
-            snapshot = dataclasses.replace(snapshot, **preserved)
         return dataclasses.replace(
             self,
-            snapshot=snapshot,
+            snapshot=result.snapshot.reconcile_with(self.snapshot),
             timeline_cursor=result.timeline_cursor,
             review_cursor=result.review_cursor,
             seen_comment_ids=self.seen_comment_ids.union(
@@ -624,11 +657,20 @@ def bound_diff_hunk(hunk: str, *, max_lines: int = 20, max_chars: int = 2_000) -
     if max_lines < 1 or max_chars < 1:
         raise ValueError("Diff hunk bounds must be positive.")
     lines = hunk.splitlines()
-    bounded = "…\n" + "\n".join(lines[-max_lines:]) if len(lines) > max_lines else hunk
+    truncated_lines = len(lines) > max_lines
+    tail_text = "\n".join(lines[-max_lines:]) if truncated_lines else hunk
+    bounded = f"…\n{tail_text}" if truncated_lines else tail_text
     if len(bounded) > max_chars:
-        tail = bounded[-(max_chars - 1) :] if max_chars > 1 else ""
+        if truncated_lines and max_chars > 2:
+            return "…\n" + tail_text[-(max_chars - 2) :]
+        tail = tail_text[-(max_chars - 1) :] if max_chars > 1 else ""
         return "…" + tail
     return bounded
+
+
+def contains_agent_signature(text: str) -> bool:
+    """Whether ``CLAUDE_SIGNATURE`` appears anywhere in ``text``."""
+    return CLAUDE_SIGNATURE.lower() in text.lower()
 
 
 def has_agent_signature(text: str) -> bool:
@@ -637,7 +679,7 @@ def has_agent_signature(text: str) -> bool:
         stripped = line.strip()
         if not stripped or stripped.startswith(">"):
             continue
-        return CLAUDE_SIGNATURE.lower() in stripped.lower()
+        return contains_agent_signature(stripped)
     return False
 
 
@@ -645,7 +687,6 @@ CLAUDE_SIGNATURE = "Generated with [Claude Code]"
 _REQUEST_KINDS = frozenset(
     {ActivityKind.REVIEW, ActivityKind.COMMENT, ActivityKind.THREAD_COMMENT}
 )
-_NON_ACTIONABLE_REVIEWS = frozenset({"APPROVED", "DISMISSED"})
 _SLUG = re.compile(r"[A-Za-z0-9_.-]+")
 _PR_URL = re.compile(
     r"^https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9]\d*)"

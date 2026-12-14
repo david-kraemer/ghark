@@ -61,20 +61,24 @@ The default event set is commits, submitted reviews, issue comments, review
 thread comments, check rollup state changes, mergeability changes, and PR
 close, merge, or reopen transitions. Each new review comment is one event.
 Channel delivery combines events for the same PR into one message. Individual
-check runs are summarized by the latest commit's rollup, with failing check runs
-and status contexts attached on check failure transitions. Labels and review
-requests are excluded from the first version.
+check runs are summarized by the latest commit's rollup; when the rollup enters
+`FAILURE` or `ERROR` (or fails on a new head commit), failing check runs and
+status contexts are fetched on demand and attached to the check event. Labels
+and review requests are excluded from the first version.
 
 The initial subscription establishes a baseline. New timeline entries advance
 the per-PR cursor. State changes compare the current PR state and check rollup
 with the previous snapshot. When GitHub transiently returns `UNKNOWN` for checks
-or mergeability during recalculation, the watch preserves its last-known values
-across polls so settling back does not emit spurious transitions. A merged or
+or mergeability during recalculation, `PullRequestSnapshot.reconcile_with`
+normalizes the snapshot once for both event detection and state evolution—
+preserving `mergeable` and `merge_state` independently and preserving `checks`
+only while `head_oid` is unchanged—so settling back does not emit spurious
+transitions and stale failures never smear onto a new commit. A merged or
 closed PR is reported and removed from the active subscription set.
 
 The server has no GitHub write tools; the session writes through `gh`. It
 reports activity by every author. Reviews and comments by a reviewer, other
-than a bare approval, are marked actionable. The reviewers default to the
+than a bare approval or a dismissed review, are marked actionable. The reviewers default to the
 token's owner. The session posts with that token, so its own comments carry
 the reviewer's login; the Claude Code signature it appends marks them, and
 signed comments are never actionable. Both the server and the signature hook
