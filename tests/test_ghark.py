@@ -1206,6 +1206,144 @@ class GitHubProjectionTests(unittest.TestCase):
         self.assertEqual(sanitized.url, "")
 
 
+class GraphQLQueryTests(unittest.TestCase):
+    def _assert_balanced_delimiters(self, query: str) -> None:
+        self.assertEqual(query.count("{"), query.count("}"))
+        self.assertEqual(query.count("("), query.count(")"))
+        self.assertGreater(query.count("{"), 0)
+
+    def test_viewer_login_query_syntax(self) -> None:
+        query = ghark.github._VIEWER_LOGIN_QUERY
+        self._assert_balanced_delimiters(query)
+        self.assertTrue(query.startswith("query {"))
+        self.assertIn("viewer {", query)
+        self.assertIn("login", query)
+
+    def test_viewer_pull_requests_query_syntax(self) -> None:
+        query = ghark.github._VIEWER_PULL_REQUESTS_QUERY
+        self._assert_balanced_delimiters(query)
+        self.assertIn("query ViewerPullRequests(", query)
+        self.assertIn("$after: String", query)
+        self.assertIn("states: OPEN", query)
+        self.assertNotIn('"OPEN"', query)
+        self.assertIn("first: 100", query)
+        self.assertIn("after: $after", query)
+        self.assertIn("headRefName", query)
+        self.assertIn("hasNextPage", query)
+        self.assertIn("endCursor", query)
+
+    def test_baseline_query_syntax(self) -> None:
+        query = ghark.github._BASELINE_QUERY
+        self._assert_balanced_delimiters(query)
+        self.assertIn("query PullRequest(", query)
+        self.assertIn("$owner: String!", query)
+        self.assertIn("$name: String!", query)
+        self.assertIn("$number: Int!", query)
+        self.assertIn("owner: $owner", query)
+        self.assertIn("name: $name", query)
+        self.assertIn("number: $number", query)
+        self.assertIn("updatedAt", query)
+        self.assertIn("statusCheckRollup", query)
+        self.assertIn("last: 1", query)
+        self.assertIn("states: [PENDING]", query)
+        self.assertNotIn('"PENDING"', query)
+        self.assertIn("first: 10", query)
+        self.assertIn("fullDatabaseId", query)
+
+    def test_activity_query_syntax(self) -> None:
+        query = ghark.github._ACTIVITY_QUERY
+        self._assert_balanced_delimiters(query)
+        self.assertIn("query PullRequestEvents(", query)
+        self.assertIn("$owner: String!", query)
+        self.assertIn("$name: String!", query)
+        self.assertIn("$number: Int!", query)
+        self.assertIn("$after: String", query)
+        self.assertIn("first: 100", query)
+        self.assertNotIn("first: 20", query)
+        self.assertIn("after: $after", query)
+        expected_item_types = (
+            "itemTypes: [PULL_REQUEST_COMMIT, PULL_REQUEST_REVIEW, "
+            "ISSUE_COMMENT, CLOSED_EVENT, REOPENED_EVENT, MERGED_EVENT]"
+        )
+        self.assertIn(expected_item_types, query)
+        self.assertNotIn('"PULL_REQUEST_COMMIT"', query)
+        self.assertIn("__typename", query)
+        for fragment in (
+            "... on PullRequestCommit {",
+            "... on PullRequestReview {",
+            "... on IssueComment {",
+            "... on ClosedEvent {",
+            "... on ReopenedEvent {",
+            "... on MergedEvent {",
+        ):
+            self.assertIn(fragment, query)
+        self.assertIn("hasNextPage", query)
+        self.assertIn("endCursor", query)
+
+    def test_failed_checks_query_syntax(self) -> None:
+        query = ghark.github._FAILED_CHECKS_QUERY
+        self._assert_balanced_delimiters(query)
+        self.assertIn("query PullRequestFailedChecks(", query)
+        self.assertIn("$owner: String!", query)
+        self.assertIn("$name: String!", query)
+        self.assertIn("$number: Int!", query)
+        self.assertIn("contexts(", query)
+        self.assertIn("last: 100", query)
+        self.assertIn("__typename", query)
+        self.assertIn("... on CheckRun {", query)
+        self.assertIn("conclusion", query)
+        self.assertIn("detailsUrl", query)
+        self.assertIn("... on StatusContext {", query)
+        self.assertIn("context", query)
+        self.assertIn("targetUrl", query)
+
+    def test_batch_activity_query_syntax(self) -> None:
+        now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        watches = [
+            ghark.models.Baseline(_snapshot(), "cur0", now).watch(
+                ghark.models.PullRequestRef("org-a", "repo-a", 10)
+            ),
+            ghark.models.Baseline(_snapshot(), None, now).watch(
+                ghark.models.PullRequestRef("org-b", "repo-b", 20)
+            ),
+        ]
+        query, variables = ghark.github._batch_activity_query(watches)
+        self._assert_balanced_delimiters(query)
+        self.assertIn("query PullRequestBatch(", query)
+        for idx in (0, 1):
+            self.assertIn(f"$owner{idx}: String!", query)
+            self.assertIn(f"$name{idx}: String!", query)
+            self.assertIn(f"$number{idx}: Int!", query)
+            self.assertIn(f"$after{idx}: String", query)
+            self.assertIn(f"pr{idx}: repository(", query)
+            self.assertIn(f"owner: $owner{idx}", query)
+            self.assertIn(f"name: $name{idx}", query)
+            self.assertIn(f"number: $number{idx}", query)
+            self.assertIn(f"after: $after{idx}", query)
+        self.assertIn("first: 20", query)
+        self.assertNotIn("first: 100", query)
+        self.assertIn(
+            "itemTypes: [PULL_REQUEST_COMMIT, PULL_REQUEST_REVIEW, "
+            "ISSUE_COMMENT, CLOSED_EVENT, REOPENED_EVENT, MERGED_EVENT]",
+            query,
+        )
+        self.assertNotIn('"PULL_REQUEST_COMMIT"', query)
+        self.assertIn("... on PullRequestReview {", query)
+        self.assertEqual(
+            variables,
+            {
+                "owner0": "org-a",
+                "name0": "repo-a",
+                "number0": 10,
+                "after0": "cur0",
+                "owner1": "org-b",
+                "name1": "repo-b",
+                "number1": 20,
+                "after1": None,
+            },
+        )
+
+
 class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_baseline_and_observation_over_mock_http(self) -> None:
         calls: list[httpx.Request] = []
