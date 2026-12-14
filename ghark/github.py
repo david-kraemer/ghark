@@ -14,14 +14,15 @@ from typing import Any, TypeGuard, TypeVar
 
 import anyio
 import httpx
+from graphql_query import Operation
 
 from .gql import (
-    ACTIVITY_QUERY,
-    BASELINE_QUERY,
-    FAILED_CHECKS_QUERY,
-    VIEWER_LOGIN_QUERY,
-    VIEWER_PULL_REQUESTS_QUERY,
-    batch_activity_query,
+    gql_activity,
+    gql_baseline,
+    gql_batch_activity,
+    gql_failed_checks,
+    gql_viewer_login,
+    gql_viewer_pull_requests,
 )
 from .models import (
     ActivityKind,
@@ -108,7 +109,7 @@ class GitHubClient:
 
     async def viewer_login(self) -> str:
         """Read the login of the token's owner."""
-        data = await self._graphql(VIEWER_LOGIN_QUERY, {})
+        data = await self._graphql(gql_viewer_login(), {})
         return data["viewer"]["login"]
 
     async def viewer_pull_requests(self) -> tuple[AuthoredPullRequest, ...]:
@@ -116,7 +117,7 @@ class GitHubClient:
         authored: list[AuthoredPullRequest] = []
         variables: dict[str, Any] = {"after": None}
         while True:
-            data = await self._graphql(VIEWER_PULL_REQUESTS_QUERY, variables)
+            data = await self._graphql(gql_viewer_pull_requests(), variables)
             connection = data["viewer"]["pullRequests"]
             authored.extend(
                 _authored_pull_request(node) for node in connection["nodes"] if node
@@ -132,7 +133,7 @@ class GitHubClient:
     async def baseline(self, pr: PullRequestRef) -> Baseline:
         """Read the initial snapshot and timeline cursor for a subscription."""
         data, review_cursor = await self._graphql_with_time(
-            BASELINE_QUERY, _graphql_variables(pr)
+            gql_baseline(), _graphql_variables(pr)
         )
         record = _pr_from_data(data, pr)
         page_info = _dict(_dict(record, "timelineItems"), "pageInfo")
@@ -152,7 +153,7 @@ class GitHubClient:
     async def observation(self, watch: WatchState) -> PollResult:
         """Read new timeline activity and review comments since the last poll."""
         variables = _graphql_variables(watch.pr) | {"after": watch.timeline_cursor}
-        data, server_now = await self._graphql_with_time(ACTIVITY_QUERY, variables)
+        data, server_now = await self._graphql_with_time(gql_activity(), variables)
         record = _pr_from_data(data, watch.pr)
         return await self._finish_observation(watch, record, server_now)
 
@@ -184,7 +185,7 @@ class GitHubClient:
         chunk: Sequence[WatchState],
         results: dict[PullRequestRef, PollResult | Exception],
     ) -> GitHubError | None:
-        query, variables = batch_activity_query(chunk, first=_BATCH_TIMELINE_PAGE_SIZE)
+        query, variables = gql_batch_activity(chunk, first=_BATCH_TIMELINE_PAGE_SIZE)
         try:
             data, errors, server_now, rate_limit_retry = await self._graphql_batch(
                 query, variables
@@ -312,7 +313,7 @@ class GitHubClient:
                     )
                 cursor = next_cursor
                 variables["after"] = cursor
-                data = await self._graphql(ACTIVITY_QUERY, variables)
+                data = await self._graphql(gql_activity(), variables)
                 record = _pr_from_data(data, watch.pr)
                 connection = _dict(record, "timelineItems")
                 nodes.extend(connection.get("nodes") or ())
@@ -367,7 +368,7 @@ class GitHubClient:
     async def _failed_checks_for(self, pr: PullRequestRef) -> tuple[CheckFailure, ...]:
         """Fetch failing check runs and status contexts for the latest commit."""
         try:
-            data = await self._graphql(FAILED_CHECKS_QUERY, _graphql_variables(pr))
+            data = await self._graphql(gql_failed_checks(), _graphql_variables(pr))
             record = _pr_from_data(data, pr)
         except GitHubError as exc:
             if exc.rate_limited or exc.retry_after is not None:
@@ -376,17 +377,19 @@ class GitHubClient:
             return ()
         return _failed_checks(_latest_rollup(record))
 
-    async def _graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+    async def _graphql(
+        self, query: Operation, variables: dict[str, Any]
+    ) -> dict[str, Any]:
         data, _ = await self._graphql_with_time(query, variables)
         return data
 
     async def _post_graphql(
-        self, query: str, variables: dict[str, Any]
+        self, query: Operation, variables: dict[str, Any]
     ) -> tuple[dict[str, Any], datetime.datetime, float | None]:
         try:
             response = await self._client.post(
                 _GRAPHQL_URL,
-                json={"query": query, "variables": variables},
+                json={"query": query.render(), "variables": variables},
             )
             response.raise_for_status()
             result = response.json()
@@ -407,7 +410,7 @@ class GitHubClient:
         return result, server_now, rate_limit_retry
 
     async def _graphql_with_time(
-        self, query: str, variables: dict[str, Any]
+        self, query: Operation, variables: dict[str, Any]
     ) -> tuple[dict[str, Any], datetime.datetime]:
         result, server_now, rate_limit_retry = await self._post_graphql(
             query, variables
@@ -433,7 +436,7 @@ class GitHubClient:
         return data, server_now
 
     async def _graphql_batch(
-        self, query: str, variables: dict[str, Any]
+        self, query: Operation, variables: dict[str, Any]
     ) -> tuple[dict[str, Any], list[dict[str, Any]], datetime.datetime, float | None]:
         result, server_now, rate_limit_retry = await self._post_graphql(
             query, variables

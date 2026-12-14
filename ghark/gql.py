@@ -1,6 +1,5 @@
-"""GitHub GraphQL query builders and rendered operations."""
+"""GitHub GraphQL query builders and operations."""
 
-import functools
 from collections.abc import Mapping, Sequence
 from typing import Any, TypeAlias
 
@@ -17,148 +16,181 @@ from graphql_query import (
 from .models import WatchState
 
 __all__ = [
-    "ACTIVITY_QUERY",
-    "BASELINE_QUERY",
-    "FAILED_CHECKS_QUERY",
-    "VIEWER_LOGIN_QUERY",
-    "VIEWER_PULL_REQUESTS_QUERY",
-    "batch_activity_query",
+    "gql_activity",
+    "gql_args",
+    "gql_baseline",
+    "gql_batch_activity",
+    "gql_connection",
+    "gql_enum",
+    "gql_enums",
+    "gql_failed_checks",
+    "gql_field",
+    "gql_latest_commit_rollup",
+    "gql_on",
+    "gql_pr_operation",
+    "gql_pr_snapshot",
+    "gql_pull_request",
+    "gql_timeline_connection",
+    "gql_timeline_item",
+    "gql_viewer_login",
+    "gql_viewer_pull_requests",
 ]
 
-_FieldItem: TypeAlias = str | Field | InlineFragment | Fragment
 
-_OWNER_VAR = Variable(name="owner", type="String!")
-_NAME_VAR = Variable(name="name", type="String!")
-_NUMBER_VAR = Variable(name="number", type="Int!")
-_AFTER_VAR = Variable(name="after", type="String")
+FieldItem: TypeAlias = str | Field | InlineFragment | Fragment
 
 
-def enum(value: str) -> str:
-    """Return an unquoted GraphQL enum literal value."""
-    return value
-
-
-def enum_list(*values: str) -> str:
-    """Format GraphQL enum literals as an unquoted list argument value."""
-    return "[" + ", ".join(values) + "]"
-
-
-def _args(mapping: Mapping[str, Any]) -> list[Argument]:
-    return [
-        Argument(name=name, value=value)
-        for name, value in mapping.items()
-        if value is not None
-    ]
-
-
-def field(name: str, *fields: _FieldItem, **args: Any) -> Field:
-    """Build a GraphQL field with optional arguments and sub-fields."""
-    return Field(name=name, arguments=_args(args), fields=list(fields))
-
-
-def on(type_name: str, *fields: _FieldItem) -> InlineFragment:
-    """Build an inline GraphQL type-condition fragment."""
-    return InlineFragment(type=type_name, fields=list(fields))
-
-
-def connection(
-    name: str,
-    *,
-    nodes: Sequence[_FieldItem] = (),
-    page_info: Sequence[str] = (),
-    typename: bool = False,
-    **args: Any,
-) -> Field:
-    """Build a GitHub Relay-style connection field (`nodes` and/or `pageInfo`)."""
-    subfields: list[_FieldItem] = []
-    if nodes:
-        subfields.append(Field(name="nodes", fields=list(nodes), typename=typename))
-    if page_info:
-        subfields.append(Field(name="pageInfo", fields=list(page_info)))
-    return Field(name=name, arguments=_args(args), fields=subfields)
-
-
-def latest_commit_rollup(*fields: _FieldItem) -> Field:
-    """Build the latest commit `statusCheckRollup` selection."""
-    return connection(
-        "commits",
-        last=1,
-        nodes=(field("commit", field("statusCheckRollup", *fields)),),
+def gql_pr_snapshot() -> Fragment:
+    return Fragment(
+        name="PullRequestSnapshot",
+        type="PullRequest",
+        fields=[
+            "url",
+            "title",
+            "state",
+            "merged",
+            "mergeable",
+            "mergeStateStatus",
+            "headRefOid",
+            "updatedAt",
+            gql_latest_commit_rollup("state"),
+        ],
     )
 
 
-TIMELINE_SPECS: tuple[tuple[str, InlineFragment], ...] = (
-    (
-        "PULL_REQUEST_COMMIT",
-        on(
-            "PullRequestCommit",
-            field("commit", "messageHeadline", field("author", "name")),
-        ),
-    ),
-    (
-        "PULL_REQUEST_REVIEW",
-        on(
-            "PullRequestReview",
-            "fullDatabaseId",
-            "state",
-            "body",
-            "url",
-            field("author", "login"),
-        ),
-    ),
-    (
-        "ISSUE_COMMENT",
-        on(
-            "IssueComment",
-            "fullDatabaseId",
-            "body",
-            "url",
-            field("author", "login"),
-        ),
-    ),
-    ("CLOSED_EVENT", on("ClosedEvent", field("actor", "login"))),
-    ("REOPENED_EVENT", on("ReopenedEvent", field("actor", "login"))),
-    ("MERGED_EVENT", on("MergedEvent", field("actor", "login"))),
-)
-
-PR_SNAPSHOT_FRAGMENT = Fragment(
-    name="PullRequestSnapshot",
-    type="PullRequest",
-    fields=[
-        "url",
-        "title",
-        "state",
-        "merged",
-        "mergeable",
-        "mergeStateStatus",
-        "headRefOid",
-        "updatedAt",
-        latest_commit_rollup("state"),
-    ],
-)
-
-TIMELINE_ITEM_FRAGMENT = Fragment(
-    name="TimelineItem",
-    type="PullRequestTimelineItems",
-    fields=[frag for _, frag in TIMELINE_SPECS],
-)
+def gql_timeline_item() -> Fragment:
+    return Fragment(
+        name="TimelineItem",
+        type="PullRequestTimelineItems",
+        fields=[frag for _, frag in gql_timeline_specs()],
+    )
 
 
-def timeline_connection(*, after: Variable, first: int = 100) -> Field:
+def gql_timeline_connection(
+    *,
+    after: Variable,
+    first: int = 100,
+    item_fragment: Fragment | None = None,
+) -> Field:
     """Build the `timelineItems` connection for PR activity polling."""
-    return connection(
+    specs = gql_timeline_specs()
+    item = item_fragment or Fragment(
+        name="TimelineItem",
+        type="PullRequestTimelineItems",
+        fields=[frag for _, frag in specs],
+    )
+    return gql_connection(
         "timelineItems",
         first=first,
         after=after,
-        itemTypes=enum_list(*(item_type for item_type, _ in TIMELINE_SPECS)),
+        itemTypes=gql_enums(*(item_type for item_type, _ in specs)),
         typename=True,
-        nodes=(TIMELINE_ITEM_FRAGMENT,),
+        nodes=(item,),
         page_info=("hasNextPage", "endCursor"),
     )
 
 
-def pull_request_query(
-    *fields: _FieldItem,
+def gql_viewer_login() -> Operation:
+    q = [Query(name="viewer", fields=["login"])]
+    return Operation(type="query", queries=q)
+
+
+def gql_viewer_pull_requests() -> Operation:
+    viewer = Query(
+        name="viewer",
+        fields=[
+            gql_connection(
+                "pullRequests",
+                states=gql_enum("OPEN"),
+                first=100,
+                after=AFTER,
+                nodes=(
+                    "number",
+                    "headRefName",
+                    gql_field("repository", "name", gql_field("owner", "login")),
+                ),
+                page_info=("hasNextPage", "endCursor"),
+            )
+        ],
+    )
+    return Operation(
+        type="query",
+        name="ViewerPullRequests",
+        variables=[AFTER],
+        queries=[viewer],
+    )
+
+
+def gql_baseline() -> Operation:
+    fragment = gql_pr_snapshot()
+    return gql_pr_operation(
+        "PullRequest",
+        fragment,
+        gql_connection("timelineItems", last=1, page_info=("endCursor",)),
+        gql_connection(
+            "reviews",
+            states=gql_enums("PENDING"),
+            first=10,
+            nodes=("fullDatabaseId",),
+        ),
+        fragments=(fragment,),
+    )
+
+
+def gql_activity() -> Operation:
+    snapshot = gql_pr_snapshot()
+    timeline_item = gql_timeline_item()
+    return gql_pr_operation(
+        "PullRequestEvents",
+        snapshot,
+        gql_timeline_connection(after=AFTER, item_fragment=timeline_item),
+        extra_vars=(AFTER,),
+        fragments=(snapshot, timeline_item),
+    )
+
+
+def gql_failed_checks() -> Operation:
+    return gql_pr_operation(
+        "PullRequestFailedChecks",
+        gql_latest_commit_rollup(
+            gql_connection(
+                "contexts",
+                last=100,
+                typename=True,
+                nodes=(
+                    gql_on("CheckRun", "name", "conclusion", "detailsUrl"),
+                    gql_on("StatusContext", "context", "state", "targetUrl"),
+                ),
+            )
+        ),
+    )
+
+
+def gql_pr_operation(
+    name: str,
+    *fields: FieldItem,
+    extra_vars: Sequence[Variable] = (),
+    fragments: Sequence[Fragment] = (),
+) -> Operation:
+    """Build a single-PR GraphQL query operation."""
+    return Operation(
+        type="query",
+        name=name,
+        variables=[OWNER, NAME, NUMBER, *extra_vars],
+        queries=[
+            gql_pull_request(
+                *fields,
+                owner=OWNER,
+                name=NAME,
+                number=NUMBER,
+            )
+        ],
+        fragments=list(fragments),
+    )
+
+
+def gql_pull_request(
+    *fields: FieldItem,
     owner: Variable,
     name: Variable,
     number: Variable,
@@ -168,135 +200,16 @@ def pull_request_query(
     return Query(
         name="repository",
         alias=alias,
-        arguments=_args({"owner": owner, "name": name}),
-        fields=[field("pullRequest", *fields, number=number)],
+        arguments=gql_args({"owner": owner, "name": name}),
+        fields=[gql_field("pullRequest", *fields, number=number)],
     )
 
 
-def pr_operation(
-    name: str,
-    *fields: _FieldItem,
-    extra_vars: Sequence[Variable] = (),
-    fragments: Sequence[Fragment] = (),
-) -> str:
-    """Render a single-PR GraphQL query operation."""
-    return Operation(
-        type="query",
-        name=name,
-        variables=[_OWNER_VAR, _NAME_VAR, _NUMBER_VAR, *extra_vars],
-        queries=[
-            pull_request_query(
-                *fields,
-                owner=_OWNER_VAR,
-                name=_NAME_VAR,
-                number=_NUMBER_VAR,
-            )
-        ],
-        fragments=list(fragments),
-    ).render()
-
-
-VIEWER_LOGIN_QUERY: str = Operation(
-    type="query",
-    queries=[Query(name="viewer", fields=["login"])],
-).render()
-
-VIEWER_PULL_REQUESTS_QUERY: str = Operation(
-    type="query",
-    name="ViewerPullRequests",
-    variables=[_AFTER_VAR],
-    queries=[
-        Query(
-            name="viewer",
-            fields=[
-                connection(
-                    "pullRequests",
-                    states=enum("OPEN"),
-                    first=100,
-                    after=_AFTER_VAR,
-                    nodes=(
-                        "number",
-                        "headRefName",
-                        field("repository", "name", field("owner", "login")),
-                    ),
-                    page_info=("hasNextPage", "endCursor"),
-                )
-            ],
-        )
-    ],
-).render()
-
-BASELINE_QUERY: str = pr_operation(
-    "PullRequest",
-    PR_SNAPSHOT_FRAGMENT,
-    connection("timelineItems", last=1, page_info=("endCursor",)),
-    connection(
-        "reviews",
-        states=enum_list("PENDING"),
-        first=10,
-        nodes=("fullDatabaseId",),
-    ),
-    fragments=(PR_SNAPSHOT_FRAGMENT,),
-)
-
-ACTIVITY_QUERY: str = pr_operation(
-    "PullRequestEvents",
-    PR_SNAPSHOT_FRAGMENT,
-    timeline_connection(after=_AFTER_VAR),
-    extra_vars=(_AFTER_VAR,),
-    fragments=(PR_SNAPSHOT_FRAGMENT, TIMELINE_ITEM_FRAGMENT),
-)
-
-FAILED_CHECKS_QUERY: str = pr_operation(
-    "PullRequestFailedChecks",
-    latest_commit_rollup(
-        connection(
-            "contexts",
-            last=100,
-            typename=True,
-            nodes=(
-                on("CheckRun", "name", "conclusion", "detailsUrl"),
-                on("StatusContext", "context", "state", "targetUrl"),
-            ),
-        )
-    ),
-)
-
-
-@functools.lru_cache(maxsize=64)
-def _batch_activity_query_text(count: int, first: int) -> str:
-    var_defs: list[Variable] = []
-    queries: list[Query] = []
-    for i in range(count):
-        owner_var = Variable(name=f"owner{i}", type="String!")
-        name_var = Variable(name=f"name{i}", type="String!")
-        number_var = Variable(name=f"number{i}", type="Int!")
-        after_var = Variable(name=f"after{i}", type="String")
-        var_defs.extend((owner_var, name_var, number_var, after_var))
-        queries.append(
-            pull_request_query(
-                PR_SNAPSHOT_FRAGMENT,
-                timeline_connection(after=after_var, first=first),
-                owner=owner_var,
-                name=name_var,
-                number=number_var,
-                alias=f"pr{i}",
-            )
-        )
-    return Operation(
-        type="query",
-        name="PullRequestBatch",
-        variables=var_defs,
-        queries=queries,
-        fragments=[PR_SNAPSHOT_FRAGMENT, TIMELINE_ITEM_FRAGMENT],
-    ).render()
-
-
-def batch_activity_query(
+def gql_batch_activity(
     watches: Sequence[WatchState],
     *,
     first: int = 20,
-) -> tuple[str, dict[str, Any]]:
+) -> tuple[Operation, dict[str, Any]]:
     """Build one aliased GraphQL query covering page 1 for every watch."""
     if not watches:
         raise ValueError("Batch activity query requires at least one watch.")
@@ -306,4 +219,131 @@ def batch_activity_query(
         variables[f"name{i}"] = watch.pr.repo
         variables[f"number{i}"] = watch.pr.number
         variables[f"after{i}"] = watch.timeline_cursor
-    return _batch_activity_query_text(len(watches), first), variables
+    return _batch_activity_operation(len(watches), first), variables
+
+
+def _pr_vars(suffix: str = "") -> tuple[Variable, Variable, Variable, Variable]:
+    return (
+        Variable(name=f"owner{suffix}", type="String!"),
+        Variable(name=f"name{suffix}", type="String!"),
+        Variable(name=f"number{suffix}", type="Int!"),
+        Variable(name=f"after{suffix}", type="String"),
+    )
+
+
+OWNER, NAME, NUMBER, AFTER = _pr_vars()
+
+
+def gql_timeline_specs() -> tuple[tuple[str, InlineFragment], ...]:
+    commit = (
+        "PULL_REQUEST_COMMIT",
+        gql_on(
+            "PullRequestCommit",
+            gql_field("commit", "messageHeadline", gql_field("author", "name")),
+        ),
+    )
+    review = (
+        "PULL_REQUEST_REVIEW",
+        gql_on(
+            "PullRequestReview",
+            "fullDatabaseId",
+            "state",
+            "body",
+            "url",
+            gql_field("author", "login"),
+        ),
+    )
+    issue_comment = (
+        "ISSUE_COMMENT",
+        gql_on(
+            "IssueComment",
+            "fullDatabaseId",
+            "body",
+            "url",
+            gql_field("author", "login"),
+        ),
+    )
+    closed = ("CLOSED_EVENT", gql_on("ClosedEvent", gql_field("actor", "login")))
+    reopened = ("REOPENED_EVENT", gql_on("ReopenedEvent", gql_field("actor", "login")))
+    merged = ("MERGED_EVENT", gql_on("MergedEvent", gql_field("actor", "login")))
+    return (commit, review, issue_comment, closed, reopened, merged)
+
+
+def gql_enum(value: str) -> str:
+    """Return an unquoted GraphQL enum literal value."""
+    return value
+
+
+def gql_enums(*values: str) -> str:
+    """Format GraphQL enum literals as an unquoted list argument value."""
+    return "[" + ", ".join(values) + "]"
+
+
+def gql_on(type_: str, *fields: FieldItem) -> InlineFragment:
+    """Build an inline GraphQL type-condition fragment."""
+    return InlineFragment(type=type_, fields=list(fields))
+
+
+def gql_args(mapping: Mapping[str, Any]) -> list[Argument]:
+    items = ((k, v) for k, v in mapping.items() if v is not None)
+    return [Argument(name=name, value=value) for name, value in items]
+
+
+def gql_field(name: str, *fields: FieldItem, **args: Any) -> Field:
+    """Build a GraphQL field with optional arguments and sub-fields."""
+    return Field(name=name, arguments=gql_args(args), fields=list(fields))
+
+
+def gql_connection(
+    name: str,
+    *,
+    nodes: Sequence[FieldItem] = (),
+    page_info: Sequence[str] = (),
+    typename: bool = False,
+    **args: Any,
+) -> Field:
+    """Build a GitHub Relay-style connection field (`nodes` and/or `pageInfo`)."""
+    subfields: list[FieldItem] = []
+    if nodes:
+        subfields.append(Field(name="nodes", fields=list(nodes), typename=typename))
+    if page_info:
+        subfields.append(Field(name="pageInfo", fields=list(page_info)))
+    return Field(name=name, arguments=gql_args(args), fields=subfields)
+
+
+def gql_latest_commit_rollup(*fields: FieldItem) -> Field:
+    """Build the latest commit `statusCheckRollup` selection."""
+    return gql_connection(
+        "commits",
+        last=1,
+        nodes=(gql_field("commit", gql_field("statusCheckRollup", *fields)),),
+    )
+
+
+def _batch_activity_operation(count: int, first: int) -> Operation:
+    snapshot = gql_pr_snapshot()
+    timeline_item = gql_timeline_item()
+    defs: list[Variable] = []
+    queries: list[Query] = []
+    for i in range(count):
+        owner, name, number, after = _pr_vars(str(i))
+        defs.extend((owner, name, number, after))
+        queries.append(
+            gql_pull_request(
+                snapshot,
+                gql_timeline_connection(
+                    after=after, first=first, item_fragment=timeline_item
+                ),
+                owner=owner,
+                name=name,
+                number=number,
+                alias=f"pr{i}",
+            )
+        )
+    return Operation(
+        type="query",
+        name="PullRequestBatch",
+        variables=defs,
+        queries=queries,
+        fragments=[snapshot, timeline_item],
+    )

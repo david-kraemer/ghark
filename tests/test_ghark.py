@@ -1215,14 +1215,14 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertGreater(query.count("{"), 0)
 
     def test_viewer_login_query_syntax(self) -> None:
-        query = ghark.gql.VIEWER_LOGIN_QUERY
+        query = ghark.gql.gql_viewer_login().render()
         self._assert_balanced_delimiters(query)
         self.assertTrue(query.startswith("query {"))
         self.assertIn("viewer {", query)
         self.assertIn("login", query)
 
     def test_viewer_pull_requests_query_syntax(self) -> None:
-        query = ghark.gql.VIEWER_PULL_REQUESTS_QUERY
+        query = ghark.gql.gql_viewer_pull_requests().render()
         self._assert_balanced_delimiters(query)
         self.assertIn("query ViewerPullRequests(", query)
         self.assertIn("$after: String", query)
@@ -1240,7 +1240,7 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertIn("endCursor", query)
 
     def test_baseline_query_syntax(self) -> None:
-        query = ghark.gql.BASELINE_QUERY
+        query = ghark.gql.gql_baseline().render()
         self._assert_balanced_delimiters(query)
         self.assertIn("query PullRequest(", query)
         self.assertIn("$owner: String!", query)
@@ -1270,7 +1270,7 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertIn("fullDatabaseId", query)
 
     def test_activity_query_syntax(self) -> None:
-        query = ghark.gql.ACTIVITY_QUERY
+        query = ghark.gql.gql_activity().render()
         self._assert_balanced_delimiters(query)
         self.assertIn("query PullRequestEvents(", query)
         self.assertIn("$owner: String!", query)
@@ -1316,7 +1316,7 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertIn("endCursor", query)
 
     def test_failed_checks_query_syntax(self) -> None:
-        query = ghark.gql.FAILED_CHECKS_QUERY
+        query = ghark.gql.gql_failed_checks().render()
         self._assert_balanced_delimiters(query)
         self.assertIn("query PullRequestFailedChecks(", query)
         self.assertIn("$owner: String!", query)
@@ -1344,7 +1344,8 @@ class GraphQLQueryTests(unittest.TestCase):
                 ghark.models.PullRequestRef("org-b", "repo-b", 20)
             ),
         ]
-        query, variables = ghark.gql.batch_activity_query(watches)
+        operation, variables = ghark.gql.gql_batch_activity(watches)
+        query = operation.render()
         self._assert_balanced_delimiters(query)
         self.assertIn("query PullRequestBatch(", query)
         for idx in (0, 1):
@@ -1390,9 +1391,9 @@ class GraphQLQueryTests(unittest.TestCase):
 
     def test_batch_activity_query_empty_raises_value_error(self) -> None:
         with self.assertRaises(ValueError):
-            ghark.gql.batch_activity_query([])
+            ghark.gql.gql_batch_activity([])
 
-    def test_batch_activity_query_is_compact_and_cached(self) -> None:
+    def test_batch_activity_query_is_compact_and_fresh(self) -> None:
         now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         watches = [
             ghark.models.Baseline(_snapshot(), f"cur{idx}", now).watch(
@@ -1400,11 +1401,10 @@ class GraphQLQueryTests(unittest.TestCase):
             )
             for idx in range(20)
         ]
-        ghark.gql._batch_activity_query_text.cache_clear()
-        query_first, _ = ghark.gql.batch_activity_query(watches)
-        info_after_first = ghark.gql._batch_activity_query_text.cache_info()
-        query_second, _ = ghark.gql.batch_activity_query(watches)
-        info_after_second = ghark.gql._batch_activity_query_text.cache_info()
+        op_first, _ = ghark.gql.gql_batch_activity(watches)
+        op_second, _ = ghark.gql.gql_batch_activity(watches)
+        query_first = op_first.render()
+        query_second = op_second.render()
 
         self._assert_balanced_delimiters(query_first)
         self.assertLess(len(query_first), 15_000)
@@ -1414,8 +1414,8 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertEqual(
             query_first.count("fragment TimelineItem on PullRequestTimelineItems {"), 1
         )
-        self.assertIs(query_first, query_second)
-        self.assertEqual(info_after_second.hits, info_after_first.hits + 1)
+        self.assertIsNot(op_first, op_second)
+        self.assertEqual(query_first, query_second)
 
     def test_gql_layer_import_isolation(self) -> None:
         script = (
