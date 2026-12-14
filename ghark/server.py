@@ -367,13 +367,14 @@ async def serve() -> None:
     claude_session = claude_session_id()
     try:
         with _wake_lease(claude_session) as lease_held:
+            active_session = claude_session if lease_held else None
             state_dir = ghark_state_dir() if lease_held else None
             server = create_server(
                 state,
                 github,
                 channel,
                 settings,
-                claude_session,
+                active_session,
                 state_dir=state_dir,
             )
             options = server.create_initialization_options(

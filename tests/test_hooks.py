@@ -569,27 +569,42 @@ class SubscribeHookTests(unittest.TestCase):
 
 class WakeDecisionTests(unittest.TestCase):
     def test_flagged_requests_name_their_prs(self) -> None:
-        message = ghark.wake.wake_message("owner/repo#12", overdue=False)
+        flag = ghark.wake.WakeFlag(
+            lease_pid=200, triggers=(("review", ("owner/repo#12",)),)
+        )
+        message = ghark.wake.wake_message(flag, overdue=False)
 
         assert message is not None
         self.assertIn("owner/repo#12", message)
         self.assertIn("pending_events", message)
 
     def test_flagged_outcomes_and_combined_activity_messages(self) -> None:
-        merged = ghark.wake.wake_message("merged: owner/repo#12", overdue=False)
+        merged = ghark.wake.wake_message(
+            ghark.wake.WakeFlag(triggers=(("merged", ("owner/repo#12",)),)),
+            overdue=False,
+        )
         assert merged is not None
         self.assertIn("Merged PRs: owner/repo#12.", merged)
         self.assertIn("Call pending_events and report the PR outcomes.", merged)
         self.assertNotIn("review requests", merged)
 
-        closed = ghark.wake.wake_message("closed: owner/repo#13", overdue=False)
+        closed = ghark.wake.wake_message(
+            ghark.wake.WakeFlag(triggers=(("closed", ("owner/repo#13",)),)),
+            overdue=False,
+        )
         assert closed is not None
         self.assertIn("PRs closed without merging: owner/repo#13.", closed)
         self.assertIn("Call pending_events and report the PR outcomes.", closed)
         self.assertNotIn("review requests", closed)
 
         both_outcomes = ghark.wake.wake_message(
-            "merged: owner/repo#12\nclosed: owner/repo#13", overdue=False
+            ghark.wake.WakeFlag(
+                triggers=(
+                    ("merged", ("owner/repo#12",)),
+                    ("closed", ("owner/repo#13",)),
+                )
+            ),
+            overdue=False,
         )
         assert both_outcomes is not None
         self.assertIn(
@@ -599,7 +614,13 @@ class WakeDecisionTests(unittest.TestCase):
         self.assertNotIn("review requests", both_outcomes)
 
         combined = ghark.wake.wake_message(
-            "owner/repo#14\nmerged: owner/repo#12\nclosed: owner/repo#13",
+            ghark.wake.WakeFlag(
+                triggers=(
+                    ("review", ("owner/repo#14",)),
+                    ("merged", ("owner/repo#12",)),
+                    ("closed", ("owner/repo#13",)),
+                )
+            ),
             overdue=False,
         )
         assert combined is not None
@@ -615,7 +636,63 @@ class WakeDecisionTests(unittest.TestCase):
 
     def test_nothing_flagged_keeps_waiting(self) -> None:
         self.assertIsNone(ghark.wake.wake_message(None, overdue=False))
-        self.assertIsNone(ghark.wake.wake_message("", overdue=False))
+        self.assertIsNone(ghark.wake.wake_message(ghark.wake.WakeFlag(), overdue=False))
+        self.assertIsNone(
+            ghark.wake.wake_message(
+                ghark.wake.WakeFlag(triggers=(("future_trigger", ("owner/repo#1",)),)),
+                overdue=False,
+            )
+        )
+
+    def test_parse_lease_handles_json_extra_keys_and_legacy_lines(self) -> None:
+        self.assertEqual(
+            ghark.wake._parse_lease(
+                json.dumps(
+                    {
+                        "version": ghark.wake.LEASE_VERSION,
+                        "pid": 1234,
+                        "ancestors": [4242, 999],
+                        "extra": "ignored",
+                    }
+                )
+            ),
+            (1234, (4242, 999)),
+        )
+        self.assertEqual(
+            ghark.wake._parse_lease(
+                json.dumps(
+                    {
+                        "version": ghark.wake.LEASE_VERSION,
+                        "pid": True,
+                        "ancestors": [10, True, 0, -5, "x", 20],
+                    }
+                )
+            ),
+            (None, (10, 20)),
+        )
+        self.assertEqual(
+            ghark.wake._parse_lease(
+                json.dumps(
+                    {"version": ghark.wake.LEASE_VERSION, "pid": 1, "ancestors": [10]}
+                )
+            ),
+            (None, (10,)),
+        )
+        self.assertEqual(
+            ghark.wake._parse_lease(
+                json.dumps({"version": 999, "pid": 1234, "ancestors": [4242]})
+            ),
+            (None, ()),
+        )
+        self.assertEqual(
+            ghark.wake._parse_lease(
+                json.dumps({"version": True, "pid": 1234, "ancestors": [4242]})
+            ),
+            (None, ()),
+        )
+        self.assertEqual(ghark.wake._parse_lease("4242\n999\n"), (None, (4242, 999)))
+        self.assertEqual(ghark.wake._parse_lease("999\n"), (None, (999,)))
+        self.assertEqual(ghark.wake._parse_lease(""), (None, ()))
 
     def test_margin_is_a_tenth_of_the_timeout_up_to_five_minutes(self) -> None:
         self.assertEqual(ghark.wake.wake_after(86_400), 86_100)
@@ -758,9 +835,9 @@ class WaiterTests(unittest.TestCase):
             mock.patch.object(pathlib.Path, "glob", spy_glob),
             mock.patch.object(
                 ghark.wake,
-                "_live_lease_ancestors",
-                wraps=ghark.wake._live_lease_ancestors,
-            ) as live_ancestors,
+                "_live_lease",
+                wraps=ghark.wake._live_lease,
+            ) as live_lease,
             mock.patch.object(ghark.wake.time, "sleep", side_effect=fake_sleep),
         ):
             message = ghark.wake.wait("resumed-as", _never(), claude=999)
@@ -771,7 +848,7 @@ class WaiterTests(unittest.TestCase):
         self.assertEqual(glob_calls, 1)
         cached_checks = [
             call.args[0]
-            for call in live_ancestors.call_args_list
+            for call in live_lease.call_args_list
             if call.args == ("started-as",)
         ]
         self.assertEqual(len(cached_checks), 4)
@@ -913,12 +990,12 @@ class WaiterTests(unittest.TestCase):
         (state_dir / "bad.alive").mkdir(parents=True, exist_ok=True)
 
         self.assertFalse(ghark.wake._leased("bad"))
-        self.assertIsNone(ghark.wake._live_lease_ancestors("bad"))
+        self.assertIsNone(ghark.wake._live_lease("bad"))
         self.assertIsNone(ghark.wake._served_session("bad", 999))
         with ghark.wake.server_lease("started-as", ancestors=(999,)):
-            self.assertEqual(
-                ghark.wake._served_session("resumed-as", 999), "started-as"
-            )
+            served = ghark.wake._served_session("resumed-as", 999)
+            assert served is not None
+            self.assertEqual(served.session, "started-as")
 
         with mock.patch.object(
             pathlib.Path, "glob", side_effect=PermissionError("denied")
@@ -931,10 +1008,11 @@ class WaiterTests(unittest.TestCase):
                 ghark.wake._served_session("resumed-as", None, cached="started-as")
             )
             with ghark.wake.server_lease("resumed-as"):
-                self.assertEqual(
-                    ghark.wake._served_session("resumed-as", None, cached="started-as"),
-                    "resumed-as",
+                served = ghark.wake._served_session(
+                    "resumed-as", None, cached="started-as"
                 )
+                assert served is not None
+                self.assertEqual(served.session, "resumed-as")
 
     def test_fallback_scan_skips_invalid_session_id_lease_filenames(self) -> None:
         state_dir = ghark.wake.ghark_state_dir()
@@ -974,6 +1052,11 @@ class WaiterTests(unittest.TestCase):
 
     def test_second_lease_does_not_clobber_live_servers_flag(self) -> None:
         flag = ghark.wake.pending_flag("s1")
+        expected = {
+            "version": ghark.wake.FLAG_VERSION,
+            "lease_pid": os.getpid(),
+            "triggers": {"review": ["owner/repo#12"]},
+        }
         with (
             mock.patch.object(ghark.wake, "LEASE_WAIT", 0),
             ghark.wake.server_lease("s1", ancestors=(10, 20)) as first_held,
@@ -984,9 +1067,9 @@ class WaiterTests(unittest.TestCase):
                 with ghark.wake.server_lease("s1", ancestors=(30,)) as second_held:
                     self.assertFalse(second_held)
                     self.assertTrue(flag.exists())
-                    self.assertEqual(flag.read_text(), "owner/repo#12\n")
+                    self.assertEqual(json.loads(flag.read_text()), expected)
             self.assertTrue(flag.exists())
-            self.assertEqual(flag.read_text(), "owner/repo#12\n")
+            self.assertEqual(json.loads(flag.read_text()), expected)
 
         self.assertFalse(flag.exists())
 
@@ -1000,10 +1083,24 @@ class WaiterTests(unittest.TestCase):
         flag = ghark.wake.pending_flag("s1")
 
         ghark.wake.raise_flag("s1", (), merged=[_pr(12)])
-        self.assertEqual(flag.read_text(), "merged: owner/repo#12\n")
+        self.assertEqual(
+            json.loads(flag.read_text()),
+            {
+                "version": ghark.wake.FLAG_VERSION,
+                "lease_pid": os.getpid(),
+                "triggers": {"merged": ["owner/repo#12"]},
+            },
+        )
 
         ghark.wake.raise_flag("s1", (), closed=[_pr(13)])
-        self.assertEqual(flag.read_text(), "closed: owner/repo#13\n")
+        self.assertEqual(
+            json.loads(flag.read_text()),
+            {
+                "version": ghark.wake.FLAG_VERSION,
+                "lease_pid": os.getpid(),
+                "triggers": {"closed": ["owner/repo#13"]},
+            },
+        )
 
         ghark.wake.raise_flag(
             "s1",
@@ -1012,10 +1109,16 @@ class WaiterTests(unittest.TestCase):
             closed=[_pr(13)],
         )
         self.assertEqual(
-            flag.read_text(),
-            "owner/repo#14, owner/repo#15\n"
-            "merged: owner/repo#12\n"
-            "closed: owner/repo#13\n",
+            json.loads(flag.read_text()),
+            {
+                "version": ghark.wake.FLAG_VERSION,
+                "lease_pid": os.getpid(),
+                "triggers": {
+                    "review": ["owner/repo#14", "owner/repo#15"],
+                    "merged": ["owner/repo#12"],
+                    "closed": ["owner/repo#13"],
+                },
+            },
         )
 
         with ghark.wake.server_lease("s1"):
@@ -1031,6 +1134,114 @@ class WaiterTests(unittest.TestCase):
         self.assertIn("Merged PRs: owner/repo#12.", message)
         self.assertIn("PRs closed without merging: owner/repo#13.", message)
         self.assertIn("Address the review requests on owner/repo#14.", message)
+
+    def test_read_flag_tolerates_extra_keys_and_ignores_corrupt_or_wrong_version(
+        self,
+    ) -> None:
+        flag = ghark.wake.pending_flag("s1")
+        flag.parent.mkdir(parents=True, exist_ok=True)
+
+        flag.write_text(
+            json.dumps(
+                {
+                    "version": ghark.wake.FLAG_VERSION,
+                    "lease_pid": 200,
+                    "triggers": {
+                        "review": ["owner/repo#12", "", 42],
+                        "empty": [],
+                        "bad_list": "not-a-list",
+                    },
+                    "future_field": {"nested": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+        parsed = ghark.wake._read_flag("s1", expected_pid=200)
+        self.assertEqual(
+            parsed,
+            ghark.wake.WakeFlag(
+                lease_pid=200, triggers=(("review", ("owner/repo#12",)),)
+            ),
+        )
+
+        for raw in (
+            "not json",
+            "[]",
+            "owner/repo#12\n",
+            json.dumps({"version": 2, "lease_pid": 200, "triggers": {"review": ["a"]}}),
+            json.dumps(
+                {"version": True, "lease_pid": 200, "triggers": {"review": ["a"]}}
+            ),
+            json.dumps({"version": 1, "lease_pid": 200, "triggers": ["a"]}),
+            json.dumps({"version": 1, "lease_pid": 200, "triggers": {}}),
+            json.dumps(
+                {"version": 1, "lease_pid": True, "triggers": {"review": ["a"]}}
+            ),
+        ):
+            with self.subTest(raw=raw):
+                flag.write_text(raw, encoding="utf-8")
+                self.assertIsNone(ghark.wake._read_flag("s1", expected_pid=200))
+
+    def test_stale_lease_pid_mismatch_does_not_wake_until_matching_pid_flags(
+        self,
+    ) -> None:
+        ticks = 0
+
+        def fake_sleep(_seconds: float) -> None:
+            nonlocal ticks
+            ticks += 1
+            if ticks == 2:
+                ghark.wake.raise_flag("s1", [_pr(99)], lease_pid=200)
+
+        with ghark.wake.server_lease("s1", pid=200):
+            # Simulate a stale flag from an older dead server (pid=100).
+            ghark.wake.raise_flag("s1", [_pr(12)], lease_pid=100)
+            self.assertIsNone(ghark.wake._read_flag("s1", expected_pid=200))
+
+            with mock.patch.object(ghark.wake.time, "sleep", side_effect=fake_sleep):
+                message = ghark.wake.wait("s1", _never())
+
+        assert message is not None
+        self.assertEqual(ticks, 2)
+        self.assertIn("owner/repo#99", message)
+        self.assertNotIn("owner/repo#12", message)
+
+    def test_legacy_alive_lease_file_still_serves_waiter(self) -> None:
+        lease_path = ghark.wake._lease_file("legacy")
+        with ghark.wake._exclusive(lease_path) as lock:
+            assert lock is not None
+            lock.seek(0)
+            lock.truncate(0)
+            lock.write("4242\n999\n")
+            lock.flush()
+
+            self.assertEqual(ghark.wake._lease_ancestors(lease_path), (4242, 999))
+            served = ghark.wake._served_session("resumed-as", 999)
+            assert served is not None
+            self.assertEqual(served.session, "legacy")
+            self.assertIsNone(served.pid)
+            self.assertEqual(served.ancestors, (4242, 999))
+
+            ghark.wake.raise_flag("legacy", [_pr(12)], lease_pid=555)
+            message = ghark.wake.wait("resumed-as", _never(), claude=999)
+
+        assert message is not None
+        self.assertIn("owner/repo#12", message)
+
+    def test_raise_flag_rejects_invalid_session_id(self) -> None:
+        for bad in ("", "../escape", "a/b", "bad.name", "x" * 129):
+            with self.subTest(session=bad), self.assertRaises(ValueError):
+                ghark.wake.raise_flag(bad, [_pr(12)])
+
+    def test_wake_module_imports_only_stdlib_and_models(self) -> None:
+        script = (
+            "import sys, ghark.wake; "
+            "forbidden = {'httpx', 'mcp', 'anyio', 'ghark.config', "
+            "'ghark.github', 'ghark.session', 'ghark.store', 'ghark.watcher'}; "
+            "loaded = sorted(forbidden.intersection(sys.modules)); "
+            "assert not loaded, loaded"
+        )
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
 
     def test_sweep_deletes_only_old_unlocked_files(self) -> None:
         # Missing state directory is tolerated cleanly.

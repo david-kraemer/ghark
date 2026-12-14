@@ -11,10 +11,13 @@ policy allows them.
 ## Process model
 
 One stdio server process belongs to one client session. It holds that session's
-subscriptions, GraphQL cursors, pending events, and delivery state in memory.
-This avoids shared state and cross-session routing. Process exit releases all
-state. A new process rediscovers the session's PRs from the project's git
-checkout. See "Restart discovery" below.
+active subscriptions, GraphQL cursors, pending events, and delivery state in
+memory, and persists each watch's last-drained checkpoint to
+`<session ID>.state.json` on `subscribe`, `unsubscribe`, and `pending_events`
+drain. This avoids cross-session routing while preserving watch cursors across
+restarts. When no saved state exists, a new process discovers the session's PRs
+from the project's git checkout (including linked worktrees). See "Persistence
+and restart discovery" below.
 
 The server polls GitHub at a configurable interval. It uses the GitHub GraphQL
 and REST APIs with the token in `GH_TOKEN` or `GITHUB_TOKEN`. It does not accept
@@ -26,12 +29,14 @@ The GitHub adapter translates responses into frozen domain records. A snapshot
 computes inferred changes in a distinct `SnapshotChange` type. `WatchState`
 filters overlapping comments, creates activity events, and returns its next
 immutable value. `ActivityEvent` and `ChannelMessage` own event formatting and
-serialization. `SessionState` owns the mutable subscription map and unread
-queue. Its verbs add or remove a watch, record a poll, and drain pending events.
-The poller coordinates API reads and delivery; it does not own a second copy of
-session state. State transitions contain no `await`; one event loop serializes
-their mutations. A poll result is discarded if its watch was removed while the
-API request was in flight.
+serialization. `SessionState` owns the mutable subscription map, committed checkpoint map, and
+unread queue. Its verbs add or remove a watch, record a poll, and drain pending
+events. `ghark.store` atomically persists committed checkpoints to
+`<session ID>.state.json` on `subscribe`, `unsubscribe`, and drain—never on
+`poll()`. The poller coordinates API reads and delivery; it does not own a
+second copy of session state. State transitions contain no `await`; one event
+loop serializes their mutations. A poll result is discarded if its watch was
+removed while the API request was in flight.
 
 `GitHubClient` owns the HTTP connection and a bounded transport cache of REST
 review-comment ETags. `ClaudeChannel` owns the active MCP transport. These
@@ -123,16 +128,18 @@ wake protocol:
 - `<session ID>.alive` is the server's lease. The server holds an exclusive
   `flock` on it while it serves. The kernel releases the lock however the
   process dies, SIGKILL included, so the lease is exact where PIDs are not.
-  The lease also records the server's parent and grandparent PIDs (for example
-  `uv` and Claude Code, or Claude Code alone), stopping at two generations so
-  an outer Claude Code process is not matched.
-- `<session ID>.pending` is the flag. It lists the PRs with unread review
-  requests, merges, or closures, grouped by reason. After every poll the
-  poller raises it if the queue holds any of those events, so a failed write
-  is retried. This follows the batch window, so a drain during it leaves
-  nothing to flag.
-  `pending_events` lowers it in the same event-loop step that drains the
-  queue. The write is atomic.
+  The lease stores versioned JSON (`version`, the server's `pid`, and its
+  parent and grandparent `ancestors` PIDs, for example `uv` and Claude Code,
+  or Claude Code alone), stopping at two generations so an outer Claude Code
+  process is not matched. Legacy line-per-PID `.alive` files remain readable
+  during upgrades.
+- `<session ID>.pending` is the flag. It stores versioned JSON (`version`,
+  `lease_pid`, and `triggers` mapping `"review"`, `"merged"`, and `"closed"`
+  to PR lists). After every poll the poller raises it if the queue holds any of
+  those events, so a failed write is retried. This follows the batch window, so
+  a drain during it leaves nothing to flag. `pending_events` lowers it in the
+  same event-loop step that drains the queue. The write is atomic via a staging
+  file and `os.replace()`.
 - `<session ID>.waiter` admits one waiter per session through its `flock`.
 
 The server and the hook agree on the session ID without coordinating: Claude
@@ -158,10 +165,12 @@ reasons when the flag is raised under a live lease. It is armed by SessionStart
 Every drain therefore arms the next wait. The wake message tells the model to
 call `pending_events`.
 
-The waiter trusts the flag only under a live lease. A flag left by a dead
-server, whether killed by a signal or SIGKILL, names events that died with it.
-A new server lowers any flag before it takes the lease, so a waiter that starts
-on resume, before the new server is up, never reads the stale one.
+The waiter trusts the flag only under a live lease whose `pid` matches the
+flag's `lease_pid`. A flag left by a dead or older server, whether killed by a
+signal or SIGKILL, names events that died with it and is ignored even across
+restarts. A new server also lowers any flag before it takes the lease, and a
+duplicate server that fails to acquire the lease serves without writing
+`.pending` or `.state.json`.
 
 The flag is level-triggered. If an event raises the flag while no waiter is
 running and remains unread, the next waiter sees it immediately. The earlier
@@ -190,30 +199,48 @@ day. If the model ignores a wake, no waiter runs until the next session start.
 
 Lease and waiter files are never deleted while in use, because unlinking a
 lock file races with processes opening it. At startup the server deletes state
-files older than 30 days that no one has locked, along with `.wake` files from
-the earlier Monitor design.
+files older than 30 days that no one has locked, including persisted
+`<session ID>.state.json` files, staging `.tmp` files, and legacy `.wake`
+files from the earlier Monitor design.
 
-## Restart discovery
+## Persistence and restart discovery
 
 Claude Code starts a new server process when a session restarts or is resumed
 in a new Claude Code process. The model has no reason to subscribe again.
-Without discovery, review on PRs that already exist would never wake it.
-Rather than persisting subscriptions on disk keyed by `CLAUDE_CODE_SESSION_ID`
-(which changes on `/resume` and would need lifecycle cleanup), the server
-derives its subscriptions from the git checkout, a durable record that already
-exists.
+Without persisted checkpoints or discovery, offline review activity and PRs
+that already exist would never wake it.
 
-At startup a background task in the server lifespan does the following. It
-starts after initialization, so initialization does not wait for it.
+### Per-session commit-on-drain persistence
 
-1. It resolves the project directory: `CLAUDE_PROJECT_DIR`, then `PWD`, then
-   the working directory. Claude Code documents `CLAUDE_PROJECT_DIR` for stdio
-   servers, and a running server's environment confirmed it. The working
-   directory is unreliable: `uv run --directory` makes it the ghark checkout.
-   `PWD` is inherited from the client and survives uv's `chdir`. MCP roots
-   (`roots/list`) would also give the launch directory. They need a client
-   round trip after initialization, and the environment variable already
-   answers the question for Claude Code.
+When a server holds its session lease, it persists committed watches and
+reviewers to `<session ID>.state.json` (`"version": 1`) using atomic replace:
+
+- `SessionState` maintains a dedicated committed watch map updated only on
+  `subscribe` (adds that PR), `unsubscribe` (removes that PR), and
+  `pending_events` drain (commits all live watches)—never on `poll()`.
+- Unread events are not serialized separately; a crash or restart before drain
+  simply re-fetches from the last committed checkpoint (at-least-once delivery)
+  and catches up on review activity that arrived while offline.
+- On startup, if `<session ID>.state.json` loads cleanly, the server restores
+  its watches and reviewers and skips git discovery. Missing, corrupt, or
+  unsupported-version state files log a warning and degrade cleanly to empty
+  state.
+
+### Worktree-aware startup discovery
+
+When no persisted state file exists (and `GHARK_DISCOVER` is not `0`), a
+background task in the server lifespan derives subscriptions from the git
+checkout. It starts after initialization, so initialization does not wait for
+it.
+
+1. It resolves the project directory from `CLAUDE_PROJECT_DIR` (falling back to
+   `PWD`, then the working directory). Claude Code sets `CLAUDE_PROJECT_DIR`
+   to the main checkout; when a session runs inside a linked git worktree (such
+   as `.claude/worktrees/*`), `PWD` points into the worktree. Comparing
+   `git rev-parse --git-common-dir` prefers `PWD`'s branch whenever `PWD`
+   belongs to the same git repository as `CLAUDE_PROJECT_DIR`, without letting
+   an unrelated `PWD` (such as the `ghark` checkout under `uv run --directory`)
+   hijack discovery.
 2. It runs `git remote -v` and `git branch --show-current` in that
    directory, with stdin closed, because stdin carries the MCP transport. It
    keeps the remotes on `github.com`.
@@ -223,18 +250,19 @@ starts after initialization, so initialization does not wait for it.
    session in a busy repository to many open PRs, some long idle, so every
    review would wake every session in the repository.
 4. It subscribes to each matching PR through the same path as the `subscribe`
-   tool, which sets the baseline and resolves the default reviewer.
+   tool, which sets the baseline, resolves the default reviewer, and persists
+   the initial checkpoint.
 
 Every failure is logged and swallowed. A directory that is not a checkout, a
 git timeout, a GitHub error, or one PR's failed baseline does not stop the
 server or the remaining subscriptions. `GHARK_DISCOVER=0` disables discovery.
 
-The match is a heuristic. Two sessions in one repository discover the same
-PRs, and both wake on their review. The checkout cannot tell them apart. A
-session can unsubscribe PRs it does not own.
+The match is a heuristic. Two sessions in one repository without saved state
+discover the same PRs, and both wake on their review. The checkout cannot tell
+them apart. A session can unsubscribe PRs it does not own.
 
 Waking needs no model action after a restart: the SessionStart hook arms the
-waiter, and the new server lowers the stale flag. `subscriptions` waits for
+waiter, and the new server lowers any stale flag. `subscriptions` waits for
 discovery to finish, for up to 30 seconds, so an early call does not return an
 empty list while discovery is still running.
 
@@ -260,8 +288,11 @@ empty list while discovery is still running.
   checks are not polled after the head changes.
 - The unread queue holds up to 1,000 events. If it fills, the server drops the
   oldest events and reports the dropped count through `pending_events`.
-- State is local to a running process. Restarting loses unread events.
-  Subscriptions are rediscovered only for the open PR of the checked-out branch.
+- Committed watch checkpoints persist per session in `<session ID>.state.json`,
+  so restarting replays unread and offline activity from the last drained
+  checkpoint (at-least-once delivery). Without a saved state file, startup
+  discovery subscribes only to the open PR of the checked-out branch (including
+  linked worktrees).
 - MCP clients may not keep a server's stderr after startup, so the server
   also logs to a file and records its exit reason there. An exception that
   escapes the poller task ends the process; channel delivery therefore never

@@ -1,6 +1,7 @@
 """Behavior checks for pure projections, session state, and GitHub reads."""
 
 import asyncio
+import contextlib
 import dataclasses
 import datetime
 import json
@@ -3202,7 +3203,14 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
 
         await self.poller(state).poll()
 
-        self.assertEqual(self.flag.read_text(), "owner/repo#12\n")
+        self.assertEqual(
+            json.loads(self.flag.read_text()),
+            {
+                "version": ghark.wake.FLAG_VERSION,
+                "lease_pid": os.getpid(),
+                "triggers": {"review": ["owner/repo#12"]},
+            },
+        )
         self.assertEqual(len(state.flush_pending().events), 2)
 
     async def test_pending_events_lowers_the_flag(self) -> None:
@@ -3285,7 +3293,14 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message.event_count, 2)
         self.assertIn("First note.", message.content)
         self.assertIn("Second note.", message.content)
-        self.assertEqual(self.flag.read_text(), "owner/repo#12\n")
+        self.assertEqual(
+            json.loads(self.flag.read_text()),
+            {
+                "version": ghark.wake.FLAG_VERSION,
+                "lease_pid": os.getpid(),
+                "triggers": {"review": ["owner/repo#12"]},
+            },
+        )
 
     async def test_failed_flag_write_is_retried_on_the_next_poll(self) -> None:
         state = self.subscribed_state()
@@ -3300,7 +3315,14 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         poller.github = _QuietGitHub()  # type: ignore[assignment]
         await poller.poll()
 
-        self.assertEqual(self.flag.read_text(), "owner/repo#12\n")
+        self.assertEqual(
+            json.loads(self.flag.read_text()),
+            {
+                "version": ghark.wake.FLAG_VERSION,
+                "lease_pid": os.getpid(),
+                "triggers": {"review": ["owner/repo#12"]},
+            },
+        )
 
     async def test_no_flag_without_requests(self) -> None:
         await self.poller(ghark.session.SessionState()).poll()
@@ -3319,16 +3341,16 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                 ghark.models.PullRequestStatus.MERGED,
                 ghark.models.ActivityKind.MERGED,
                 "Pull request merged",
-                "merged: owner/repo#12\n",
+                {"merged": ["owner/repo#12"]},
             ),
             (
                 ghark.models.PullRequestStatus.CLOSED,
                 ghark.models.ActivityKind.CLOSED,
                 "Pull request closed",
-                "closed: owner/repo#12\n",
+                {"closed": ["owner/repo#12"]},
             ),
         ]
-        for status, kind, summary, expected_flag in cases:
+        for status, kind, summary, expected_triggers in cases:
             with self.subTest(kind=kind):
                 state = self.subscribed_state()
                 snapshot = dataclasses.replace(_snapshot(), status=status)
@@ -3355,7 +3377,14 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await poller.poll()
 
-                self.assertEqual(self.flag.read_text(), expected_flag)
+                self.assertEqual(
+                    json.loads(self.flag.read_text()),
+                    {
+                        "version": ghark.wake.FLAG_VERSION,
+                        "lease_pid": os.getpid(),
+                        "triggers": expected_triggers,
+                    },
+                )
                 self.assertEqual(state.subscriptions(), ())
 
                 drained = ghark.server._pending_events(state, "s1")
@@ -3461,8 +3490,15 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(
-            self.flag.read_text(),
-            "owner/repo#1\nmerged: owner/repo#3\n",
+            json.loads(self.flag.read_text()),
+            {
+                "version": ghark.wake.FLAG_VERSION,
+                "lease_pid": os.getpid(),
+                "triggers": {
+                    "review": ["owner/repo#1"],
+                    "merged": ["owner/repo#3"],
+                },
+            },
         )
 
     async def test_rate_limit_backoff_caps_retry_after_logs_warning_and_skips_followup(
@@ -3540,7 +3576,14 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delay_capped, ghark.watcher._MAX_RATE_LIMIT_SECONDS)
         # Active PR's event was still delivered and flagged.
         self.assertEqual(len(sent), 2)
-        self.assertEqual(self.flag.read_text(), "owner/repo#1\n")
+        self.assertEqual(
+            json.loads(self.flag.read_text()),
+            {
+                "version": ghark.wake.FLAG_VERSION,
+                "lease_pid": os.getpid(),
+                "triggers": {"review": ["owner/repo#1"]},
+            },
+        )
         warnings = [line for line in logs.output if "WARNING:" in line]
         self.assertEqual(len(warnings), 2)
         self.assertIn("92.5s", warnings[0])
@@ -4817,6 +4860,62 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertLogs("ghark", "WARNING"):
                     with ghark.server._wake_lease("s-lease") as second_held:
                         self.assertFalse(second_held)
+
+    async def test_serve_disables_flag_and_state_dir_when_lease_not_held(self) -> None:
+        for lease_held, expected_session, expected_state_dir in (
+            (False, None, None),
+            (True, "s-dup", self.state_dir / "ghark"),
+        ):
+            with self.subTest(lease_held=lease_held):
+                captured: list[tuple[str | None, pathlib.Path | None]] = []
+
+                class DummyServer:
+                    def create_initialization_options(self, **_kwargs: Any) -> object:
+                        return object()
+
+                    async def run(self, *_args: Any) -> None:
+                        return None
+
+                def fake_create_server(
+                    _state: Any,
+                    _github: Any,
+                    _channel: Any,
+                    _settings: Any,
+                    claude_session: str | None,
+                    state_dir: pathlib.Path | None = None,
+                    sink: list[tuple[str | None, pathlib.Path | None]] = captured,
+                ) -> DummyServer:
+                    sink.append((claude_session, state_dir))
+                    return DummyServer()
+
+                @contextlib.asynccontextmanager
+                async def fake_stdio() -> Any:
+                    yield (None, None)
+
+                @contextlib.contextmanager
+                def fake_lease(_session: str | None, held: bool = lease_held) -> Any:
+                    yield held
+
+                with (
+                    unittest.mock.patch.dict(
+                        os.environ, {"XDG_STATE_HOME": str(self.state_dir)}
+                    ),
+                    unittest.mock.patch(
+                        "ghark.server.settings_from_env",
+                        return_value=ghark.config.Settings(github_token="test-token"),
+                    ),
+                    unittest.mock.patch(
+                        "ghark.server.claude_session_id", return_value="s-dup"
+                    ),
+                    unittest.mock.patch("ghark.server._wake_lease", fake_lease),
+                    unittest.mock.patch(
+                        "ghark.server.create_server", fake_create_server
+                    ),
+                    unittest.mock.patch("ghark.server.stdio_server", fake_stdio),
+                ):
+                    await ghark.server.serve()
+
+                self.assertEqual(captured, [(expected_session, expected_state_dir)])
 
 
 class MCPServerTests(unittest.IsolatedAsyncioTestCase):

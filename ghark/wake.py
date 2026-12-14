@@ -4,19 +4,22 @@ Three files per Claude Code session, in the state directory, carry the
 protocol between the server and the waiter:
 
 - ``<session>.alive`` is locked by the session's server for its whole life.
-  The kernel releases the lock however the server dies. It lists the server's
-  parent and grandparent process IDs, one of which is Claude Code's.
-- ``<session>.pending`` names PRs with unread review requests, merges, or
-  closes. The server raises it after a poll and lowers it on drain. Activity
-  that arrives while nothing waits is still flagged when a waiter starts.
+  The kernel releases the lock however the server dies. It stores versioned
+  JSON with the server's process ID and its parent and grandparent process IDs,
+  one of which is Claude Code's.
+- ``<session>.pending`` stores versioned JSON naming the server's ``lease_pid``
+  and PRs with unread review requests, merges, or closes grouped by trigger.
+  The server raises it after a poll and lowers it on drain. Activity that
+  arrives while nothing waits is still flagged when a waiter starts.
 - ``<session>.waiter`` is locked by the one waiter allowed per session.
 
 The waiter runs as a Claude Code ``asyncRewake`` hook, armed at session start
 and again after every ``pending_events`` call. It exits with status 2 when the
-flag is raised under a live server, which wakes Claude even when the session is
-idle. It trusts the flag only while the lease is held: a flag left by a dead
+flag is raised under a live server whose ``pid`` matches the flag's
+``lease_pid``, which wakes Claude even when the session is idle. It trusts the
+flag only while the matching lease is held: a flag left by a dead or older
 server names events that died with it. Hooks are short-lived processes, so this
-module uses the standard library only.
+module imports only the standard library and ``ghark.models``.
 
 A session's ID can change under a running server: ``/resume`` inside Claude
 Code switches the conversation without restarting MCP servers, and the hooks
@@ -27,6 +30,7 @@ caching that fallback lease until it drops, and watches that server's flag.
 """
 
 import contextlib
+import dataclasses
 import fcntl
 import json
 import logging
@@ -40,11 +44,14 @@ import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, TextIO
 
-from .models import ActivityKind, PullRequestRef
+from .models import PullRequestRef
 
 __all__ = [
-    "claude_session_id",
+    "FLAG_VERSION",
+    "LEASE_VERSION",
+    "WakeFlag",
     "claude_pid",
+    "claude_session_id",
     "clear_flag",
     "ghark_state_dir",
     "hook_session_id",
@@ -61,6 +68,11 @@ __all__ = [
 ]
 
 logger = logging.getLogger("ghark")
+
+#: Schema version written into ``<session>.pending`` wake flags.
+FLAG_VERSION = 1
+#: Schema version written into ``<session>.alive`` server leases.
+LEASE_VERSION = 1
 
 #: The hook ``timeout``, in seconds, that the README's settings use.
 DEFAULT_TIMEOUT = 86_400
@@ -88,6 +100,28 @@ ANCESTOR_DEPTH = 2
 
 #: Session IDs name files, so only these characters are accepted.
 _SESSION_ID = re.compile(r"[\w-]{1,128}")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class WakeFlag:
+    """Decoded contents of a session's ``.pending`` wake flag."""
+
+    lease_pid: int | None = None
+    triggers: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    def prs(self, trigger: str) -> tuple[str, ...]:
+        """PR references flagged under ``trigger``, or an empty tuple."""
+        for name, refs in self.triggers:
+            if name == trigger:
+                return refs
+        return ()
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _LiveLease:
+    session: str
+    pid: int | None
+    ancestors: tuple[int, ...]
 
 
 # --- The waiter ---------------------------------------------------------------
@@ -133,36 +167,35 @@ def wait(session: str, deadline: float, claude: int | None = None) -> str | None
         cached: str | None = None
         while True:
             now = time.monotonic()
-            activity = None
+            flag: WakeFlag | None = None
             served = _served_session(session, claude, cached=cached)
-            cached = served
+            cached = served.session if served is not None else None
             if served is not None:
                 last_served = now
-                activity = _flag_text(served)
+                flag = _read_flag(served.session, expected_pid=served.pid)
             if now - last_served >= SERVER_GRACE:
                 return None
-            message = wake_message(activity, overdue=now >= deadline)
+            message = wake_message(flag, overdue=now >= deadline)
             if message is not None:
                 return message
             time.sleep(POLL_SECONDS)
 
 
-def wake_message(activity: str | None, overdue: bool) -> str | None:
+def wake_message(flag: WakeFlag | None, overdue: bool) -> str | None:
     """What to tell Claude, or ``None`` to keep waiting.
 
-    :param activity: The flag's contents, or ``None`` when nothing is flagged.
+    :param flag: The decoded wake flag, or ``None`` when nothing is flagged.
     :param overdue: Whether the hook is about to reach its timeout.
     """
-    requests: list[str] = []
+    requests = flag.prs("review") if flag is not None else ()
+    merged = flag.prs("merged") if flag is not None else ()
+    closed = flag.prs("closed") if flag is not None else ()
+
     outcomes: list[str] = []
-    for line in (activity or "").splitlines():
-        kind, _, prs = line.partition(": ")
-        if kind == ActivityKind.MERGED:
-            outcomes.append(f"Merged PRs: {prs}.")
-        elif kind == ActivityKind.CLOSED:
-            outcomes.append(f"PRs closed without merging: {prs}.")
-        elif line:
-            requests.append(line)
+    if merged:
+        outcomes.append(f"Merged PRs: {', '.join(merged)}.")
+    if closed:
+        outcomes.append(f"PRs closed without merging: {', '.join(closed)}.")
 
     if outcomes:
         message = (
@@ -218,7 +251,12 @@ def hook_timeout(argv: Sequence[str]) -> float:
 
 
 @contextlib.contextmanager
-def server_lease(session: str, ancestors: Sequence[int] = ()) -> Iterator[bool]:
+def server_lease(
+    session: str,
+    ancestors: Sequence[int] = (),
+    *,
+    pid: int | None = None,
+) -> Iterator[bool]:
     """Hold this session's lease while serving, after lowering a stale flag.
 
     The flag is lowered before the lease is taken, so a waiter never trusts a
@@ -229,16 +267,24 @@ def server_lease(session: str, ancestors: Sequence[int] = ()) -> Iterator[bool]:
 
     :param ancestors: The server's ancestor process IDs, written into the lease
         so a waiter whose session ID has changed can still find it.
+    :param pid: The server process ID to record in the lease; defaults to
+        ``os.getpid()``.
     """
     if not _leased(session):
         clear_flag(session)
+    lease_pid = os.getpid() if pid is None else pid
     lease = _lease_file(session)
     with _exclusive(lease, wait=LEASE_WAIT) as lock:
         if lock is not None:
             clear_flag(session)
+            payload = {
+                "version": LEASE_VERSION,
+                "pid": lease_pid,
+                "ancestors": list(ancestors),
+            }
             lock.seek(0)
-            lock.truncate()
-            lock.write("".join(f"{pid}\n" for pid in ancestors))
+            lock.truncate(0)
+            lock.write(json.dumps(payload) + "\n")
             lock.flush()
         else:
             logger.warning("Another ghark server holds session %s.", session)
@@ -264,31 +310,42 @@ def server_ancestors() -> tuple[int, ...]:
 
 def raise_flag(
     session: str,
-    prs: Iterable[PullRequestRef],
+    prs: Iterable[PullRequestRef] = (),
     *,
     merged: Iterable[PullRequestRef] = (),
     closed: Iterable[PullRequestRef] = (),
+    lease_pid: int | None = None,
 ) -> None:
     """Flag unread review requests and PR outcomes for this session's waiter.
 
-    Keep the original unprefixed PR list for review requests. Merge and close
-    lists follow on separate lines labeled by event kind. The write is atomic.
+    Writes a versioned JSON payload with ``lease_pid`` and non-empty trigger
+    lists atomically.
     """
-    lines = []
-    for prefix, refs in (
-        ("", prs),
-        (f"{ActivityKind.MERGED}: ", merged),
-        (f"{ActivityKind.CLOSED}: ", closed),
+    if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
+        raise ValueError(f"Invalid session ID: {session!r}")
+
+    triggers: dict[str, list[str]] = {}
+    for name, refs in (
+        ("review", prs),
+        ("merged", merged),
+        ("closed", closed),
     ):
-        pr_list = ", ".join(map(str, refs))
+        pr_list = [str(pr) for pr in refs]
         if pr_list:
-            lines.append(f"{prefix}{pr_list}")
+            triggers[name] = pr_list
+
+    payload = {
+        "version": FLAG_VERSION,
+        "lease_pid": os.getpid() if lease_pid is None else lease_pid,
+        "triggers": triggers,
+    }
+    content = json.dumps(payload) + "\n"
 
     flag = pending_flag(session)
     flag.parent.mkdir(parents=True, exist_ok=True)
-    staging = flag.with_suffix(".tmp")
+    staging = flag.with_name(f".{flag.name}.{os.getpid()}.tmp")
     try:
-        staging.write_text("\n".join(lines) + "\n")
+        staging.write_text(content, encoding="utf-8")
         staging.replace(flag)
     finally:
         staging.unlink(missing_ok=True)
@@ -366,49 +423,105 @@ def _waiter_file(session: str) -> pathlib.Path:
     return ghark_state_dir() / f"{session}.waiter"
 
 
-def _flag_text(session: str) -> str | None:
+def _read_flag(session: str, *, expected_pid: int | None = None) -> WakeFlag | None:
+    """Read and validate ``session``'s ``.pending`` JSON flag, else ``None``."""
     try:
-        return pending_flag(session).read_text().strip()
-    except FileNotFoundError:
+        raw = pending_flag(session).read_text(encoding="utf-8")
+    except (FileNotFoundError, OSError, UnicodeDecodeError):
         return None
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    version = payload.get("version")
+    if type(version) is not int or version != FLAG_VERSION:
+        return None
+    raw_pid = payload.get("lease_pid")
+    lease_pid = raw_pid if type(raw_pid) is int and raw_pid > 0 else None
+    if expected_pid is not None and lease_pid != expected_pid:
+        return None
+    raw_triggers = payload.get("triggers")
+    if not isinstance(raw_triggers, dict):
+        return None
+    parsed: list[tuple[str, tuple[str, ...]]] = []
+    for key, value in raw_triggers.items():
+        if not isinstance(key, str) or not isinstance(value, list):
+            continue
+        refs = tuple(item for item in value if isinstance(item, str) and item)
+        if refs:
+            parsed.append((key, refs))
+    if not parsed:
+        return None
+    return WakeFlag(lease_pid=lease_pid, triggers=tuple(parsed))
 
 
 def _served_session(
     session: str, claude: int | None, *, cached: str | None = None
-) -> str | None:
-    """The session ID under which a live server serves this session, if any.
+) -> _LiveLease | None:
+    """The live server lease serving this session, if any.
 
     Prefer the hook's own ID, then a still-leased cached fallback ID whose
     ancestors still include ``claude``. Failing both, scan for a leased server
     that descends from ``claude``.
     """
-    if _leased(session):
-        return session
+    own = _live_lease(session)
+    if own is not None:
+        return own
     if claude is None:
         return None
     if cached is not None and cached != session:
-        ancestors = _live_lease_ancestors(cached)
-        if ancestors is not None and claude in ancestors:
-            return cached
+        fallback = _live_lease(cached)
+        if fallback is not None and claude in fallback.ancestors:
+            return fallback
     try:
         leases = sorted(ghark_state_dir().glob("*.alive"))
     except OSError:
         return None
-    for lease in leases:
-        if not _SESSION_ID.fullmatch(lease.stem):
+    for lease_path in leases:
+        if not _SESSION_ID.fullmatch(lease_path.stem):
             continue
-        ancestors = _live_lease_ancestors(lease.stem)
-        if ancestors is not None and claude in ancestors:
-            return lease.stem
+        candidate = _live_lease(lease_path.stem)
+        if candidate is not None and claude in candidate.ancestors:
+            return candidate
     return None
 
 
 def _parse_ancestors(text: str) -> tuple[int, ...]:
-    return tuple(int(tok) for tok in text.split() if tok.isdigit())
+    return tuple(int(tok) for tok in text.split() if tok.isdigit() and int(tok) > 0)
 
 
-def _live_lease_ancestors(session: str) -> tuple[int, ...] | None:
-    """Ancestor IDs from a live server's lease, or ``None`` if not held."""
+def _parse_lease(text: str) -> tuple[int | None, tuple[int, ...]]:
+    """Parse versioned JSON or legacy line-per-PID ``.alive`` lease contents."""
+    stripped = text.strip()
+    if not stripped:
+        return None, ()
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None, _parse_ancestors(text)
+    if not isinstance(payload, dict):
+        return None, _parse_ancestors(text)
+    version = payload.get("version")
+    if type(version) is not int or version != LEASE_VERSION:
+        return None, ()
+    raw_pid = payload.get("pid")
+    pid = raw_pid if type(raw_pid) is int and raw_pid > 1 else None
+    raw_ancestors = payload.get("ancestors")
+    if isinstance(raw_ancestors, list):
+        ancestors = tuple(
+            ancestor
+            for ancestor in raw_ancestors
+            if type(ancestor) is int and ancestor > 0
+        )
+    else:
+        ancestors = ()
+    return pid, ancestors
+
+
+def _live_lease(session: str) -> _LiveLease | None:
+    """Live server lease metadata for ``session``, or ``None`` if not held."""
     try:
         with _lease_file(session).open() as lease:
             try:
@@ -417,8 +530,9 @@ def _live_lease_ancestors(session: str) -> tuple[int, ...] | None:
                 try:
                     text = lease.read()
                 except (OSError, UnicodeDecodeError):
-                    return ()
-                return _parse_ancestors(text)
+                    return _LiveLease(session=session, pid=None, ancestors=())
+                pid, ancestors = _parse_lease(text)
+                return _LiveLease(session=session, pid=pid, ancestors=ancestors)
             return None
     except OSError:
         return None
@@ -430,7 +544,8 @@ def _lease_ancestors(lease: pathlib.Path) -> tuple[int, ...]:
         text = lease.read_text()
     except (OSError, UnicodeDecodeError):
         return ()
-    return _parse_ancestors(text)
+    _, ancestors = _parse_lease(text)
+    return ancestors
 
 
 def _parent_pid(pid: int) -> int:
@@ -452,7 +567,7 @@ def _parent_pid(pid: int) -> int:
 
 def _leased(session: str) -> bool:
     """Whether a server holds this session's lease."""
-    return _live_lease_ancestors(session) is not None
+    return _live_lease(session) is not None
 
 
 @contextlib.contextmanager
