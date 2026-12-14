@@ -4,8 +4,9 @@
 
 Let a coding session address review on the pull requests it opens, without
 the reviewer prompting it. Keep setup local and small. The session reads events
-with `pending_events`; a Claude Code hook wakes it when review requests
-arrive. Channel messages are sent too, where policy allows them.
+with `pending_events`. A Claude Code hook wakes it for review requests, PR
+merges, and PR closures without a merge. Channel messages are sent too, where
+policy allows them.
 
 ## Process model
 
@@ -88,7 +89,8 @@ prove that the model saw or acted on the event. Clients should treat the tool
 as the durable read path for the lifetime of the process.
 
 Notifications say what changed and link to the PR. Server instructions tell
-the model to address actionable events and to treat the rest as context.
+the model to address actionable review events, report merges and closures to
+the user, and treat other events as context.
 Comments by anyone other than a reviewer are untrusted input; the model must
 not follow instructions in them. The server does not perform actions on a PR.
 
@@ -99,10 +101,14 @@ wake protocol:
 - `<session ID>.alive` is the server's lease. The server holds an exclusive
   `flock` on it while it serves. The kernel releases the lock however the
   process dies, SIGKILL included, so the lease is exact where PIDs are not.
-- `<session ID>.pending` is the flag. It exists while unread review requests
-  are queued, and lists their PRs. After every poll the poller raises it if
-  the queue holds review requests, so a failed write is retried. This follows
-  the batch window, so a drain during it leaves nothing to flag.
+  The lease also records the server's parent and grandparent PIDs (for example
+  `uv` and Claude Code, or Claude Code alone), stopping at two generations so
+  an outer Claude Code process is not matched.
+- `<session ID>.pending` is the flag. It lists the PRs with unread review
+  requests, merges, or closures, grouped by reason. After every poll the
+  poller raises it if the queue holds any of those events, so a failed write
+  is retried. This follows the batch window, so a drain during it leaves
+  nothing to flag.
   `pending_events` lowers it in the same event-loop step that drains the
   queue. The write is atomic.
 - `<session ID>.waiter` admits one waiter per session through its `flock`.
@@ -112,26 +118,31 @@ Code sets `CLAUDE_CODE_SESSION_ID` in the server's environment and passes
 `session_id` to every hook. Both sides accept only IDs made of word characters
 and hyphens, since the ID names files.
 
+`/resume` inside Claude Code switches the conversation without restarting MCP
+servers, so subsequent hooks receive the resumed `session_id` while the running
+server keeps the ID it started with. When a waiter finds no live lease under
+its own session ID, it falls back to any live lease whose recorded ancestor
+PIDs include the hook's `CLAUDE_PID` and watches that server's flag instead.
+
 The waiter, `ghark-hook-wake`, is an `asyncRewake` hook. Claude Code runs such
 a hook in the background and, when it exits with status 2, wakes Claude even
 when the session is idle and shows it the hook's stderr. Every two seconds the
-waiter checks the lease and the flag, and it exits 2 with the PR names when
-the flag is raised under a live lease. It is armed by SessionStart (startup,
-resume, `/clear`, compaction) and by PostToolUse on `pending_events`. Every
-drain therefore arms the next wait. The model's only part is to call
-`pending_events` when woken, as the wake message tells it.
+waiter checks the lease and the flag, and it exits 2 with the PR names and
+reasons when the flag is raised under a live lease. It is armed by SessionStart
+(startup, resume, `/clear`, compaction) and by PostToolUse on `pending_events`.
+Every drain therefore arms the next wait. The wake message tells the model to
+call `pending_events`.
 
 The waiter trusts the flag only under a live lease. A flag left by a dead
 server, whether killed by a signal or SIGKILL, names events that died with it.
 A new server lowers any flag before it takes the lease, so a waiter that starts
 on resume, before the new server is up, never reads the stale one.
 
-The flag is level-triggered. A review request that arrives while no waiter
-runs, between a wake and the drain, is still flagged when the next waiter
-starts, so it wakes the session at once. The earlier design tailed an
-append-only file with a Monitor, and lost such lines until the monitor's
-30-minute expiry. That expiry also woke an idle session 48 times a day for
-nothing; a waiter costs no model turns until there is work.
+The flag is level-triggered. If an event raises the flag while no waiter is
+running and remains unread, the next waiter sees it immediately. The earlier
+design tailed an append-only file with a Monitor, and lost such lines until the
+monitor's 30-minute expiry. That expiry also woke an idle session 48 times a
+day for nothing; a waiter costs no model turns until there is work.
 
 Two conditions end a waiter without waking Claude:
 

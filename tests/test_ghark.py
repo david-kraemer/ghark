@@ -640,6 +640,57 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(ghark.wake.ghark_state_dir().exists())
 
+    async def test_merged_and_closed_results_raise_and_clear_the_flag(self) -> None:
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        cases = [
+            (
+                ghark.models.PullRequestStatus.MERGED,
+                ghark.models.ActivityKind.MERGED,
+                "Pull request merged",
+                "merged: owner/repo#12\n",
+            ),
+            (
+                ghark.models.PullRequestStatus.CLOSED,
+                ghark.models.ActivityKind.CLOSED,
+                "Pull request closed",
+                "closed: owner/repo#12\n",
+            ),
+        ]
+        for status, kind, summary, expected_flag in cases:
+            with self.subTest(kind=kind):
+                state = self.subscribed_state()
+                snapshot = dataclasses.replace(_snapshot(), status=status)
+                entry = ghark.models.TimelineEntry(kind, summary, "reviewer")
+
+                class OutcomeGitHub:
+                    async def observation(
+                        self,
+                        watch: ghark.models.WatchState,
+                        snap: ghark.models.PullRequestSnapshot = snapshot,
+                        item: ghark.models.TimelineEntry = entry,
+                    ) -> ghark.models.PollResult:
+                        return ghark.models.PollResult(
+                            snap, "next", cursor, (item,), ()
+                        )
+
+                poller = ghark.watcher.PullRequestPoller(
+                    github=OutcomeGitHub(),  # type: ignore[arg-type]
+                    state=state,
+                    channel=ghark.channel.ClaudeChannel(),
+                    claude_session="s1",
+                    interval=30,
+                    batch_window=0,
+                )
+                await poller.poll()
+
+                self.assertEqual(self.flag.read_text(), expected_flag)
+                self.assertEqual(state.subscriptions(), ())
+
+                drained = ghark.server._pending_events(state, "s1")
+
+                self.assertEqual([event["kind"] for event in drained["events"]], [kind])
+                self.assertFalse(self.flag.exists())
+
 
 class _QuietGitHub:
     async def observation(

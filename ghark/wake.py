@@ -1,14 +1,14 @@
-"""Wake an idle Claude Code session when the reviewer asks for changes.
+"""Wake an idle Claude Code session on review requests, merges, or closes.
 
 Three files per Claude Code session, in the state directory, carry the
 protocol between the server and the waiter:
 
 - ``<session>.alive`` is locked by the session's server for its whole life.
-  The kernel releases the lock however the server dies.
-- ``<session>.pending`` exists while unread review requests are queued, and
-  names their PRs. The server raises it after a poll and lowers it on drain.
-  It is level-triggered: a request that arrives while nothing waits is still
-  flagged when a waiter starts.
+  The kernel releases the lock however the server dies. It lists the server's
+  parent and grandparent process IDs, one of which is Claude Code's.
+- ``<session>.pending`` names PRs with unread review requests, merges, or
+  closes. The server raises it after a poll and lowers it on drain. Activity
+  that arrives while nothing waits is still flagged when a waiter starts.
 - ``<session>.waiter`` is locked by the one waiter allowed per session.
 
 The waiter runs as a Claude Code ``asyncRewake`` hook, armed at session start
@@ -17,6 +17,13 @@ flag is raised under a live server, which wakes Claude even when the session is
 idle. It trusts the flag only while the lease is held: a flag left by a dead
 server names events that died with it. Hooks are short-lived processes, so this
 module uses the standard library only.
+
+A session's ID can change under a running server: ``/resume`` inside Claude
+Code switches the conversation without restarting MCP servers, and the hooks
+then carry the resumed ID while the server keeps the one it started with. A
+waiter that finds no lease under its own ID therefore falls back to the lease
+of the server whose ancestors include its Claude Code process, ``CLAUDE_PID``,
+and watches that server's flag.
 """
 
 import contextlib
@@ -27,21 +34,24 @@ import math
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, TextIO
 
-from .models import PullRequestRef
+from .models import ActivityKind, PullRequestRef
 
 __all__ = [
     "claude_session_id",
+    "claude_pid",
     "clear_flag",
     "ghark_state_dir",
     "hook_session_id",
     "hook_timeout",
     "pending_flag",
     "raise_flag",
+    "server_ancestors",
     "server_lease",
     "sweep_state",
     "wait",
@@ -71,6 +81,11 @@ WAKE = 2
 #: Exit status of a waiter that has nothing to say; Claude Code stays quiet.
 QUIET = 0
 
+#: How many generations above the server to record: ``uv`` and Claude Code, or
+#: Claude Code alone. Deeper ancestors would match an outer Claude Code that
+#: launched this one from a shell.
+ANCESTOR_DEPTH = 2
+
 #: Session IDs name files, so only these characters are accepted.
 _SESSION_ID = re.compile(r"[\w-]{1,128}")
 
@@ -92,21 +107,24 @@ def wake_hook() -> None:
     session = hook_session_id(event, os.environ)
     if session is None:
         sys.exit(QUIET)
-    message = wait(session, time.monotonic() + wake_after(hook_timeout(sys.argv)))
+    deadline = time.monotonic() + wake_after(hook_timeout(sys.argv))
+    message = wait(session, deadline, claude_pid(os.environ))
     if message is None:
         sys.exit(QUIET)
     print(message, file=sys.stderr)
     sys.exit(WAKE)
 
 
-def wait(session: str, deadline: float) -> str | None:
+def wait(session: str, deadline: float, claude: int | None = None) -> str | None:
     """Block until this session should wake; return what to tell Claude.
 
     Return ``None`` at once when another waiter holds this session, and
     ``None`` once no server has held the lease for ``SERVER_GRACE`` seconds.
 
-    :param session: The Claude Code session ID.
+    :param session: The Claude Code session ID from the hook.
     :param deadline: ``time.monotonic()`` value at which to wake regardless.
+    :param claude: Claude Code's process ID, which finds this session's server
+        when the server knows the session by an earlier ID.
     """
     with _exclusive(_waiter_file(session)) as held:
         if not held:
@@ -114,27 +132,47 @@ def wait(session: str, deadline: float) -> str | None:
         last_served = time.monotonic()
         while True:
             now = time.monotonic()
-            requests = None
-            if _leased(session):
+            activity = None
+            served = _served_session(session, claude)
+            if served is not None:
                 last_served = now
-                requests = _flag_text(session)
+                activity = _flag_text(served)
             if now - last_served >= SERVER_GRACE:
                 return None
-            message = wake_message(requests, overdue=now >= deadline)
+            message = wake_message(activity, overdue=now >= deadline)
             if message is not None:
                 return message
             time.sleep(POLL_SECONDS)
 
 
-def wake_message(requests: str | None, overdue: bool) -> str | None:
+def wake_message(activity: str | None, overdue: bool) -> str | None:
     """What to tell Claude, or ``None`` to keep waiting.
 
-    :param requests: The flag's PR list, or ``None`` when nothing is flagged.
+    :param activity: The flag's contents, or ``None`` when nothing is flagged.
     :param overdue: Whether the hook is about to reach its timeout.
     """
+    requests: list[str] = []
+    outcomes: list[str] = []
+    for line in (activity or "").splitlines():
+        kind, _, prs = line.partition(": ")
+        if kind == ActivityKind.MERGED:
+            outcomes.append(f"Merged PRs: {prs}.")
+        elif kind == ActivityKind.CLOSED:
+            outcomes.append(f"PRs closed without merging: {prs}.")
+        elif line:
+            requests.append(line)
+
+    if outcomes:
+        message = (
+            f"ghark: {' '.join(outcomes)} "
+            "Call pending_events and report the PR outcomes."
+        )
+        if requests:
+            message += f" Address the review requests on {', '.join(requests)}."
+        return message
     if requests:
         return (
-            f"ghark: the reviewer left review requests on {requests}. "
+            f"ghark: the reviewer left review requests on {', '.join(requests)}. "
             "Call pending_events and address them."
         )
     if overdue:
@@ -178,17 +216,23 @@ def hook_timeout(argv: Sequence[str]) -> float:
 
 
 @contextlib.contextmanager
-def server_lease(session: str) -> Iterator[None]:
+def server_lease(session: str, ancestors: Sequence[int] = ()) -> Iterator[None]:
     """Hold this session's lease while serving, after lowering a stale flag.
 
     The flag is lowered before the lease is taken, so a waiter never trusts a
     flag left by an earlier server. An earlier server that is still exiting
     gets ``LEASE_WAIT`` seconds to let go; past that the server runs without
     the lease, and waiters treat it as absent.
+
+    :param ancestors: The server's ancestor process IDs, written into the lease
+        so a waiter whose session ID has changed can still find it.
     """
     clear_flag(session)
-    with _exclusive(_lease_file(session), wait=LEASE_WAIT) as held:
-        if not held:
+    lease = _lease_file(session)
+    with _exclusive(lease, wait=LEASE_WAIT) as held:
+        if held:
+            lease.write_text("".join(f"{pid}\n" for pid in ancestors))
+        else:
             logger.warning("Another ghark server holds session %s.", session)
         try:
             yield
@@ -196,16 +240,46 @@ def server_lease(session: str) -> Iterator[None]:
             clear_flag(session)
 
 
-def raise_flag(session: str, prs: Iterable[PullRequestRef]) -> None:
-    """Flag unread review requests on ``prs`` for this session's waiter.
+def server_ancestors() -> tuple[int, ...]:
+    """This process's parent and grandparent IDs, nearest first.
 
-    The write is atomic, so a waiter never reads a partial list.
+    The chain stops early at ``init`` or when ``ps`` cannot answer.
     """
+    ancestors = []
+    pid = os.getppid()
+    while pid > 1 and len(ancestors) < ANCESTOR_DEPTH:
+        ancestors.append(pid)
+        pid = _parent_pid(pid)
+    return tuple(ancestors)
+
+
+def raise_flag(
+    session: str,
+    prs: Iterable[PullRequestRef],
+    *,
+    merged: Iterable[PullRequestRef] = (),
+    closed: Iterable[PullRequestRef] = (),
+) -> None:
+    """Flag unread review requests and PR outcomes for this session's waiter.
+
+    Keep the original unprefixed PR list for review requests. Merge and close
+    lists follow on separate lines labeled by event kind. The write is atomic.
+    """
+    lines = []
+    for prefix, refs in (
+        ("", prs),
+        (f"{ActivityKind.MERGED}: ", merged),
+        (f"{ActivityKind.CLOSED}: ", closed),
+    ):
+        pr_list = ", ".join(map(str, refs))
+        if pr_list:
+            lines.append(f"{prefix}{pr_list}")
+
     flag = pending_flag(session)
     flag.parent.mkdir(parents=True, exist_ok=True)
     staging = flag.with_suffix(".tmp")
     try:
-        staging.write_text(", ".join(map(str, prs)) + "\n")
+        staging.write_text("\n".join(lines) + "\n")
         staging.replace(flag)
     finally:
         staging.unlink(missing_ok=True)
@@ -243,7 +317,7 @@ def sweep_state(now: float) -> None:
 
 
 def pending_flag(session: str) -> pathlib.Path:
-    """File that exists while this session has unread review requests."""
+    """Flag for this session's unread review requests, merges, or closes."""
     return ghark_state_dir() / f"{session}.pending"
 
 
@@ -254,6 +328,12 @@ def claude_session_id(environ: Mapping[str, str] = os.environ) -> str | None:
     """
     session = environ.get("CLAUDE_CODE_SESSION_ID", "")
     return session if _SESSION_ID.fullmatch(session) else None
+
+
+def claude_pid(environ: Mapping[str, str] = os.environ) -> int | None:
+    """Claude Code's process ID, which Claude Code sets in its hooks' env."""
+    pid = environ.get("CLAUDE_PID", "")
+    return int(pid) if pid.isdigit() and int(pid) > 1 else None
 
 
 def ghark_state_dir() -> pathlib.Path:
@@ -275,6 +355,46 @@ def _flag_text(session: str) -> str | None:
         return pending_flag(session).read_text().strip()
     except FileNotFoundError:
         return None
+
+
+def _served_session(session: str, claude: int | None) -> str | None:
+    """The session ID under which a live server serves this session, if any.
+
+    Prefer the hook's own ID. Failing that, take a leased server that descends
+    from ``claude``.
+    """
+    if _leased(session):
+        return session
+    if claude is None:
+        return None
+    for lease in sorted(ghark_state_dir().glob("*.alive")):
+        if claude in _lease_ancestors(lease) and _leased(lease.stem):
+            return lease.stem
+    return None
+
+
+def _lease_ancestors(lease: pathlib.Path) -> tuple[int, ...]:
+    """The ancestor IDs a server wrote into its lease; empty if unreadable."""
+    try:
+        lines = lease.read_text().split()
+    except (OSError, UnicodeDecodeError):
+        return ()
+    return tuple(int(line) for line in lines if line.isdigit())
+
+
+def _parent_pid(pid: int) -> int:
+    """``pid``'s parent, or 0 when ``ps`` cannot say."""
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "ppid=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    parent = result.stdout.strip()
+    return int(parent) if parent.isdigit() else 0
 
 
 def _leased(session: str) -> bool:

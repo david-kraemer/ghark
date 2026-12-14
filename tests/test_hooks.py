@@ -314,6 +314,38 @@ class WakeDecisionTests(unittest.TestCase):
         self.assertIn("owner/repo#12", message)
         self.assertIn("pending_events", message)
 
+    def test_flagged_outcomes_and_combined_activity_messages(self) -> None:
+        merged = ghark.wake.wake_message("merged: owner/repo#12", overdue=False)
+        assert merged is not None
+        self.assertIn("Merged PRs: owner/repo#12.", merged)
+        self.assertIn("Call pending_events and report the PR outcomes.", merged)
+        self.assertNotIn("review requests", merged)
+
+        closed = ghark.wake.wake_message("closed: owner/repo#13", overdue=False)
+        assert closed is not None
+        self.assertIn("PRs closed without merging: owner/repo#13.", closed)
+        self.assertIn("Call pending_events and report the PR outcomes.", closed)
+        self.assertNotIn("review requests", closed)
+
+        both_outcomes = ghark.wake.wake_message(
+            "merged: owner/repo#12\nclosed: owner/repo#13", overdue=False
+        )
+        assert both_outcomes is not None
+        self.assertIn(
+            "Merged PRs: owner/repo#12. PRs closed without merging: owner/repo#13.",
+            both_outcomes,
+        )
+        self.assertNotIn("review requests", both_outcomes)
+
+        combined = ghark.wake.wake_message(
+            "owner/repo#14\nmerged: owner/repo#12\nclosed: owner/repo#13",
+            overdue=False,
+        )
+        assert combined is not None
+        self.assertIn("Merged PRs: owner/repo#12.", combined)
+        self.assertIn("PRs closed without merging: owner/repo#13.", combined)
+        self.assertIn("Address the review requests on owner/repo#14.", combined)
+
     def test_overdue_waiter_asks_to_re_arm(self) -> None:
         message = ghark.wake.wake_message(None, overdue=True)
 
@@ -335,6 +367,27 @@ class WakeDecisionTests(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertEqual(ghark.wake.hook_timeout(argv), default)
         self.assertEqual(ghark.wake.hook_timeout(["hook", "600"]), 600)
+
+    def test_claude_pid_comes_from_the_environment(self) -> None:
+        cases = [({"CLAUDE_PID": "11585"}, 11585), ({}, None)]
+        cases += [({"CLAUDE_PID": bad}, None) for bad in ("", "1", "0", "-3", "x")]
+        for env, expected in cases:
+            with self.subTest(env=env):
+                self.assertEqual(ghark.wake.claude_pid(env), expected)
+
+    def test_server_ancestors_stop_at_depth_and_at_init(self) -> None:
+        parents = {100: 200, 200: 300, 300: 1, 50: 1}
+        with mock.patch.object(ghark.wake, "_parent_pid", parents.__getitem__):
+            with mock.patch.object(ghark.wake.os, "getppid", return_value=100):
+                self.assertEqual(ghark.wake.server_ancestors(), (100, 200))
+            with mock.patch.object(ghark.wake.os, "getppid", return_value=50):
+                self.assertEqual(ghark.wake.server_ancestors(), (50,))
+
+    def test_server_ancestors_of_this_process(self) -> None:
+        ancestors = ghark.wake.server_ancestors()
+
+        self.assertEqual(ancestors[0], os.getppid())
+        self.assertLessEqual(len(ancestors), ghark.wake.ANCESTOR_DEPTH)
 
     def test_session_id_comes_from_the_event_then_the_environment(self) -> None:
         environ = {"CLAUDE_CODE_SESSION_ID": "from-env"}
@@ -404,11 +457,79 @@ class WaiterTests(unittest.TestCase):
 
         self.assertFalse(flag.exists())
 
+    def test_resumed_session_finds_its_server_through_claude_pid(self) -> None:
+        with ghark.wake.server_lease("started-as", ancestors=(4242, 999)):
+            ghark.wake.raise_flag("started-as", [_pr(12)])
+
+            message = ghark.wake.wait("resumed-as", _never(), claude=999)
+
+        assert message is not None
+        self.assertIn("owner/repo#12", message)
+
+    def test_another_claude_processes_server_is_not_ours(self) -> None:
+        with ghark.wake.server_lease("other", ancestors=(4242, 888)):
+            ghark.wake.raise_flag("other", [_pr(12)])
+
+            self.assertIsNone(ghark.wake.wait("resumed-as", _never(), claude=999))
+
+    def test_a_dead_servers_ancestors_are_ignored(self) -> None:
+        with ghark.wake.server_lease("dead", ancestors=(999,)):
+            pass
+        ghark.wake.raise_flag("dead", [_pr(12)])
+
+        self.assertIsNone(ghark.wake.wait("resumed-as", _never(), claude=999))
+
+    def test_lease_records_ancestors_only_when_held(self) -> None:
+        lease = ghark.wake._lease_file("s1")
+        with (
+            mock.patch.object(ghark.wake, "LEASE_WAIT", 0),
+            ghark.wake.server_lease("s1", ancestors=(10, 20)),
+        ):
+            self.assertEqual(ghark.wake._lease_ancestors(lease), (10, 20))
+            with ghark.wake.server_lease("s1", ancestors=(30,)):
+                self.assertEqual(ghark.wake._lease_ancestors(lease), (10, 20))
+
     def test_raise_flag_leaves_no_staging_file(self) -> None:
         ghark.wake.raise_flag("s1", [_pr(12)])
 
         names = [path.name for path in ghark.wake.ghark_state_dir().iterdir()]
         self.assertEqual(names, ["s1.pending"])
+
+    def test_raise_flag_formats_outcomes_and_review_requests(self) -> None:
+        flag = ghark.wake.pending_flag("s1")
+
+        ghark.wake.raise_flag("s1", (), merged=[_pr(12)])
+        self.assertEqual(flag.read_text(), "merged: owner/repo#12\n")
+
+        ghark.wake.raise_flag("s1", (), closed=[_pr(13)])
+        self.assertEqual(flag.read_text(), "closed: owner/repo#13\n")
+
+        ghark.wake.raise_flag(
+            "s1",
+            [_pr(14), _pr(15)],
+            merged=[_pr(12)],
+            closed=[_pr(13)],
+        )
+        self.assertEqual(
+            flag.read_text(),
+            "owner/repo#14, owner/repo#15\n"
+            "merged: owner/repo#12\n"
+            "closed: owner/repo#13\n",
+        )
+
+        with ghark.wake.server_lease("s1"):
+            ghark.wake.raise_flag(
+                "s1",
+                [_pr(14)],
+                merged=[_pr(12)],
+                closed=[_pr(13)],
+            )
+            message = ghark.wake.wait("s1", _never())
+
+        assert message is not None
+        self.assertIn("Merged PRs: owner/repo#12.", message)
+        self.assertIn("PRs closed without merging: owner/repo#13.", message)
+        self.assertIn("Address the review requests on owner/repo#14.", message)
 
     def test_sweep_deletes_only_old_unlocked_files(self) -> None:
         directory = ghark.wake.ghark_state_dir()
@@ -436,6 +557,16 @@ class WakeHookEntryPointTests(unittest.TestCase):
             ghark.wake.raise_flag("s1", [_pr(12)])
 
             result = _run_wake_hook({"session_id": "s1"}, self.env)
+
+        self.assertEqual(result.returncode, ghark.wake.WAKE)
+        self.assertIn("owner/repo#12", result.stderr)
+
+    def test_hook_with_a_changed_session_id_wakes_through_claude_pid(self) -> None:
+        with ghark.wake.server_lease("started-as", ancestors=(4242, 999)):
+            ghark.wake.raise_flag("started-as", [_pr(12)])
+
+            env = dict(self.env, CLAUDE_PID="999")
+            result = _run_wake_hook({"session_id": "resumed-as"}, env)
 
         self.assertEqual(result.returncode, ghark.wake.WAKE)
         self.assertIn("owner/repo#12", result.stderr)

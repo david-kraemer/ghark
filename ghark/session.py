@@ -5,6 +5,7 @@ import dataclasses
 
 from .models import (
     ActivityEvent,
+    ActivityKind,
     Baseline,
     PendingBatch,
     PollResult,
@@ -72,6 +73,11 @@ class SessionState:
     def review_requests(self) -> tuple[PullRequestRef, ...]:
         """The PRs with unread actionable events, in queue order."""
         prs = (event.pr for event in self._pending if event.actionable)
+        return tuple(dict.fromkeys(prs))
+
+    def pending_prs(self, kind: ActivityKind) -> tuple[PullRequestRef, ...]:
+        """The PRs with unread events of this kind, in queue order."""
+        prs = (event.pr for event in self._pending if event.kind is kind)
         return tuple(dict.fromkeys(prs))
 
     def flush_pending(self) -> PendingBatch:

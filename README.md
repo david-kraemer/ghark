@@ -88,14 +88,13 @@ login. The server instructions tell it to end every comment with Claude Code's
 signature, `🤖 Generated with [Claude Code](https://claude.com/claude-code)`.
 Signed comments are never actionable, so Claude's replies do not wake it.
 
-Actionable events wake the session through the wake hook (see
-[Hooks](#hooks)), which works where channels are disabled by policy. While
-review requests are unread, the server keeps a flag file,
-`<state directory>/<session ID>.pending`, naming their PRs; `pending_events`
-removes it. The hook waits for the flag and then wakes Claude, even when the
-session is idle. The flag is only a signal: `pending_events` remains the
-durable read path. A session with no review requests costs one model turn a
-day, when the waiter re-arms.
+Actionable review events, merges, and closures without a merge wake the session
+through the [wake hook](#hooks), even where channels are disabled. While any of
+these events are unread, the server keeps a flag file,
+`<state directory>/<session ID>.pending`, naming the PRs and why Claude should
+wake. The hook wakes an idle session, and `pending_events` returns the events
+and removes the flag. A session with no activity that requires a wake takes one
+model turn a day, when the waiter re-arms.
 
 ## Restarted sessions
 
@@ -135,8 +134,9 @@ Three Claude Code hooks do what the model could forget, with nothing to
 report the miss.
 
 - `ghark-hook-wake` (SessionStart and PostToolUse on `pending_events`, both
-  `asyncRewake`) waits for review requests and wakes Claude when they arrive.
-  It starts with every session and again after every `pending_events` call,
+  `asyncRewake`) wakes Claude for review requests, PR merges, and PR closures
+  without a merge. It starts with every session and again after every
+  `pending_events` call,
   so the model only has to call `pending_events` when woken, as the wake
   message says. A second waiter for the same session exits at once and
   silently. Claude Code kills a hook at its `timeout` without telling Claude,

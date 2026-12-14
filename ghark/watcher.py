@@ -6,7 +6,7 @@ import logging
 
 from .channel import ClaudeChannel
 from .github import GitHubClient
-from .models import ActivityEvent
+from .models import ActivityEvent, ActivityKind
 from .session import SessionState
 from .wake import raise_flag
 
@@ -46,23 +46,27 @@ class PullRequestPoller:
                 logger.exception("Poll failed for %s", watch.pr)
         if batch and self.batch_window:
             await asyncio.sleep(self.batch_window)
-        self._flag_review_requests()
+        self._flag_pending_activity()
         if batch:
             await self.channel.send(tuple(batch))
 
-    def _flag_review_requests(self) -> None:
-        """Flag the PRs with unread review requests for the session's waiter.
+    def _flag_pending_activity(self) -> None:
+        """Flag unread review requests, merges, and closes for the waiter.
 
         Runs after every poll, not only one that found events, so a failed
         write is retried. It follows the batch window: a drain during it leaves
         nothing to flag.
         """
-        prs = self.state.review_requests()
-        if self.claude_session is None or not prs:
+        if self.claude_session is None:
+            return
+        requests = self.state.review_requests()
+        merged = self.state.pending_prs(ActivityKind.MERGED)
+        closed = self.state.pending_prs(ActivityKind.CLOSED)
+        if not (requests or merged or closed):
             return
         try:
-            raise_flag(self.claude_session, prs)
+            raise_flag(self.claude_session, requests, merged=merged, closed=closed)
         except OSError:
             logger.exception(
-                "Could not raise the review flag for %s", self.claude_session
+                "Could not raise the wake flag for %s", self.claude_session
             )
