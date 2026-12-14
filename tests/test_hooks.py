@@ -976,11 +976,13 @@ class WaiterTests(unittest.TestCase):
         flag = ghark.wake.pending_flag("s1")
         with (
             mock.patch.object(ghark.wake, "LEASE_WAIT", 0),
-            ghark.wake.server_lease("s1", ancestors=(10, 20)),
+            ghark.wake.server_lease("s1", ancestors=(10, 20)) as first_held,
         ):
+            self.assertTrue(first_held)
             ghark.wake.raise_flag("s1", [_pr(12)])
             with self.assertLogs("ghark", "WARNING"):
-                with ghark.wake.server_lease("s1", ancestors=(30,)):
+                with ghark.wake.server_lease("s1", ancestors=(30,)) as second_held:
+                    self.assertFalse(second_held)
                     self.assertTrue(flag.exists())
                     self.assertEqual(flag.read_text(), "owner/repo#12\n")
             self.assertTrue(flag.exists())
@@ -1031,20 +1033,44 @@ class WaiterTests(unittest.TestCase):
         self.assertIn("Address the review requests on owner/repo#14.", message)
 
     def test_sweep_deletes_only_old_unlocked_files(self) -> None:
+        # Missing state directory is tolerated cleanly.
+        ghark.wake.sweep_state(time.time())
+
         directory = ghark.wake.ghark_state_dir()
         directory.mkdir(parents=True)
-        names = ["old.pending", "old.waiter", "held.alive", "new.pending", "ghark.log"]
+        names = [
+            "old.pending",
+            "old.waiter",
+            "old.state.json",
+            ".foo.state.json.123.tmp",
+            "held.alive",
+            "new.pending",
+            "new.state.json",
+            "ghark.log",
+            "other.json",
+        ]
         for name in names:
             (directory / name).touch()
         old = time.time() - ghark.wake.ABANDONED_AGE - 1
-        for name in ("old.pending", "old.waiter", "held.alive", "ghark.log"):
+        for name in (
+            "old.pending",
+            "old.waiter",
+            "old.state.json",
+            ".foo.state.json.123.tmp",
+            "held.alive",
+            "ghark.log",
+            "other.json",
+        ):
             os.utime(directory / name, (old, old))
 
         with ghark.wake.server_lease("held"):
             ghark.wake.sweep_state(time.time())
 
         remaining = sorted(path.name for path in directory.iterdir())
-        self.assertEqual(remaining, ["ghark.log", "held.alive", "new.pending"])
+        self.assertEqual(
+            remaining,
+            ["ghark.log", "held.alive", "new.pending", "new.state.json", "other.json"],
+        )
 
 
 class WakeHookEntryPointTests(unittest.TestCase):

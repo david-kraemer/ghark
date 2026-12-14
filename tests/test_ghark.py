@@ -36,6 +36,7 @@ import ghark.github
 import ghark.models
 import ghark.server
 import ghark.session
+import ghark.store
 import ghark.wake
 import ghark.watcher
 
@@ -4167,6 +4168,526 @@ class ClaudeChannelTests(unittest.IsolatedAsyncioTestCase):
         # Invoking the handler outside a request context must not raise.
         result = await server.request_handlers[ListToolsRequest](ListToolsRequest())
         self.assertEqual(len(result.root.tools), 4)
+
+
+class SessionStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state_dir = pathlib.Path(directory.name)
+
+    def test_round_trip_preserves_all_watch_fields_and_leaves_no_staging_file(
+        self,
+    ) -> None:
+        subscribed_at = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.UTC)
+        review_cursor = datetime.datetime(2026, 1, 1, 12, 5, tzinfo=datetime.UTC)
+        pr_b = ghark.models.PullRequestRef("Owner", "Repo", 20)
+        pr_a = ghark.models.PullRequestRef("alpha", "beta", 3)
+        watch_b = ghark.models.WatchState(
+            pr=pr_b,
+            snapshot=ghark.models.PullRequestSnapshot(
+                status=ghark.models.PullRequestStatus.OPEN,
+                mergeable=ghark.models.Mergeability.CONFLICTING,
+                merge_state=ghark.models.MergeState.DIRTY,
+                head_oid="deadbeef",
+                checks=ghark.models.CheckState.FAILURE,
+                title="Fix edge case",
+                url="https://github.com/Owner/Repo/pull/20",
+            ),
+            timeline_cursor="cursor-20",
+            review_cursor=review_cursor,
+            subscribed_at=subscribed_at,
+            seen_comment_ids=frozenset({30, 10, 20}),
+            pending_review_ids=frozenset({7, 2}),
+            updated_at="2026-01-01T12:04:00Z",
+        )
+        watch_a = ghark.models.WatchState(
+            pr=pr_a,
+            snapshot=_snapshot(),
+            timeline_cursor=None,
+            review_cursor=subscribed_at,
+            subscribed_at=subscribed_at,
+        )
+
+        ghark.store.save_session(
+            self.state_dir,
+            "session-1",
+            [watch_b, watch_a],
+            frozenset({"Bob", "alice"}),
+        )
+
+        files = [path.name for path in self.state_dir.iterdir()]
+        self.assertEqual(files, ["session-1.state.json"])
+
+        raw = json.loads(
+            ghark.store.state_file(self.state_dir, "session-1").read_text()
+        )
+        self.assertEqual(raw["version"], ghark.store.STATE_VERSION)
+        self.assertEqual(raw["reviewers"], ["alice", "bob"])
+        self.assertEqual(
+            [entry["pr"]["number"] for entry in raw["watches"]],
+            [20, 3],
+        )
+        self.assertEqual(raw["watches"][0]["seen_comment_ids"], [10, 20, 30])
+        self.assertEqual(raw["watches"][0]["pending_review_ids"], [2, 7])
+
+        loaded = ghark.store.load_session(self.state_dir, "session-1")
+        assert loaded is not None
+        self.assertEqual(loaded.reviewers, frozenset({"alice", "bob"}))
+        self.assertEqual(loaded.watches, (watch_b, watch_a))
+
+    def test_load_missing_file_returns_none_silently(self) -> None:
+        with self.assertNoLogs("ghark", "WARNING"):
+            self.assertIsNone(ghark.store.load_session(self.state_dir, "missing"))
+
+    def test_load_corrupt_wrong_version_and_non_dict_warn_and_return_none(self) -> None:
+        path = ghark.store.state_file(self.state_dir, "s1")
+        cases = [
+            ("{not json", "corrupt"),
+            ("[]", "root"),
+            (json.dumps({"version": 2, "watches": [], "reviewers": []}), "version"),
+            (json.dumps({"version": True, "watches": [], "reviewers": []}), "version"),
+            (json.dumps({"watches": []}), "version"),
+            (json.dumps({"version": 1, "watches": "bad"}), "watches"),
+        ]
+        for content, expected_word in cases:
+            with self.subTest(content=content):
+                path.write_text(content, encoding="utf-8")
+                with self.assertLogs("ghark", "WARNING") as logs:
+                    self.assertIsNone(ghark.store.load_session(self.state_dir, "s1"))
+                self.assertIn("s1", logs.output[0])
+                self.assertIn(expected_word, logs.output[0].lower())
+
+        # Invalid UTF-8 bytes also degrade gracefully with a warning.
+        path.write_bytes(b"\xff\xfe\xfd")
+        with self.assertLogs("ghark", "WARNING") as logs:
+            self.assertIsNone(ghark.store.load_session(self.state_dir, "s1"))
+        self.assertIn("s1", logs.output[0])
+
+    def test_load_tolerates_extra_keys_unknown_enums_and_skips_bad_watches(
+        self,
+    ) -> None:
+        path = ghark.store.state_file(self.state_dir, "s-mixed")
+        good_watch = {
+            "pr": {"owner": "owner", "repo": "repo", "number": 12, "extra_pr": True},
+            "snapshot": {
+                "status": "FUTURE_STATUS",
+                "mergeable": "FUTURE_MERGEABLE",
+                "merge_state": "FUTURE_STATE",
+                "head_oid": "abc123",
+                "checks": "FUTURE_CHECK",
+                "title": "Example",
+                "url": "https://github.com/owner/repo/pull/12",
+                "extra_snap": 1,
+            },
+            "timeline_cursor": "c1",
+            "review_cursor": "2026-01-01T00:05:00+00:00",
+            "subscribed_at": "2026-01-01T00:00:00+00:00",
+            "seen_comment_ids": [5],
+            "pending_review_ids": [9],
+            "updated_at": "2026-01-01T00:04:00Z",
+            "future_watch_field": "ignored",
+        }
+        bad_watch = {
+            "pr": {"owner": "owner", "repo": "repo", "number": 0},
+            "snapshot": {},
+            "review_cursor": "not-a-date",
+            "subscribed_at": "2026-01-01T00:00:00+00:00",
+        }
+        payload = {
+            "version": 1,
+            "future_root_key": {"nested": True},
+            "reviewers": ["Reviewer", " ", "", 123],
+            "watches": [bad_watch, good_watch],
+        }
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+        with self.assertLogs("ghark", "WARNING") as logs:
+            loaded = ghark.store.load_session(self.state_dir, "s-mixed")
+
+        assert loaded is not None
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("s-mixed", logs.output[0])
+        self.assertEqual(loaded.reviewers, frozenset({"reviewer"}))
+        self.assertEqual(len(loaded.watches), 1)
+        watch = loaded.watches[0]
+        self.assertEqual(watch.pr, ghark.models.PullRequestRef("owner", "repo", 12))
+        self.assertIs(watch.snapshot.status, ghark.models.PullRequestStatus.UNKNOWN)
+        self.assertIs(watch.snapshot.mergeable, ghark.models.Mergeability.UNKNOWN)
+        self.assertIs(watch.snapshot.merge_state, ghark.models.MergeState.UNKNOWN)
+        self.assertIs(watch.snapshot.checks, ghark.models.CheckState.UNKNOWN)
+        self.assertEqual(watch.seen_comment_ids, frozenset({5}))
+        self.assertEqual(watch.pending_review_ids, frozenset({9}))
+
+    def test_invalid_session_id_raises_value_error(self) -> None:
+        for bad in ("", "../escape", "a/b", "a.b", "x" * 129):
+            with self.subTest(session=bad):
+                with self.assertRaises(ValueError):
+                    ghark.store.state_file(self.state_dir, bad)
+                with self.assertRaises(ValueError):
+                    ghark.store.load_session(self.state_dir, bad)
+                with self.assertRaises(ValueError):
+                    ghark.store.save_session(self.state_dir, bad, (), frozenset())
+
+    def test_commit_on_drain_invariant(self) -> None:
+        cursor0 = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+        cursor1 = datetime.datetime(2026, 1, 1, 0, 5, tzinfo=datetime.UTC)
+        pr1 = ghark.models.PullRequestRef("owner", "repo", 1)
+        pr2 = ghark.models.PullRequestRef("owner", "repo", 2)
+        pr3 = ghark.models.PullRequestRef("owner", "repo", 3)
+        pr4 = ghark.models.PullRequestRef("owner", "repo", 4)
+
+        state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
+        for pr, cur in ((pr1, "c1-init"), (pr2, "c2-init"), (pr4, "c4-init")):
+            state.subscribe(pr, ghark.models.Baseline(_snapshot(), cur, cursor0))
+
+        # PR #1 gets unread polled activity; cursor advances in _watches only.
+        watch1 = state.watch(pr1)
+        assert watch1 is not None
+        events1 = state.record_poll(
+            watch1,
+            ghark.models.PollResult(
+                snapshot=_snapshot(),
+                timeline_cursor="c1-polled",
+                review_cursor=cursor1,
+                timeline_entries=(
+                    ghark.models.TimelineEntry(
+                        ghark.models.ActivityKind.COMMENT,
+                        actor="reviewer",
+                        body="Please rename.",
+                    ),
+                ),
+                review_comments=(),
+            ),
+        )
+        self.assertEqual(len(events1), 1)
+        live_watch1 = state.watch(pr1)
+        assert live_watch1 is not None
+        self.assertEqual(live_watch1.timeline_cursor, "c1-polled")
+
+        # PR #2 reaches terminal MERGED; removed from _watches, merge event unread.
+        watch2 = state.watch(pr2)
+        assert watch2 is not None
+        merged_snap = dataclasses.replace(
+            _snapshot(), status=ghark.models.PullRequestStatus.MERGED
+        )
+        events2 = state.record_poll(
+            watch2,
+            ghark.models.PollResult(
+                snapshot=merged_snap,
+                timeline_cursor="c2-merged",
+                review_cursor=cursor1,
+                timeline_entries=(),
+                review_comments=(),
+            ),
+        )
+        self.assertEqual([e.kind for e in events2], [ghark.models.ActivityKind.MERGED])
+        self.assertIsNone(state.watch(pr2))
+
+        # Subscribe PR #3 and unsubscribe PR #4 before draining unread events.
+        self.assertTrue(
+            state.subscribe(pr3, ghark.models.Baseline(_snapshot(), "c3-init", cursor1))
+        )
+        self.assertTrue(state.unsubscribe(pr4))
+
+        ghark.store.save_session(
+            self.state_dir, "s-commit", state.committed_watches(), state.reviewers
+        )
+        before_drain = ghark.store.load_session(self.state_dir, "s-commit")
+        assert before_drain is not None
+        saved_before = {watch.pr: watch for watch in before_drain.watches}
+        self.assertEqual(set(saved_before), {pr1, pr2, pr3})
+        self.assertEqual(saved_before[pr1].timeline_cursor, "c1-init")
+        self.assertEqual(saved_before[pr1].review_cursor, cursor0)
+        self.assertEqual(saved_before[pr2].timeline_cursor, "c2-init")
+        self.assertEqual(saved_before[pr3].timeline_cursor, "c3-init")
+
+        # Draining commits PR #1's advanced cursor and PR #2's terminal removal.
+        batch = state.flush_pending()
+        self.assertEqual(len(batch.events), 2)
+        ghark.store.save_session(
+            self.state_dir, "s-commit", state.committed_watches(), state.reviewers
+        )
+        after_drain = ghark.store.load_session(self.state_dir, "s-commit")
+        assert after_drain is not None
+        saved_after = {watch.pr: watch for watch in after_drain.watches}
+        self.assertEqual(set(saved_after), {pr1, pr3})
+        self.assertEqual(saved_after[pr1].timeline_cursor, "c1-polled")
+        self.assertEqual(saved_after[pr1].review_cursor, cursor1)
+        self.assertEqual(saved_after[pr3].timeline_cursor, "c3-init")
+
+    def test_explicit_reviewers_take_precedence_over_saved_reviewers_on_restore(
+        self,
+    ) -> None:
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        pr = ghark.models.PullRequestRef("owner", "repo", 1)
+        watch = ghark.models.Baseline(_snapshot(), "c1", cursor).watch(pr)
+
+        configured = ghark.session.SessionState(reviewers=frozenset({"explicit"}))
+        self.assertEqual(configured.restore((watch,), frozenset({"saved"})), 1)
+        self.assertEqual(configured.reviewers, frozenset({"explicit"}))
+
+        unconfigured = ghark.session.SessionState()
+        self.assertEqual(unconfigured.restore((watch,), frozenset({"Saved"})), 1)
+        self.assertEqual(unconfigured.reviewers, frozenset({"saved"}))
+
+    def test_store_module_imports_only_stdlib_and_models(self) -> None:
+        script = (
+            "import sys, ghark.store; "
+            "forbidden = {'httpx', 'mcp', 'anyio', 'ghark.wake', 'ghark.config', "
+            "'ghark.github', 'ghark.session'}; "
+            "loaded = sorted(forbidden.intersection(sys.modules)); "
+            "assert not loaded, loaded"
+        )
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
+
+
+class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state_dir = pathlib.Path(directory.name)
+
+    async def test_restart_restores_watches_skips_discovery_and_catches_up_offline(
+        self,
+    ) -> None:
+        cursor0 = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+        cursor1 = datetime.datetime(2026, 1, 1, 1, 0, tzinfo=datetime.UTC)
+        pr = ghark.models.PullRequestRef("owner", "repo", 1)
+        saved_watch = ghark.models.Baseline(_snapshot(), "c1", cursor0).watch(pr)
+        ghark.store.save_session(
+            self.state_dir, "s-restart", (saved_watch,), frozenset({"reviewer"})
+        )
+
+        seen_cursors: list[str | None] = []
+        polled = anyio.Event()
+
+        class CatchUpGitHub(_SingleObservationGitHub):
+            async def observation(
+                self, watch: ghark.models.WatchState
+            ) -> ghark.models.PollResult:
+                seen_cursors.append(watch.timeline_cursor)
+                polled.set()
+                return ghark.models.PollResult(
+                    snapshot=_snapshot(),
+                    timeline_cursor="c2",
+                    review_cursor=cursor1,
+                    timeline_entries=(
+                        ghark.models.TimelineEntry(
+                            ghark.models.ActivityKind.COMMENT,
+                            actor="reviewer",
+                            body="Left this while you were offline.",
+                        ),
+                    ),
+                    review_comments=(),
+                )
+
+        state = ghark.session.SessionState()
+        github = CatchUpGitHub()
+        with (
+            unittest.mock.patch(
+                "ghark.server.owned_pull_requests",
+                side_effect=AssertionError("git discovery should be skipped"),
+            ) as discover_mock,
+            unittest.mock.patch("ghark.watcher.raise_flag"),
+            self.assertLogs("ghark", "INFO") as logs,
+        ):
+            server = ghark.server.create_server(
+                state=state,
+                github=github,  # type: ignore[arg-type]
+                channel=ghark.channel.ClaudeChannel(),
+                settings=ghark.config.Settings(
+                    github_token="test-token",
+                    poll_interval=0.01,
+                    batch_window=0,
+                    discover=True,
+                ),
+                claude_session="s-restart",
+                state_dir=self.state_dir,
+            )
+            async with server.lifespan(server):
+                with anyio.fail_after(5):
+                    await polled.wait()
+                # Wait a beat so poller.poll() finishes recording events.
+                while not state.review_requests():
+                    await anyio.sleep(0.005)
+
+        discover_mock.assert_not_called()
+        self.assertTrue(any("Restored 1 watch(es)" in line for line in logs.output))
+        self.assertEqual(state.reviewers, frozenset({"reviewer"}))
+        self.assertEqual([w.pr for w in state.subscriptions()], [pr])
+        self.assertEqual(seen_cursors[0], "c1")
+
+        batch = state.flush_pending()
+        self.assertGreaterEqual(len(batch.events), 1)
+        self.assertTrue(batch.events[0].actionable)
+        self.assertEqual(batch.events[0].body, "Left this while you were offline.")
+
+    async def test_tools_persist_state_and_survive_save_oserror(self) -> None:
+        cursor0 = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+        cursor1 = datetime.datetime(2026, 1, 1, 0, 10, tzinfo=datetime.UTC)
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+
+        class FakeGitHub:
+            async def viewer_login(self) -> str:
+                return "Reviewer"
+
+            async def baseline(
+                self, target: ghark.models.PullRequestRef
+            ) -> ghark.models.Baseline:
+                return ghark.models.Baseline(_snapshot(), "c0", cursor0)
+
+        state = ghark.session.SessionState()
+        server = ghark.server.create_server(
+            state=state,
+            github=FakeGitHub(),  # type: ignore[arg-type]
+            channel=ghark.channel.ClaudeChannel(),
+            settings=ghark.config.Settings(
+                github_token="test-token", poll_interval=3600, discover=False
+            ),
+            claude_session="s-tools",
+            state_dir=self.state_dir,
+        )
+        options = server.create_initialization_options(
+            experimental_capabilities={"claude/channel": {}}
+        )
+        client_to_server_send, server_read = anyio.create_memory_object_stream[
+            SessionMessage | Exception
+        ](8)
+        server_write, server_to_client_read = anyio.create_memory_object_stream[
+            SessionMessage
+        ](8)
+
+        req_id = 0
+
+        async def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            nonlocal req_id
+            req_id += 1
+            await client_to_server_send.send(
+                SessionMessage(
+                    JSONRPCMessage(
+                        JSONRPCRequest(
+                            jsonrpc="2.0",
+                            id=req_id,
+                            method="tools/call",
+                            params={"name": name, "arguments": arguments},
+                        )
+                    )
+                )
+            )
+            response = (await server_to_client_read.receive()).message.root
+            return response.result["structuredContent"]
+
+        async with (
+            client_to_server_send,
+            server_read,
+            server_write,
+            server_to_client_read,
+            anyio.create_task_group() as tasks,
+        ):
+            tasks.start_soon(server.run, server_read, server_write, options)
+            req_id += 1
+            await client_to_server_send.send(
+                SessionMessage(
+                    JSONRPCMessage(
+                        JSONRPCRequest(
+                            jsonrpc="2.0",
+                            id=req_id,
+                            method="initialize",
+                            params={
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {},
+                                "clientInfo": {"name": "test", "version": "0"},
+                            },
+                        )
+                    )
+                )
+            )
+            await server_to_client_read.receive()
+            await client_to_server_send.send(
+                SessionMessage(
+                    JSONRPCMessage(
+                        JSONRPCNotification(
+                            jsonrpc="2.0", method="notifications/initialized"
+                        )
+                    )
+                )
+            )
+
+            # subscribe persists the new watch and reviewers.
+            sub = await call_tool("subscribe", {"pr": "owner/repo#12"})
+            self.assertEqual(sub["status"], "subscribed")
+            loaded = ghark.store.load_session(self.state_dir, "s-tools")
+            assert loaded is not None
+            self.assertEqual([w.pr for w in loaded.watches], [pr])
+            self.assertEqual(loaded.watches[0].timeline_cursor, "c0")
+            self.assertEqual(loaded.reviewers, frozenset({"reviewer"}))
+
+            # Poll advances live cursor without touching disk until pending_events.
+            watch = state.watch(pr)
+            assert watch is not None
+            state.record_poll(
+                watch,
+                ghark.models.PollResult(
+                    snapshot=_snapshot(),
+                    timeline_cursor="c1",
+                    review_cursor=cursor1,
+                    timeline_entries=(
+                        ghark.models.TimelineEntry(
+                            ghark.models.ActivityKind.COMMENT,
+                            actor="reviewer",
+                            body="Fix it.",
+                        ),
+                    ),
+                    review_comments=(),
+                ),
+            )
+            before_drain = ghark.store.load_session(self.state_dir, "s-tools")
+            assert before_drain is not None
+            self.assertEqual(before_drain.watches[0].timeline_cursor, "c0")
+
+            # pending_events drains and commits the advanced cursor to disk.
+            with unittest.mock.patch("ghark.server.clear_flag"):
+                drained = await call_tool("pending_events", {})
+            self.assertEqual(len(drained["events"]), 1)
+            after_drain = ghark.store.load_session(self.state_dir, "s-tools")
+            assert after_drain is not None
+            self.assertEqual(after_drain.watches[0].timeline_cursor, "c1")
+
+            # OSError during save logs an error without crashing the tool call.
+            with (
+                unittest.mock.patch(
+                    "ghark.server.save_session", side_effect=OSError("disk full")
+                ),
+                self.assertLogs("ghark", "ERROR") as logs,
+            ):
+                unsub = await call_tool("unsubscribe", {"pr": "owner/repo#12"})
+            self.assertEqual(unsub["status"], "unsubscribed")
+            self.assertIn("s-tools", logs.output[0])
+
+            # Normal unsubscribe/pending_events persists the empty watch list.
+            with unittest.mock.patch("ghark.server.clear_flag"):
+                await call_tool("pending_events", {})
+            after_unsub = ghark.store.load_session(self.state_dir, "s-tools")
+            assert after_unsub is not None
+            self.assertEqual(after_unsub.watches, ())
+
+            await client_to_server_send.aclose()
+
+    def test_wake_lease_reports_ownership(self) -> None:
+        with unittest.mock.patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(self.state_dir)}
+        ):
+            with ghark.server._wake_lease(None) as held:
+                self.assertFalse(held)
+            with (
+                unittest.mock.patch.object(ghark.wake, "LEASE_WAIT", 0),
+                ghark.server._wake_lease("s-lease") as first_held,
+            ):
+                self.assertTrue(first_held)
+                with self.assertLogs("ghark", "WARNING"):
+                    with ghark.server._wake_lease("s-lease") as second_held:
+                        self.assertFalse(second_held)
 
 
 class MCPServerTests(unittest.IsolatedAsyncioTestCase):

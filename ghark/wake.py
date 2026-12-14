@@ -218,14 +218,14 @@ def hook_timeout(argv: Sequence[str]) -> float:
 
 
 @contextlib.contextmanager
-def server_lease(session: str, ancestors: Sequence[int] = ()) -> Iterator[None]:
+def server_lease(session: str, ancestors: Sequence[int] = ()) -> Iterator[bool]:
     """Hold this session's lease while serving, after lowering a stale flag.
 
     The flag is lowered before the lease is taken, so a waiter never trusts a
     flag left by an earlier server. An earlier server that is still exiting
     gets ``LEASE_WAIT`` seconds to let go; past that the server runs without
     the lease, and waiters treat it as absent without touching the live
-    server's flag.
+    server's flag. Yields whether this server won the lease.
 
     :param ancestors: The server's ancestor process IDs, written into the lease
         so a waiter whose session ID has changed can still find it.
@@ -243,7 +243,7 @@ def server_lease(session: str, ancestors: Sequence[int] = ()) -> Iterator[None]:
         else:
             logger.warning("Another ghark server holds session %s.", session)
         try:
-            yield
+            yield lock is not None
         finally:
             if lock is not None:
                 clear_flag(session)
@@ -303,13 +303,20 @@ def sweep_state(now: float) -> None:
     """Delete state files abandoned by sessions that ended long ago.
 
     A file is abandoned when it is older than ``ABANDONED_AGE`` and, if it is a
-    lock, unlocked. Files from the Monitor design, ``<pid>.wake``, go the same
-    way.
+    lock, unlocked. Persisted ``<session>.state.json`` files, staging ``.tmp``
+    files, and legacy ``<pid>.wake`` files go the same way.
 
     :param now: ``time.time()`` value to measure age from.
     """
-    for path in ghark_state_dir().glob("*.*"):
-        if path.suffix not in {".alive", ".waiter", ".pending", ".tmp", ".wake"}:
+    try:
+        entries = list(ghark_state_dir().iterdir())
+    except OSError:
+        return
+    for path in entries:
+        if not (
+            path.suffix in {".alive", ".waiter", ".pending", ".tmp", ".wake"}
+            or path.name.endswith(".state.json")
+        ):
             continue
         with contextlib.suppress(OSError):
             if now - path.stat().st_mtime < ABANDONED_AGE:

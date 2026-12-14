@@ -29,6 +29,9 @@ class SessionState:
     #: Lowercase logins whose review activity Claude addresses unprompted.
     reviewers: frozenset[str] = frozenset()
     _watches: dict[PullRequestRef, WatchState] = dataclasses.field(default_factory=dict)
+    _committed: dict[PullRequestRef, WatchState] = dataclasses.field(
+        init=False, repr=False
+    )
     _pending: collections.deque[ActivityEvent] = dataclasses.field(
         init=False, repr=False
     )
@@ -37,22 +40,56 @@ class SessionState:
     def __post_init__(self) -> None:
         if self.max_pending < 1:
             raise ValueError("max_pending must be at least 1.")
+        self._committed = dict(self._watches)
         self._pending = collections.deque(maxlen=self.max_pending)
 
     def subscribe(self, pr: PullRequestRef, baseline: Baseline) -> bool:
         if pr in self._watches:
             return False
-        self._watches[pr] = baseline.watch(pr)
+        watch = baseline.watch(pr)
+        self._watches[pr] = watch
+        self._committed[pr] = watch
         return True
 
     def unsubscribe(self, pr: PullRequestRef) -> bool:
-        return self._watches.pop(pr, None) is not None
+        if self._watches.pop(pr, None) is None:
+            return False
+        self._committed.pop(pr, None)
+        return True
+
+    def restore(
+        self,
+        watches: Iterable[WatchState],
+        reviewers: frozenset[str] = frozenset(),
+    ) -> int:
+        """Restore persisted watches and fallback reviewers into this session."""
+        restored = 0
+        for watch in watches:
+            if watch.pr in self._watches:
+                continue
+            self._watches[watch.pr] = watch
+            self._committed[watch.pr] = watch
+            restored += 1
+        self.set_default_reviewers(reviewers)
+        return restored
+
+    def set_default_reviewers(self, reviewers: frozenset[str]) -> None:
+        """Set default reviewers when none have been configured yet."""
+        if not self.reviewers and reviewers:
+            normalized = frozenset(
+                reviewer.strip().lower() for reviewer in reviewers if reviewer.strip()
+            )
+            if normalized:
+                self.reviewers = normalized
 
     def watch(self, pr: PullRequestRef) -> WatchState | None:
         return self._watches.get(pr)
 
     def subscriptions(self) -> tuple[WatchState, ...]:
         return tuple(sorted(self._watches.values(), key=lambda watch: str(watch.pr)))
+
+    def committed_watches(self) -> tuple[WatchState, ...]:
+        return tuple(sorted(self._committed.values(), key=lambda watch: str(watch.pr)))
 
     def record_poll(
         self, previous: WatchState, result: PollResult
@@ -90,6 +127,7 @@ class SessionState:
         events = tuple(self._pending)
         self._pending.clear()
         dropped, self._dropped = self._dropped, 0
+        self._committed = dict(self._watches)
         return PendingBatch(events, dropped)
 
     def _enqueue(self, events: tuple[ActivityEvent, ...]) -> None:

@@ -24,9 +24,11 @@ from .discovery import owned_pull_requests
 from .github import GitHubClient, GitHubError
 from .models import PullRequestRef
 from .session import SessionState
+from .store import load_session, save_session
 from .wake import (
     claude_session_id,
     clear_flag,
+    ghark_state_dir,
     server_ancestors,
     server_lease,
     sweep_state,
@@ -125,7 +127,21 @@ def create_server(
     channel: ClaudeChannel,
     settings: Settings,
     claude_session: str | None,
+    state_dir: pathlib.Path | None = None,
 ) -> Server:
+    restored = False
+    if claude_session is not None and state_dir is not None:
+        saved = load_session(state_dir, claude_session)
+        if saved is not None:
+            count = state.restore(saved.watches, saved.reviewers)
+            restored = True
+            logger.info(
+                "Restored %d watch(es) for session %s from %s",
+                count,
+                claude_session,
+                state_dir,
+            )
+
     poller = PullRequestPoller(
         github=github,
         state=state,
@@ -139,8 +155,14 @@ def create_server(
 
     async def discover() -> None:
         try:
-            if settings.discover:
-                await _discover(settings.project_dir, state, github)
+            if settings.discover and not restored:
+                await _discover(
+                    settings.project_dir,
+                    state,
+                    github,
+                    claude_session=claude_session,
+                    state_dir=state_dir,
+                )
         finally:
             discovered.set()
 
@@ -178,35 +200,64 @@ def create_server(
         try:
             match ToolName(name):
                 case ToolName.SUBSCRIBE:
-                    return await _subscribe(arguments["pr"], state, github)
+                    return await _subscribe(
+                        arguments["pr"],
+                        state,
+                        github,
+                        claude_session=claude_session,
+                        state_dir=state_dir,
+                    )
                 case ToolName.UNSUBSCRIBE:
-                    return _unsubscribe(arguments["pr"], state)
+                    return _unsubscribe(
+                        arguments["pr"],
+                        state,
+                        claude_session=claude_session,
+                        state_dir=state_dir,
+                    )
                 case ToolName.SUBSCRIPTIONS:
                     with anyio.move_on_after(DISCOVERY_WAIT_SECONDS):
                         await discovered.wait()
                     return _subscriptions(state)
                 case ToolName.PENDING_EVENTS:
-                    return _pending_events(state, claude_session)
+                    return _pending_events(state, claude_session, state_dir=state_dir)
         except (ValueError, GitHubError) as exc:
             return _tool_error(str(exc))
 
     return server
 
 
+def _persist_state(
+    state: SessionState,
+    claude_session: str | None,
+    state_dir: pathlib.Path | None,
+) -> None:
+    if claude_session is None or state_dir is None:
+        return
+    try:
+        save_session(
+            state_dir, claude_session, state.committed_watches(), state.reviewers
+        )
+    except OSError:
+        logger.exception("Could not save session state for %s", claude_session)
+
+
 async def _subscribe(
     pr_input: str,
     state: SessionState,
     github: GitHubClient,
+    claude_session: str | None = None,
+    state_dir: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     pr = PullRequestRef.from_input(pr_input)
     if state.watch(pr) is not None:
         return {"status": "already_subscribed", "pr": str(pr)}
 
     if not state.reviewers:
-        state.reviewers = frozenset({(await github.viewer_login()).lower()})
+        state.set_default_reviewers(frozenset({(await github.viewer_login()).lower()}))
     baseline = await github.baseline(pr)
     if not state.subscribe(pr, baseline):
         return {"status": "already_subscribed", "pr": str(pr)}
+    _persist_state(state, claude_session, state_dir)
     return {
         "status": "subscribed",
         "pr": str(pr),
@@ -217,9 +268,16 @@ async def _subscribe(
     }
 
 
-def _unsubscribe(pr_input: str, state: SessionState) -> dict[str, str]:
+def _unsubscribe(
+    pr_input: str,
+    state: SessionState,
+    claude_session: str | None = None,
+    state_dir: pathlib.Path | None = None,
+) -> dict[str, str]:
     pr = PullRequestRef.from_input(pr_input)
     removed = state.unsubscribe(pr)
+    if removed:
+        _persist_state(state, claude_session, state_dir)
     return {
         "status": "unsubscribed" if removed else "not_subscribed",
         "pr": str(pr),
@@ -234,6 +292,8 @@ async def _discover(
     project_dir: pathlib.Path,
     state: SessionState,
     github: GitHubClient,
+    claude_session: str | None = None,
+    state_dir: pathlib.Path | None = None,
 ) -> None:
     """Subscribe to the open PRs this session most plausibly owns.
 
@@ -247,7 +307,13 @@ async def _discover(
         return
     for pr in prs:
         try:
-            await _subscribe(str(pr), state, github)
+            await _subscribe(
+                str(pr),
+                state,
+                github,
+                claude_session=claude_session,
+                state_dir=state_dir,
+            )
         except GitHubError as exc:
             if exc.rate_limited:
                 logger.warning(
@@ -261,9 +327,14 @@ async def _discover(
     logger.info("Discovery in %s found %d PR(s): %s", project_dir, len(prs), subscribed)
 
 
-def _pending_events(state: SessionState, claude_session: str | None) -> dict[str, Any]:
-    """Drain the queue and lower the wake flag in the same event-loop step."""
+def _pending_events(
+    state: SessionState,
+    claude_session: str | None,
+    state_dir: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Drain the queue, commit checkpoints, and lower the wake flag."""
     batch = state.flush_pending()
+    _persist_state(state, claude_session, state_dir)
     if claude_session is not None:
         try:
             clear_flag(claude_session)
@@ -287,12 +358,20 @@ async def serve() -> None:
     )
     channel = ClaudeChannel()
     claude_session = claude_session_id()
-    server = create_server(state, github, channel, settings, claude_session)
-    options = server.create_initialization_options(
-        experimental_capabilities={"claude/channel": {}}
-    )
     try:
-        with _wake_lease(claude_session):
+        with _wake_lease(claude_session) as lease_held:
+            state_dir = ghark_state_dir() if lease_held else None
+            server = create_server(
+                state,
+                github,
+                channel,
+                settings,
+                claude_session,
+                state_dir=state_dir,
+            )
+            options = server.create_initialization_options(
+                experimental_capabilities={"claude/channel": {}}
+            )
             async with stdio_server() as (read_stream, write_stream):
                 await server.run(read_stream, write_stream, options)
         logger.info("Client closed the connection; shutting down.")
@@ -301,22 +380,24 @@ async def serve() -> None:
 
 
 @contextlib.contextmanager
-def _wake_lease(claude_session: str | None) -> Iterator[None]:
+def _wake_lease(claude_session: str | None) -> Iterator[bool]:
     """Hold the session's wake lease while serving; best effort.
 
-    Outside Claude Code, or when the state directory is unusable, the server
-    serves without waking anyone.
+    Yields whether this server holds the lease. Outside Claude Code, when the
+    state directory is unusable, or when another server holds the session,
+    yields ``False`` so this server serves without waking or overwriting state.
     """
     if claude_session is None:
-        yield
+        yield False
         return
     with contextlib.ExitStack() as stack:
+        held = False
         try:
             sweep_state(time.time())
-            stack.enter_context(server_lease(claude_session, server_ancestors()))
+            held = stack.enter_context(server_lease(claude_session, server_ancestors()))
         except OSError:
             logger.exception("Serving session %s without waking it", claude_session)
-        yield
+        yield held
 
 
 def main() -> None:
