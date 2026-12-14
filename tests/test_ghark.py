@@ -3920,6 +3920,23 @@ class DiscoveryConfigTests(unittest.TestCase):
             del os.environ["PWD"]
             self.assertEqual(ghark.config.ghark_project_dir(), pathlib.Path.cwd())
 
+    def test_working_dir_reads_pwd_or_none(self) -> None:
+        with unittest.mock.patch.dict(
+            os.environ, {"GH_TOKEN": "tok", "PWD": "/worktree"}
+        ):
+            self.assertEqual(
+                ghark.config.ghark_working_dir(), pathlib.Path("/worktree")
+            )
+            self.assertEqual(
+                ghark.config.settings_from_env().working_dir,
+                pathlib.Path("/worktree"),
+            )
+            os.environ["PWD"] = ""
+            self.assertIsNone(ghark.config.ghark_working_dir())
+            del os.environ["PWD"]
+            self.assertIsNone(ghark.config.ghark_working_dir())
+            self.assertIsNone(ghark.config.settings_from_env().working_dir)
+
     def test_github_repository_from_remote_urls(self) -> None:
         repository = ghark.discovery.github_repository
         self.assertEqual(repository("git@github.com:Owner/repo.git"), "owner/repo")
@@ -3959,6 +3976,118 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         owned = await ghark.discovery.owned_pull_requests(self.repo, github)
 
         self.assertEqual([str(pr) for pr in owned], ["owner/repo#1", "upstream/repo#4"])
+
+    async def test_linked_worktree_working_dir_overrides_project_branch(self) -> None:
+        worktree = self.repo / ".claude" / "worktrees" / "wt-b"
+        _git(self.repo, "worktree", "add", "--quiet", str(worktree), "feature-b")
+        subdir = worktree / "nested"
+        subdir.mkdir()
+
+        sibling_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(sibling_tmp.cleanup)
+        sibling = pathlib.Path(sibling_tmp.name) / "sibling-wt"
+        _git(
+            self.repo,
+            "worktree",
+            "add",
+            "--quiet",
+            str(sibling),
+            "-b",
+            "feature-c",
+        )
+
+        github = await _mock_client(
+            _discovery_responder([*self.AUTHORED, ("owner", "repo", 6, "feature-c")])
+        )
+        self.addAsyncCleanup(github.close)
+
+        self.assertEqual(
+            await ghark.discovery.resolve_checkout_dir(self.repo, worktree),
+            worktree,
+        )
+        self.assertEqual(
+            await ghark.discovery.resolve_checkout_dir(self.repo, subdir),
+            subdir,
+        )
+        self.assertEqual(
+            await ghark.discovery.resolve_checkout_dir(self.repo, sibling),
+            sibling,
+        )
+
+        owned = await ghark.discovery.owned_pull_requests(
+            self.repo, github, working_dir=worktree
+        )
+        self.assertEqual([str(pr) for pr in owned], ["owner/repo#5"])
+
+        owned_subdir = await ghark.discovery.owned_pull_requests(
+            self.repo, github, working_dir=subdir
+        )
+        self.assertEqual([str(pr) for pr in owned_subdir], ["owner/repo#5"])
+
+        owned_sibling = await ghark.discovery.owned_pull_requests(
+            self.repo, github, working_dir=sibling
+        )
+        self.assertEqual([str(pr) for pr in owned_sibling], ["owner/repo#6"])
+
+        state = ghark.session.SessionState()
+        with self.assertLogs("ghark", "INFO") as logs:
+            await ghark.server._discover(self.repo, state, github, working_dir=worktree)
+        self.assertEqual(
+            [str(watch.pr) for watch in state.subscriptions()],
+            ["owner/repo#5"],
+        )
+        self.assertTrue(
+            any(str(worktree) in line for line in logs.output),
+            logs.output,
+        )
+
+    async def test_unrelated_git_repo_working_dir_does_not_hijack_discovery(
+        self,
+    ) -> None:
+        other_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(other_tmp.cleanup)
+        other_repo = pathlib.Path(other_tmp.name)
+        _git(other_repo, "init", "--quiet", "--initial-branch=feature-b")
+        _git(other_repo, "commit", "--quiet", "--allow-empty", "-m", "other")
+        _git(other_repo, "remote", "add", "origin", "git@github.com:owner/repo.git")
+
+        github = await _mock_client(_discovery_responder(self.AUTHORED))
+        self.addAsyncCleanup(github.close)
+
+        resolved = await ghark.discovery.resolve_checkout_dir(self.repo, other_repo)
+        self.assertEqual(resolved, self.repo)
+
+        owned = await ghark.discovery.owned_pull_requests(
+            self.repo, github, working_dir=other_repo
+        )
+        self.assertEqual([str(pr) for pr in owned], ["owner/repo#1", "upstream/repo#4"])
+
+    async def test_non_git_and_missing_working_dir_fall_back_to_project_dir(
+        self,
+    ) -> None:
+        plain_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(plain_tmp.cleanup)
+        non_git = pathlib.Path(plain_tmp.name)
+        missing = non_git / "does-not-exist"
+        regular_file = non_git / "note.txt"
+        regular_file.write_text("hello")
+
+        github = await _mock_client(_discovery_responder(self.AUTHORED))
+        self.addAsyncCleanup(github.close)
+
+        for candidate in (None, non_git, missing, regular_file):
+            with self.subTest(working_dir=candidate):
+                self.assertEqual(
+                    await ghark.discovery.resolve_checkout_dir(self.repo, candidate),
+                    self.repo,
+                )
+                owned = await ghark.discovery.owned_pull_requests(
+                    self.repo, github, working_dir=candidate
+                )
+                self.assertEqual(
+                    [str(pr) for pr in owned],
+                    ["owner/repo#1", "upstream/repo#4"],
+                )
 
     async def test_discover_subscribes_with_baseline(self) -> None:
         requests: list[str] = []

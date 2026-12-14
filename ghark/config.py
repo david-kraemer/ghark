@@ -16,6 +16,7 @@ __all__ = [
     "ghark_poll_seconds",
     "ghark_project_dir",
     "ghark_reviewers",
+    "ghark_working_dir",
     "settings_from_env",
 ]
 
@@ -29,6 +30,7 @@ class Settings:
     reviewers: frozenset[str] = frozenset()
     discover: bool = True
     project_dir: pathlib.Path = pathlib.Path()
+    working_dir: pathlib.Path | None = None
 
 
 def settings_from_env() -> Settings:
@@ -39,6 +41,7 @@ def settings_from_env() -> Settings:
         reviewers=ghark_reviewers(),
         discover=ghark_discover(),
         project_dir=ghark_project_dir(),
+        working_dir=ghark_working_dir(),
     )
 
 
@@ -76,6 +79,12 @@ def ghark_project_dir() -> pathlib.Path:
     """
     path = os.environ.get("CLAUDE_PROJECT_DIR") or os.environ.get("PWD")
     return pathlib.Path(path) if path else pathlib.Path.cwd()
+
+
+def ghark_working_dir() -> pathlib.Path | None:
+    """The inherited ``PWD`` directory, if set, for worktree discovery."""
+    path = os.environ.get("PWD")
+    return pathlib.Path(path) if path else None
 
 
 def ghark_log_file() -> pathlib.Path:

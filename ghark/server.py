@@ -20,7 +20,7 @@ from mcp.types import CallToolResult, TextContent, Tool
 
 from .channel import ClaudeChannel
 from .config import Settings, ghark_log_file, settings_from_env
-from .discovery import owned_pull_requests
+from .discovery import owned_pull_requests, resolve_checkout_dir
 from .github import GitHubClient, GitHubError
 from .models import PullRequestRef
 from .session import SessionState
@@ -160,6 +160,7 @@ def create_server(
                     settings.project_dir,
                     state,
                     github,
+                    working_dir=settings.working_dir,
                     claude_session=claude_session,
                     state_dir=state_dir,
                 )
@@ -292,6 +293,8 @@ async def _discover(
     project_dir: pathlib.Path,
     state: SessionState,
     github: GitHubClient,
+    *,
+    working_dir: pathlib.Path | None = None,
     claude_session: str | None = None,
     state_dir: pathlib.Path | None = None,
 ) -> None:
@@ -300,10 +303,12 @@ async def _discover(
     Best effort: every failure is logged, none is raised, so the server keeps
     serving whatever was found.
     """
+    checkout_dir = project_dir
     try:
-        prs = await owned_pull_requests(project_dir, github)
+        checkout_dir = await resolve_checkout_dir(project_dir, working_dir)
+        prs = await owned_pull_requests(checkout_dir, github)
     except Exception as exc:
-        logger.warning("Discovery skipped in %s: %s", project_dir, exc)
+        logger.warning("Discovery skipped in %s: %s", checkout_dir, exc)
         return
     for pr in prs:
         try:
@@ -324,7 +329,9 @@ async def _discover(
         except Exception:
             logger.exception("Discovery could not subscribe to %s", pr)
     subscribed = ", ".join(str(watch.pr) for watch in state.subscriptions())
-    logger.info("Discovery in %s found %d PR(s): %s", project_dir, len(prs), subscribed)
+    logger.info(
+        "Discovery in %s found %d PR(s): %s", checkout_dir, len(prs), subscribed
+    )
 
 
 def _pending_events(

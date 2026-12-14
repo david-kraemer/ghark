@@ -37,6 +37,7 @@ __all__ = [
     "GitHubError",
     "git",
     "git_branch",
+    "git_common_dir",
     "git_remote_urls",
     "github_token",
 ]
@@ -548,6 +549,15 @@ async def git_remote_urls(directory: pathlib.Path) -> tuple[str, ...]:
 async def git_branch(directory: pathlib.Path) -> str:
     """The checked-out branch; empty when HEAD is detached."""
     return (await git(directory, "branch", "--show-current")).strip()
+
+
+async def git_common_dir(directory: pathlib.Path) -> pathlib.Path:
+    """The shared ``.git`` directory of a checkout or linked worktree."""
+    output = (await git(directory, "rev-parse", "--git-common-dir")).strip()
+    if not output:
+        raise RuntimeError(f"git rev-parse returned empty common dir in {directory}")
+    raw = pathlib.Path(output)
+    return (raw if raw.is_absolute() else directory / raw).resolve()
 
 
 _GH_TIMEOUT_SECONDS = 10
