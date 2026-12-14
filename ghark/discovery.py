@@ -118,7 +118,7 @@ async def owned_pull_requests(
         return ()
     authored = await github.viewer_pull_requests()
     owned = {pr.pr for pr in authored if checkout.owns(pr)}
-    return tuple(sorted(owned, key=str))
+    return tuple(sorted(owned, key=lambda pr: pr.sort_key))
 
 
 async def local_checkout(directory: pathlib.Path) -> LocalCheckout:

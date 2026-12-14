@@ -7,7 +7,7 @@ import logging
 import os
 import pathlib
 import tempfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from typing import Annotated, Any, Self
 
 from pydantic import (
@@ -31,6 +31,7 @@ from .models import (
     PullRequestSnapshot,
     PullRequestStatus,
     WatchState,
+    normalize_reviewers,
     validate_session_id,
 )
 
@@ -182,14 +183,6 @@ class _SavedSessionSchema(_Schema):
     watches: list[_WatchSchema]
 
 
-def _normalize_reviewers(values: Iterable[Any]) -> frozenset[str]:
-    return frozenset(
-        value.strip().lower()
-        for value in values
-        if isinstance(value, str) and value.strip()
-    )
-
-
 def _format_validation_error(exc: ValidationError) -> str:
     parts: list[str] = []
     for err in exc.errors(include_url=False, include_input=False):
@@ -197,10 +190,6 @@ def _format_validation_error(exc: ValidationError) -> str:
         msg = err["msg"]
         parts.append(f"{loc}: {msg}" if loc else msg)
     return "; ".join(parts)
-
-
-def _watch_sort_key(watch: WatchState) -> tuple[str, str, int]:
-    return (watch.pr.owner.lower(), watch.pr.repo.lower(), watch.pr.number)
 
 
 def _read_envelope(path: pathlib.Path, session: str) -> _SessionEnvelope | None:
@@ -228,7 +217,7 @@ def _read_envelope(path: pathlib.Path, session: str) -> _SessionEnvelope | None:
 
 def _load_reviewers(raw: Any, path: pathlib.Path, session: str) -> frozenset[str]:
     if isinstance(raw, list):
-        return _normalize_reviewers(raw)
+        return normalize_reviewers(value for value in raw if isinstance(value, str))
     logger.warning("Ignoring malformed reviewers in %s for session %s.", path, session)
     return frozenset()
 
@@ -306,10 +295,12 @@ def save_session(
         unique_watches.setdefault(watch.pr, watch)
     payload = _SavedSessionSchema(
         version=STATE_VERSION,
-        reviewers=sorted(_normalize_reviewers(reviewers)),
+        reviewers=sorted(normalize_reviewers(reviewers)),
         watches=[
             _WatchSchema.from_watch(watch)
-            for watch in sorted(unique_watches.values(), key=_watch_sort_key)
+            for watch in sorted(
+                unique_watches.values(), key=lambda watch: watch.pr.sort_key
+            )
         ],
     )
     _write_atomic(path, payload.model_dump_json(indent=2) + "\n")

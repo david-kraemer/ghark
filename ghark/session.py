@@ -12,6 +12,7 @@ from .models import (
     PollResult,
     PullRequestRef,
     WatchState,
+    normalize_reviewers,
 )
 
 __all__ = ["SessionState"]
@@ -40,9 +41,7 @@ class SessionState:
     def __post_init__(self) -> None:
         if self.max_pending < 1:
             raise ValueError("max_pending must be at least 1.")
-        self.reviewers = frozenset(
-            reviewer.strip().lower() for reviewer in self.reviewers if reviewer.strip()
-        )
+        self.reviewers = normalize_reviewers(self.reviewers)
         self._committed = dict(self._watches)
         self._pending = collections.deque(maxlen=self.max_pending)
 
@@ -78,21 +77,25 @@ class SessionState:
 
     def set_default_reviewers(self, reviewers: frozenset[str]) -> None:
         """Set default reviewers when none have been configured yet."""
-        if not self.reviewers and reviewers:
-            normalized = frozenset(
-                reviewer.strip().lower() for reviewer in reviewers if reviewer.strip()
-            )
-            if normalized:
-                self.reviewers = normalized
+        if (
+            not self.reviewers
+            and reviewers
+            and (normalized := normalize_reviewers(reviewers))
+        ):
+            self.reviewers = normalized
 
     def watch(self, pr: PullRequestRef) -> WatchState | None:
         return self._watches.get(pr)
 
     def subscriptions(self) -> tuple[WatchState, ...]:
-        return tuple(sorted(self._watches.values(), key=lambda watch: str(watch.pr)))
+        return tuple(
+            sorted(self._watches.values(), key=lambda watch: watch.pr.sort_key)
+        )
 
     def committed_watches(self) -> tuple[WatchState, ...]:
-        return tuple(sorted(self._committed.values(), key=lambda watch: str(watch.pr)))
+        return tuple(
+            sorted(self._committed.values(), key=lambda watch: watch.pr.sort_key)
+        )
 
     def has_uncommitted_changes(self) -> bool:
         """Whether live watches differ from the last committed checkpoint."""

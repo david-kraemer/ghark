@@ -6,6 +6,7 @@ import os
 import pathlib
 
 from .github import github_token
+from .models import normalize_reviewers
 from .wake import ghark_state_dir
 
 __all__ = [
@@ -57,8 +58,7 @@ def ghark_batch_seconds(default: float = 5, minimum: float = 0) -> float:
 
 def ghark_reviewers() -> frozenset[str]:
     """Logins in ``GHARK_REVIEWERS``; empty means the token's owner."""
-    logins = os.environ.get("GHARK_REVIEWERS", "").split(",")
-    return frozenset(login.strip().lower() for login in logins if login.strip())
+    return normalize_reviewers(os.environ.get("GHARK_REVIEWERS", "").split(","))
 
 
 def ghark_discover() -> bool:

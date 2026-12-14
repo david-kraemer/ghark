@@ -30,6 +30,9 @@ from .models import (
     Baseline,
     CheckFailure,
     CheckState,
+    CommentDetail,
+    CommitDetail,
+    LifecycleDetail,
     Mergeability,
     MergeState,
     PollResult,
@@ -37,7 +40,9 @@ from .models import (
     PullRequestSnapshot,
     PullRequestStatus,
     ReviewComment,
-    TimelineEntry,
+    ReviewDetail,
+    ReviewState,
+    TimelineDetail,
     WatchState,
 )
 
@@ -860,7 +865,7 @@ def _snapshot(record: dict[str, Any]) -> PullRequestSnapshot:
 
 def _timeline_entries(
     nodes: list[Any], *, pr: PullRequestRef | None = None
-) -> tuple[TimelineEntry, ...]:
+) -> tuple[TimelineDetail, ...]:
     """Project timeline nodes, skipping any this version cannot read.
 
     A node that cannot be read is logged and skipped rather than failing the
@@ -870,7 +875,7 @@ def _timeline_entries(
     review by its submission time, so the submitted review appears again after
     the cursor.
     """
-    entries: list[TimelineEntry] = []
+    entries: list[TimelineDetail] = []
     suffix = f" for {pr}" if pr is not None else ""
     for node in nodes:
         if not isinstance(node, dict):
@@ -878,7 +883,7 @@ def _timeline_entries(
                 "Skipped unreadable GitHub timeline item%s: %r", suffix, node
             )
             continue
-        if node.get("state") == "PENDING":
+        if node.get("state") == ReviewState.PENDING:
             continue  # The viewer's unsubmitted draft review.
         entry = _timeline_entry(node)
         if entry is None:
@@ -890,44 +895,48 @@ def _timeline_entries(
     return tuple(entries)
 
 
-def _timeline_entry(node: dict[str, Any]) -> TimelineEntry | None:
+_LIFECYCLE_EVENTS: dict[str, ActivityKind] = {
+    "ClosedEvent": ActivityKind.CLOSED,
+    "ReopenedEvent": ActivityKind.REOPENED,
+    "MergedEvent": ActivityKind.MERGED,
+}
+
+
+def _timeline_entry(node: dict[str, Any]) -> TimelineDetail | None:
     match node.get("__typename"):
         case "PullRequestCommit":
             commit = _dict(node, "commit")
             author = _dict(commit, "author")
-            return TimelineEntry(
-                ActivityKind.COMMIT,
-                _str(commit, "messageHeadline", "New commit"),
-                _str(author, "name"),
+            return CommitDetail(
+                headline=_str(commit, "messageHeadline"),
+                actor=_str(author, "name"),
             )
         case "PullRequestReview":
             author = _dict(node, "author")
-            return TimelineEntry(
-                ActivityKind.REVIEW,
+            raw_state = _str(node, "state").strip()
+            state = (
+                _known(ReviewState, raw_state, ReviewState.UNKNOWN)
+                if raw_state
+                else ReviewState.REVIEWED
+            )
+            return ReviewDetail(
                 actor=_str(author, "login"),
+                state=state,
                 body=_str(node, "body"),
+                review_id=_parse_int(node.get("fullDatabaseId")),
                 url=_str(node, "url"),
-                review_state=_str(node, "state", "REVIEWED"),
-                database_id=_parse_int(node.get("fullDatabaseId")),
             )
         case "IssueComment":
             author = _dict(node, "author")
-            return TimelineEntry(
-                ActivityKind.COMMENT,
+            return CommentDetail(
                 actor=_str(author, "login"),
                 body=_str(node, "body"),
+                comment_id=_parse_int(node.get("fullDatabaseId")),
                 url=_str(node, "url"),
-                database_id=_parse_int(node.get("fullDatabaseId")),
             )
         case "ClosedEvent" | "ReopenedEvent" | "MergedEvent" as typename:
-            kind, verb = {
-                "ClosedEvent": (ActivityKind.CLOSED, "closed"),
-                "ReopenedEvent": (ActivityKind.REOPENED, "reopened"),
-                "MergedEvent": (ActivityKind.MERGED, "merged"),
-            }[typename]
-            return TimelineEntry(
-                kind,
-                f"Pull request {verb}",
+            return LifecycleDetail(
+                _LIFECYCLE_EVENTS[typename],
                 _str(_dict(node, "actor"), "login"),
             )
         case _:

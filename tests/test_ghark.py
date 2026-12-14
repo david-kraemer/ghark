@@ -96,21 +96,100 @@ class PullRequestReferenceTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 ghark.models.PullRequestRef.from_input(bad)
 
+    def test_sort_key_orders_case_insensitively_and_numerically(self) -> None:
+        prs = [
+            ghark.models.PullRequestRef("Owner", "repo", 10),
+            ghark.models.PullRequestRef("owner", "Repo", 2),
+            ghark.models.PullRequestRef("alpha", "repo", 100),
+            ghark.models.PullRequestRef("Owner", "alpha", 1),
+        ]
+        ordered = sorted(prs, key=lambda pr: pr.sort_key)
+        self.assertEqual(
+            [str(pr) for pr in ordered],
+            [
+                "alpha/repo#100",
+                "Owner/alpha#1",
+                "owner/Repo#2",
+                "Owner/repo#10",
+            ],
+        )
+
     def test_reject_invalid_direct_reference(self) -> None:
         with self.assertRaises(ValueError):
             ghark.models.PullRequestRef("owner", "repo", 0)
 
 
 class DomainRecordTests(unittest.TestCase):
-    def test_snapshot_changes_have_distinct_type_from_timeline(self) -> None:
-        change = ghark.models.SnapshotChange(
-            ghark.models.ActivityKind.MERGED, "Pull request merged"
+    def test_typed_details_validate_fields_and_format_at_output_edge(self) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        snapshot = _snapshot()
+
+        checks = ghark.models.ChecksDetail(
+            ghark.models.CheckState.PENDING, ghark.models.CheckState.FAILURE
+        )
+        self.assertEqual(checks.kind, ghark.models.ActivityKind.CHECKS)
+        self.assertEqual(
+            ghark.models.ActivityEvent(pr, snapshot, checks).summary,
+            "Checks: PENDING → FAILURE",
         )
 
-        self.assertEqual(
-            change.kind,
-            ghark.models.ActivityKind.MERGED,
+        mergeability = ghark.models.MergeabilityDetail(
+            ghark.models.Mergeability.CONFLICTING, ghark.models.MergeState.DIRTY
         )
+        self.assertEqual(mergeability.kind, ghark.models.ActivityKind.MERGEABILITY)
+        self.assertEqual(
+            ghark.models.ActivityEvent(pr, snapshot, mergeability).summary,
+            "Merge state: CONFLICTING, DIRTY",
+        )
+
+        lifecycle = ghark.models.LifecycleDetail(
+            ghark.models.ActivityKind.MERGED, "alice"
+        )
+        lifecycle_event = ghark.models.ActivityEvent(pr, snapshot, lifecycle)
+        self.assertEqual(lifecycle_event.kind, ghark.models.ActivityKind.MERGED)
+        self.assertEqual(lifecycle_event.actor, "alice")
+        self.assertEqual(lifecycle_event.summary, "Pull request merged")
+
+        self.assertEqual(
+            ghark.models.ActivityEvent(
+                pr, snapshot, ghark.models.CommitDetail()
+            ).summary,
+            "New commit",
+        )
+        self.assertEqual(
+            ghark.models.ActivityEvent(
+                pr, snapshot, ghark.models.CommitDetail(details_available=False)
+            ).summary,
+            "Pull request head changed; commit details unavailable",
+        )
+
+        with self.assertRaises(TypeError):
+            ghark.models.ReviewDetail(state="APPROVED")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            ghark.models.ChecksDetail(
+                "PENDING",  # type: ignore[arg-type]
+                ghark.models.CheckState.FAILURE,
+            )
+        with self.assertRaises(TypeError):
+            ghark.models.MergeabilityDetail(
+                "CONFLICTING",  # type: ignore[arg-type]
+                ghark.models.MergeState.DIRTY,
+            )
+        with self.assertRaises(ValueError):
+            ghark.models.LifecycleDetail(ghark.models.ActivityKind.COMMENT)
+        with self.assertRaises(ValueError):
+            ghark.models.ThreadCommentDetail(comment_id=0)
+        with self.assertRaises(ValueError):
+            ghark.models.ThreadCommentDetail(comment_id=True)
+        with self.assertRaises(TypeError):
+            ghark.models.ActivityEvent(pr, snapshot, "not-a-detail")  # type: ignore[arg-type]
+
+    def test_normalize_reviewers_trims_lowercases_and_deduplicates(self) -> None:
+        self.assertEqual(
+            ghark.models.normalize_reviewers([" Alice ", "BOB", "", "   ", "alice"]),
+            frozenset({"alice", "bob"}),
+        )
+        self.assertEqual(ghark.models.normalize_reviewers(()), frozenset())
 
     def test_merged_snapshot_suppresses_close_and_reports_merge(self) -> None:
         previous = _snapshot()
@@ -120,20 +199,12 @@ class DomainRecordTests(unittest.TestCase):
 
         changes = current.changes_from(
             previous,
-            (
-                ghark.models.TimelineEntry(
-                    ghark.models.ActivityKind.CLOSED, "Pull request closed"
-                ),
-            ),
+            (ghark.models.LifecycleDetail(ghark.models.ActivityKind.CLOSED),),
         )
 
         self.assertEqual(
             changes,
-            (
-                ghark.models.SnapshotChange(
-                    ghark.models.ActivityKind.MERGED, "Pull request merged"
-                ),
-            ),
+            (ghark.models.LifecycleDetail(ghark.models.ActivityKind.MERGED),),
         )
         self.assertEqual(current.changes_from(current, ()), ())
 
@@ -145,7 +216,7 @@ class DomainRecordTests(unittest.TestCase):
 
         changes = current.changes_from(
             previous,
-            (ghark.models.TimelineEntry(ghark.models.ActivityKind.MERGED, "Merged"),),
+            (ghark.models.LifecycleDetail(ghark.models.ActivityKind.MERGED),),
         )
 
         self.assertEqual(changes, ())
@@ -161,21 +232,42 @@ class DomainRecordTests(unittest.TestCase):
 
         self.assertEqual(
             changes,
-            (
-                ghark.models.SnapshotChange(
-                    ghark.models.ActivityKind.REOPENED, "Pull request reopened"
-                ),
-            ),
+            (ghark.models.LifecycleDetail(ghark.models.ActivityKind.REOPENED),),
+        )
+
+    def test_head_change_without_commit_timeline_emits_unavailable_commit_detail(
+        self,
+    ) -> None:
+        previous = _snapshot()
+        updated = dataclasses.replace(previous, head_oid="def456")
+
+        changes = updated.changes_from(previous, ())
+
+        self.assertEqual(
+            changes,
+            (ghark.models.CommitDetail(details_available=False),),
+        )
+        event = ghark.models.ActivityEvent(
+            ghark.models.PullRequestRef("owner", "repo", 12), updated, changes[0]
+        )
+        self.assertEqual(
+            event.summary, "Pull request head changed; commit details unavailable"
         )
 
     def test_channel_message_batches_events_by_pr(self) -> None:
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         events = (
             ghark.models.ActivityEvent(
-                pr, _snapshot(), ghark.models.ActivityKind.REVIEW, "approved", "alice"
+                pr,
+                _snapshot(),
+                ghark.models.ReviewDetail(
+                    actor="alice", state=ghark.models.ReviewState.APPROVED
+                ),
             ),
             ghark.models.ActivityEvent(
-                pr, _snapshot(), ghark.models.ActivityKind.COMMENT, "looks good"
+                pr,
+                _snapshot(),
+                ghark.models.CommentDetail(body="looks good"),
             ),
         )
 
@@ -183,15 +275,14 @@ class DomainRecordTests(unittest.TestCase):
 
         self.assertEqual(message.event_count, 2)
         self.assertIn(
-            "review: approved (by alice); comment: looks good", message.content
+            "review: APPROVED (by alice); comment: looks good", message.content
         )
 
     def test_event_summary_is_compact_at_the_boundary(self) -> None:
         event = ghark.models.ActivityEvent(
             ghark.models.PullRequestRef("owner", "repo", 12),
             _snapshot(),
-            ghark.models.ActivityKind.COMMENT,
-            "  " + "long " * 50 + "  ",
+            ghark.models.CommentDetail(body="  " + "long " * 50 + "  "),
         )
 
         self.assertEqual(len(event.summary), 180)
@@ -218,9 +309,9 @@ class DomainRecordTests(unittest.TestCase):
         self.assertEqual(
             conflicting.changes_from(unknown, ()),
             (
-                ghark.models.SnapshotChange(
-                    ghark.models.ActivityKind.MERGEABILITY,
-                    "Merge state: CONFLICTING, DIRTY",
+                ghark.models.MergeabilityDetail(
+                    ghark.models.Mergeability.CONFLICTING,
+                    ghark.models.MergeState.DIRTY,
                 ),
             ),
         )
@@ -380,12 +471,11 @@ class DomainRecordTests(unittest.TestCase):
         review_with_body = ghark.models.ActivityEvent.from_timeline(
             pr,
             snapshot,
-            ghark.models.TimelineEntry(
-                ghark.models.ActivityKind.REVIEW,
+            ghark.models.ReviewDetail(
                 actor="reviewer",
+                state=ghark.models.ReviewState.CHANGES_REQUESTED,
                 body="Fix the edge case.\n\nSee tests.",
                 url="https://github.com/owner/repo/pull/12#pullrequestreview-1",
-                review_state="CHANGES_REQUESTED",
             ),
         ).for_reviewers(frozenset({"reviewer"}))
         self.assertEqual(
@@ -400,18 +490,17 @@ class DomainRecordTests(unittest.TestCase):
                 "actionable": True,
                 "body": "Fix the edge case.\n\nSee tests.",
                 "comment_url": "https://github.com/owner/repo/pull/12#pullrequestreview-1",
-                "review_state": "CHANGES_REQUESTED",
+                "review_state": ghark.models.ReviewState.CHANGES_REQUESTED,
             },
         )
 
         bare_review = ghark.models.ActivityEvent.from_timeline(
             pr,
             snapshot,
-            ghark.models.TimelineEntry(
-                ghark.models.ActivityKind.REVIEW,
+            ghark.models.ReviewDetail(
                 actor="reviewer",
+                state=ghark.models.ReviewState.APPROVED,
                 url="https://github.com/owner/repo/pull/12#pullrequestreview-2",
-                review_state="APPROVED",
             ),
         ).for_reviewers(frozenset({"reviewer"}))
         bare_payload = bare_review.as_dict()
@@ -423,20 +512,21 @@ class DomainRecordTests(unittest.TestCase):
         self.assertNotIn("body", bare_payload)
         self.assertFalse(bare_payload["actionable"])
 
-        untyped_review = ghark.models.ActivityEvent(
+        default_state_review = ghark.models.ActivityEvent(
             pr,
             snapshot,
-            ghark.models.ActivityKind.REVIEW,
-            actor="alice",
-            body="Looks good",
+            ghark.models.ReviewDetail(actor="alice", body="Looks good"),
         )
-        self.assertEqual(untyped_review.body, "Looks good")
+        assert isinstance(default_state_review.detail, ghark.models.ReviewDetail)
+        self.assertEqual(default_state_review.detail.body, "Looks good")
+        self.assertEqual(
+            default_state_review.detail.state, ghark.models.ReviewState.REVIEWED
+        )
 
         comment = ghark.models.ActivityEvent.from_timeline(
             pr,
             snapshot,
-            ghark.models.TimelineEntry(
-                ghark.models.ActivityKind.COMMENT,
+            ghark.models.CommentDetail(
                 actor="reviewer",
                 body="Line 1\n\nLine 2",
                 url="https://github.com/owner/repo/pull/12#issuecomment-5",
@@ -472,13 +562,14 @@ class DomainRecordTests(unittest.TestCase):
             checks=ghark.models.CheckState.FAILURE,
         )
 
-        failed_event = ghark.models.ActivityEvent.from_change(
+        failed_event = ghark.models.ActivityEvent(
             pr,
             failing_snapshot,
-            ghark.models.SnapshotChange(
-                ghark.models.ActivityKind.CHECKS, "Checks: PENDING → FAILURE"
+            ghark.models.ChecksDetail(
+                ghark.models.CheckState.PENDING,
+                ghark.models.CheckState.FAILURE,
+                failed_checks=failures,
             ),
-            failed_checks=failures,
         )
         self.assertEqual(
             failed_event.as_dict(),
@@ -501,40 +592,35 @@ class DomainRecordTests(unittest.TestCase):
             },
         )
 
-        passing_event = ghark.models.ActivityEvent.from_change(
+        passing_event = ghark.models.ActivityEvent(
             pr,
             _snapshot(),
-            ghark.models.SnapshotChange(
-                ghark.models.ActivityKind.CHECKS, "Checks: FAILURE → SUCCESS"
+            ghark.models.ChecksDetail(
+                ghark.models.CheckState.FAILURE, ghark.models.CheckState.SUCCESS
             ),
         )
         base_keys = {"pr", "url", "title", "kind", "summary", "actor", "actionable"}
         self.assertEqual(set(passing_event.as_dict()), base_keys)
 
         # Non-CHECKS changes and non-body timeline events omit optional fields.
-        mergeability_event = ghark.models.ActivityEvent.from_change(
+        mergeability_event = ghark.models.ActivityEvent(
             pr,
             failing_snapshot,
-            ghark.models.SnapshotChange(
-                ghark.models.ActivityKind.MERGEABILITY,
-                "Merge state: CONFLICTING, DIRTY",
+            ghark.models.MergeabilityDetail(
+                ghark.models.Mergeability.CONFLICTING, ghark.models.MergeState.DIRTY
             ),
-            failed_checks=failures,
         )
         self.assertEqual(set(mergeability_event.as_dict()), base_keys)
 
-        for kind, summary in (
-            (ghark.models.ActivityKind.COMMIT, "Add feature"),
-            (ghark.models.ActivityKind.MERGED, "Pull request merged"),
-            (ghark.models.ActivityKind.CLOSED, "Pull request closed"),
+        for detail in (
+            ghark.models.CommitDetail("Add feature", "alice"),
+            ghark.models.LifecycleDetail(ghark.models.ActivityKind.MERGED, "alice"),
+            ghark.models.LifecycleDetail(ghark.models.ActivityKind.CLOSED, "alice"),
         ):
-            with self.subTest(kind=kind):
+            with self.subTest(kind=detail.kind):
                 event = ghark.models.ActivityEvent.from_timeline(
-                    pr,
-                    _snapshot(),
-                    ghark.models.TimelineEntry(kind, summary, "alice"),
+                    pr, _snapshot(), detail
                 )
-                self.assertEqual(event.body, "")
                 self.assertEqual(set(event.as_dict()), base_keys)
 
     def test_has_agent_signature(self) -> None:
@@ -581,9 +667,7 @@ class SessionStateTests(unittest.TestCase):
             timeline_cursor="next",
             review_cursor=cursor + datetime.timedelta(seconds=30),
             timeline_entries=(
-                ghark.models.TimelineEntry(
-                    ghark.models.ActivityKind.REVIEW, review_state="APPROVED"
-                ),
+                ghark.models.ReviewDetail(state=ghark.models.ReviewState.APPROVED),
             ),
             review_comments=(),
         )
@@ -595,6 +679,20 @@ class SessionStateTests(unittest.TestCase):
         self.assertEqual(pending.events, events)
         self.assertEqual(pending.dropped_events, 0)
         self.assertEqual(state.flush_pending().events, ())
+
+    def test_subscriptions_and_committed_watches_use_canonical_sort_order(self) -> None:
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        state = ghark.session.SessionState()
+        for pr in (
+            ghark.models.PullRequestRef("Owner", "repo", 10),
+            ghark.models.PullRequestRef("owner", "Repo", 2),
+            ghark.models.PullRequestRef("alpha", "repo", 1),
+        ):
+            state.subscribe(pr, ghark.models.Baseline(_snapshot(), None, cursor))
+
+        expected = ["alpha/repo#1", "owner/Repo#2", "Owner/repo#10"]
+        self.assertEqual([str(w.pr) for w in state.subscriptions()], expected)
+        self.assertEqual([str(w.pr) for w in state.committed_watches()], expected)
 
     def test_ignores_result_after_unsubscribe(self) -> None:
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
@@ -609,9 +707,7 @@ class SessionStateTests(unittest.TestCase):
             timeline_cursor=None,
             review_cursor=cursor,
             timeline_entries=(
-                ghark.models.TimelineEntry(
-                    ghark.models.ActivityKind.REVIEW, review_state="APPROVED"
-                ),
+                ghark.models.ReviewDetail(state=ghark.models.ReviewState.APPROVED),
             ),
             review_comments=(),
         )
@@ -709,11 +805,10 @@ class SessionStateTests(unittest.TestCase):
                 timeline_cursor="c1",
                 review_cursor=cursor + datetime.timedelta(seconds=10),
                 timeline_entries=(
-                    ghark.models.TimelineEntry(
-                        ghark.models.ActivityKind.REVIEW,
+                    ghark.models.ReviewDetail(
                         actor="reviewer",
-                        review_state="COMMENTED",
-                        database_id=50,
+                        state=ghark.models.ReviewState.COMMENTED,
+                        review_id=50,
                     ),
                 ),
                 review_comments=(
@@ -864,7 +959,7 @@ class SessionStateTests(unittest.TestCase):
         def poll(
             seconds: int,
             snapshot: ghark.models.PullRequestSnapshot,
-            timeline: tuple[ghark.models.TimelineEntry, ...] = (),
+            timeline: tuple[ghark.models.TimelineDetail, ...] = (),
             failed_checks: tuple[ghark.models.CheckFailure, ...] = (),
         ) -> tuple[ghark.models.ActivityEvent, ...]:
             watch = state.watch(pr)
@@ -892,12 +987,16 @@ class SessionStateTests(unittest.TestCase):
         self.assertEqual(poll(90, unknown), ())
         events = poll(120, failing_a, failed_checks=failures_a)
         self.assertEqual(
-            [(event.kind, event.summary, event.failed_checks) for event in events],
+            [(event.kind, event.summary, event.detail) for event in events],
             [
                 (
                     ghark.models.ActivityKind.CHECKS,
                     "Checks: SUCCESS → FAILURE",
-                    failures_a,
+                    ghark.models.ChecksDetail(
+                        ghark.models.CheckState.SUCCESS,
+                        ghark.models.CheckState.FAILURE,
+                        failed_checks=failures_a,
+                    ),
                 )
             ],
         )
@@ -915,11 +1014,7 @@ class SessionStateTests(unittest.TestCase):
         commit_b_events = poll(
             180,
             commit_b_unknown,
-            timeline=(
-                ghark.models.TimelineEntry(
-                    ghark.models.ActivityKind.COMMIT, "Commit B", "alice"
-                ),
-            ),
+            timeline=(ghark.models.CommitDetail("Commit B", "alice"),),
         )
         self.assertEqual(
             [event.kind for event in commit_b_events],
@@ -934,15 +1029,16 @@ class SessionStateTests(unittest.TestCase):
         )
         b_fail_events = poll(210, commit_b_failing, failed_checks=failures_b)
         self.assertEqual(
-            [
-                (event.kind, event.summary, event.failed_checks)
-                for event in b_fail_events
-            ],
+            [(event.kind, event.summary, event.detail) for event in b_fail_events],
             [
                 (
                     ghark.models.ActivityKind.CHECKS,
                     "Checks: UNKNOWN → FAILURE",
-                    failures_b,
+                    ghark.models.ChecksDetail(
+                        ghark.models.CheckState.UNKNOWN,
+                        ghark.models.CheckState.FAILURE,
+                        failed_checks=failures_b,
+                    ),
                 )
             ],
         )
@@ -952,24 +1048,25 @@ class SessionStateTests(unittest.TestCase):
         c_fail_events = poll(
             240,
             commit_c_failing,
-            timeline=(
-                ghark.models.TimelineEntry(
-                    ghark.models.ActivityKind.COMMIT, "Commit C", "alice"
-                ),
-            ),
+            timeline=(ghark.models.CommitDetail("Commit C", "alice"),),
             failed_checks=failures_c,
         )
         self.assertEqual(
+            [(event.kind, event.summary, event.detail) for event in c_fail_events],
             [
-                (event.kind, event.summary, event.failed_checks)
-                for event in c_fail_events
-            ],
-            [
-                (ghark.models.ActivityKind.COMMIT, "Commit C", ()),
+                (
+                    ghark.models.ActivityKind.COMMIT,
+                    "Commit C",
+                    ghark.models.CommitDetail("Commit C", "alice"),
+                ),
                 (
                     ghark.models.ActivityKind.CHECKS,
                     "Checks: FAILURE → FAILURE",
-                    failures_c,
+                    ghark.models.ChecksDetail(
+                        ghark.models.CheckState.FAILURE,
+                        ghark.models.CheckState.FAILURE,
+                        failed_checks=failures_c,
+                    ),
                 ),
             ],
         )
@@ -1121,13 +1218,12 @@ class GitHubProjectionTests(unittest.TestCase):
         )
         self.assertEqual(
             review,
-            ghark.models.TimelineEntry(
-                ghark.models.ActivityKind.REVIEW,
+            ghark.models.ReviewDetail(
                 actor="reviewer",
+                state=ghark.models.ReviewState.CHANGES_REQUESTED,
                 body="Please fix this.",
+                review_id=99,
                 url="https://github.com/owner/repo/pull/12#pullrequestreview-99",
-                review_state="CHANGES_REQUESTED",
-                database_id=99,
             ),
         )
         assert review is not None
@@ -1136,6 +1232,26 @@ class GitHubProjectionTests(unittest.TestCase):
         ).as_dict()
         self.assertEqual(review_payload["review_id"], 99)
         self.assertNotIn("comment_id", review_payload)
+
+        missing_state = ghark.github._timeline_entry(
+            {"__typename": "PullRequestReview", "state": "", "body": "Note"}
+        )
+        self.assertEqual(
+            missing_state,
+            ghark.models.ReviewDetail(
+                state=ghark.models.ReviewState.REVIEWED, body="Note"
+            ),
+        )
+
+        unknown_state = ghark.github._timeline_entry(
+            {"__typename": "PullRequestReview", "state": "FUTURE_STATE", "body": "Hi"}
+        )
+        self.assertEqual(
+            unknown_state,
+            ghark.models.ReviewDetail(
+                state=ghark.models.ReviewState.UNKNOWN, body="Hi"
+            ),
+        )
 
         comment = ghark.github._timeline_entry(
             {
@@ -1148,12 +1264,11 @@ class GitHubProjectionTests(unittest.TestCase):
         )
         self.assertEqual(
             comment,
-            ghark.models.TimelineEntry(
-                ghark.models.ActivityKind.COMMENT,
+            ghark.models.CommentDetail(
                 actor="reviewer",
                 body="Looks good.",
+                comment_id=55,
                 url="https://github.com/owner/repo/pull/12#issuecomment-55",
-                database_id=55,
             ),
         )
         assert comment is not None
@@ -1162,6 +1277,21 @@ class GitHubProjectionTests(unittest.TestCase):
         ).as_dict()
         self.assertEqual(comment_payload["comment_id"], 55)
         self.assertNotIn("review_id", comment_payload)
+
+        empty_commit = ghark.github._timeline_entry(
+            {"__typename": "PullRequestCommit", "commit": {"author": {"name": "Alice"}}}
+        )
+        self.assertEqual(
+            empty_commit,
+            ghark.models.CommitDetail(headline="", actor="Alice"),
+        )
+        assert empty_commit is not None
+        self.assertEqual(
+            ghark.models.ActivityEvent.from_timeline(
+                pr, snapshot, empty_commit
+            ).summary,
+            "New commit",
+        )
 
     def test_review_comment_extracts_rich_fields_and_fallbacks(self) -> None:
         long_hunk = "\n".join(f"+line {i}" for i in range(1, 30))
@@ -1193,9 +1323,12 @@ class GitHubProjectionTests(unittest.TestCase):
         event = ghark.models.ActivityEvent.from_review_comment(
             ghark.models.PullRequestRef("owner", "repo", 12), _snapshot(), comment
         )
-        self.assertEqual(event.diff_hunk, ghark.models.bound_diff_hunk(long_hunk))
-        self.assertTrue(event.diff_hunk.startswith("…\n"))
-        self.assertTrue(event.diff_hunk.endswith("+line 29"))
+        assert isinstance(event.detail, ghark.models.ThreadCommentDetail)
+        self.assertEqual(
+            event.detail.diff_hunk, ghark.models.bound_diff_hunk(long_hunk)
+        )
+        self.assertTrue(event.detail.diff_hunk.startswith("…\n"))
+        self.assertTrue(event.detail.diff_hunk.endswith("+line 29"))
 
         # Booleans and non-integers are rejected for line and in_reply_to_id.
         bad_types = dict(
@@ -1816,7 +1949,10 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             ]
             active_result = await client.observation(watch)
             self.assertEqual(len(rest_calls), 2)
-            self.assertEqual(active_result.timeline_entries[0].database_id, 101)
+            assert isinstance(
+                active_result.timeline_entries[0], ghark.models.CommentDetail
+            )
+            self.assertEqual(active_result.timeline_entries[0].comment_id, 101)
             self.assertEqual(rest_calls[1].headers.get("If-None-Match"), '"e1"')
         finally:
             await client.close()
@@ -2290,7 +2426,8 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
 
         pending = state.flush_pending()
         self.assertEqual([event.pr for event in pending.events], [pr_ok])
-        self.assertEqual(pending.events[0].body, "Please rename.")
+        assert isinstance(pending.events[0].detail, ghark.models.CommentDetail)
+        self.assertEqual(pending.events[0].detail.body, "Please rename.")
         self.assertIn("owner/repo#2", logs.output[0])
         self.assertIn("Could not resolve to a Repository", logs.output[0])
 
@@ -3301,13 +3438,17 @@ class ReviewerRequestTests(unittest.TestCase):
         signed_event = _event("COMMENT", signed, "reviewer")
         self.assertFalse(signed_event.actionable)
         self.assertFalse(signed_event.for_reviewers(self.REVIEWERS).actionable)
-        self.assertLessEqual(len(signed_event.body), ghark.models.MAX_BODY_CHARS)
-        self.assertTrue(signed_event.body.endswith("\n… [truncated]"))
+        assert isinstance(signed_event.detail, ghark.models.CommentDetail)
+        self.assertLessEqual(len(signed_event.detail.body), ghark.models.MAX_BODY_CHARS)
+        self.assertTrue(signed_event.detail.body.endswith("\n… [truncated]"))
 
         unsigned_event = _event("COMMENT", prefix, "reviewer")
         self.assertTrue(unsigned_event.actionable)
-        self.assertLessEqual(len(unsigned_event.body), ghark.models.MAX_BODY_CHARS)
-        self.assertTrue(unsigned_event.body.endswith("\n… [truncated]"))
+        assert isinstance(unsigned_event.detail, ghark.models.CommentDetail)
+        self.assertLessEqual(
+            len(unsigned_event.detail.body), ghark.models.MAX_BODY_CHARS
+        )
+        self.assertTrue(unsigned_event.detail.body.endswith("\n… [truncated]"))
 
         # Review bodies near MAX_BODY_CHARS are not truncated by review_state prefix.
         near_limit = "x" * 7_990
@@ -3315,7 +3456,8 @@ class ReviewerRequestTests(unittest.TestCase):
             "REVIEW", near_limit, "reviewer", review_state="CHANGES_REQUESTED"
         )
         self.assertTrue(review_event.actionable)
-        self.assertEqual(review_event.body, near_limit)
+        assert isinstance(review_event.detail, ghark.models.ReviewDetail)
+        self.assertEqual(review_event.detail.body, near_limit)
         self.assertEqual(review_event.as_dict()["body"], near_limit)
 
     def test_reviewer_quoting_signed_comment_is_still_actionable(self) -> None:
@@ -3365,7 +3507,7 @@ class ReviewerRequestTests(unittest.TestCase):
         )
 
     def test_status_change_is_not_actionable(self) -> None:
-        self.assertFalse(_event("CHECKS", text="Checks: SUCCESS → FAILURE").actionable)
+        self.assertFalse(_event("CHECKS").actionable)
 
     def test_pending_review_is_not_reported(self) -> None:
         entries = ghark.github._timeline_entries(
@@ -3378,10 +3520,9 @@ class ReviewerRequestTests(unittest.TestCase):
         self.assertEqual(
             entries,
             (
-                ghark.models.TimelineEntry(
-                    ghark.models.ActivityKind.REVIEW,
+                ghark.models.ReviewDetail(
+                    state=ghark.models.ReviewState.COMMENTED,
                     body="x",
-                    review_state="COMMENTED",
                 ),
             ),
         )
@@ -3403,12 +3544,8 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
     ) -> ghark.watcher.PullRequestPoller:
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         entries = (
-            ghark.models.TimelineEntry(
-                ghark.models.ActivityKind.COMMENT, actor="reviewer", body="Rename this."
-            ),
-            ghark.models.TimelineEntry(
-                ghark.models.ActivityKind.COMMENT, actor="stranger", body="Nice."
-            ),
+            ghark.models.CommentDetail(actor="reviewer", body="Rename this."),
+            ghark.models.CommentDetail(actor="stranger", body="Nice."),
         )
 
         class GitHub(_SingleObservationGitHub):
@@ -3487,16 +3624,8 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         state = self.subscribed_state()
-        first = (
-            ghark.models.TimelineEntry(
-                ghark.models.ActivityKind.COMMENT, actor="reviewer", body="First note."
-            ),
-        )
-        followup = (
-            ghark.models.TimelineEntry(
-                ghark.models.ActivityKind.COMMENT, actor="reviewer", body="Second note."
-            ),
-        )
+        first = (ghark.models.CommentDetail(actor="reviewer", body="First note."),)
+        followup = (ghark.models.CommentDetail(actor="reviewer", body="Second note."),)
         polls = iter([("c1", first), ("c2", followup)])
 
         class BurstGitHub(_SingleObservationGitHub):
@@ -3578,28 +3707,26 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
             (
                 ghark.models.PullRequestStatus.MERGED,
                 ghark.models.ActivityKind.MERGED,
-                "Pull request merged",
                 {"merged": ["owner/repo#12"]},
             ),
             (
                 ghark.models.PullRequestStatus.CLOSED,
                 ghark.models.ActivityKind.CLOSED,
-                "Pull request closed",
                 {"closed": ["owner/repo#12"]},
             ),
         ]
-        for status, kind, summary, expected_triggers in cases:
+        for status, kind, expected_triggers in cases:
             with self.subTest(kind=kind):
                 state = self.subscribed_state()
                 snapshot = dataclasses.replace(_snapshot(), status=status)
-                entry = ghark.models.TimelineEntry(kind, summary, "reviewer")
+                entry = ghark.models.LifecycleDetail(kind, "reviewer")
 
                 class OutcomeGitHub(_SingleObservationGitHub):
                     async def observation(
                         self,
                         watch: ghark.models.WatchState,
                         snap: ghark.models.PullRequestSnapshot = snapshot,
-                        item: ghark.models.TimelineEntry = entry,
+                        item: ghark.models.TimelineDetail = entry,
                     ) -> ghark.models.PollResult:
                         return ghark.models.PollResult(
                             snap, "next", cursor, (item,), ()
@@ -3660,13 +3787,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                             _snapshot(),
                             f"c{call_index + 1}",
                             cursor,
-                            (
-                                ghark.models.TimelineEntry(
-                                    ghark.models.ActivityKind.COMMENT,
-                                    actor="reviewer",
-                                    body=note,
-                                ),
-                            ),
+                            (ghark.models.CommentDetail(actor="reviewer", body=note),),
                             (),
                         )
                     elif watch.pr == pr_merged:
@@ -3678,10 +3799,8 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                             "c1",
                             cursor,
                             (
-                                ghark.models.TimelineEntry(
-                                    ghark.models.ActivityKind.MERGED,
-                                    "Pull request merged",
-                                    "reviewer",
+                                ghark.models.LifecycleDetail(
+                                    ghark.models.ActivityKind.MERGED, "reviewer"
                                 ),
                             ),
                             (),
@@ -3765,8 +3884,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                         f"c{calls}",
                         cursor,
                         (
-                            ghark.models.TimelineEntry(
-                                ghark.models.ActivityKind.COMMENT,
+                            ghark.models.CommentDetail(
                                 actor="reviewer",
                                 body="Got through before limit.",
                             ),
@@ -4042,8 +4160,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                     "c1",
                     cursor + datetime.timedelta(seconds=30),
                     (
-                        ghark.models.TimelineEntry(
-                            ghark.models.ActivityKind.COMMENT,
+                        ghark.models.CommentDetail(
                             actor="reviewer",
                             body="Please fix this.",
                         ),
@@ -4106,8 +4223,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                         "c1",
                         cursor,
                         (
-                            ghark.models.TimelineEntry(
-                                ghark.models.ActivityKind.COMMENT,
+                            ghark.models.CommentDetail(
                                 actor="reviewer",
                                 body="Allowed comment.",
                             ),
@@ -4195,8 +4311,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                         "c1",
                         cursor,
                         (
-                            ghark.models.TimelineEntry(
-                                ghark.models.ActivityKind.COMMENT,
+                            ghark.models.CommentDetail(
                                 actor="reviewer",
                                 body="First pass comment.",
                             ),
@@ -4361,12 +4476,22 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         _git(self.repo, "remote", "add", "mirror", "https://gitlab.com/owner/repo")
 
     async def test_owned_pull_requests_match_remote_and_branch(self) -> None:
-        github = await _mock_client(_discovery_responder(self.AUTHORED))
+        github = await _mock_client(
+            _discovery_responder(
+                [
+                    ("owner", "repo", 10, "feature-a"),
+                    *self.AUTHORED,
+                ]
+            )
+        )
         self.addAsyncCleanup(github.close)
 
         owned = await ghark.discovery.owned_pull_requests(self.repo, github)
 
-        self.assertEqual([str(pr) for pr in owned], ["owner/repo#1", "upstream/repo#4"])
+        self.assertEqual(
+            [str(pr) for pr in owned],
+            ["owner/repo#1", "owner/repo#10", "upstream/repo#4"],
+        )
 
     async def test_linked_worktree_working_dir_overrides_project_branch(self) -> None:
         worktree = self.repo / ".claude" / "worktrees" / "wt-b"
@@ -4659,7 +4784,11 @@ class ClaudeChannelTests(unittest.IsolatedAsyncioTestCase):
     async def test_send_writes_channel_notification(self) -> None:
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         event = ghark.models.ActivityEvent(
-            pr, _snapshot(), ghark.models.ActivityKind.REVIEW, "APPROVED", "alice"
+            pr,
+            _snapshot(),
+            ghark.models.ReviewDetail(
+                actor="alice", state=ghark.models.ReviewState.APPROVED
+            ),
         )
         client_send, server_read = anyio.create_memory_object_stream[
             SessionMessage | Exception
@@ -4695,7 +4824,9 @@ class ClaudeChannelTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         event = ghark.models.ActivityEvent(
-            pr, _snapshot(), ghark.models.ActivityKind.COMMENT, "Hi", "reviewer"
+            pr,
+            _snapshot(),
+            ghark.models.CommentDetail(actor="reviewer", body="Hi"),
         )
         channel = ghark.channel.ClaudeChannel()
         github = await _mock_client(lambda _: httpx.Response(200, json={"data": {}}))
@@ -5079,8 +5210,7 @@ class SessionStoreTests(unittest.TestCase):
                 timeline_cursor="c1-polled",
                 review_cursor=cursor1,
                 timeline_entries=(
-                    ghark.models.TimelineEntry(
-                        ghark.models.ActivityKind.COMMENT,
+                    ghark.models.CommentDetail(
                         actor="reviewer",
                         body="Please rename.",
                     ),
@@ -5542,8 +5672,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
                     timeline_cursor="c2",
                     review_cursor=cursor1,
                     timeline_entries=(
-                        ghark.models.TimelineEntry(
-                            ghark.models.ActivityKind.COMMENT,
+                        ghark.models.CommentDetail(
                             actor="reviewer",
                             body="Left this while you were offline.",
                         ),
@@ -5590,7 +5719,10 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
         batch = state.flush_pending()
         self.assertGreaterEqual(len(batch.events), 1)
         self.assertTrue(batch.events[0].actionable)
-        self.assertEqual(batch.events[0].body, "Left this while you were offline.")
+        assert isinstance(batch.events[0].detail, ghark.models.CommentDetail)
+        self.assertEqual(
+            batch.events[0].detail.body, "Left this while you were offline."
+        )
 
     async def test_tools_persist_state_and_survive_save_oserror(self) -> None:
         cursor0 = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
@@ -5702,8 +5834,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
                     timeline_cursor="c1",
                     review_cursor=cursor1,
                     timeline_entries=(
-                        ghark.models.TimelineEntry(
-                            ghark.models.ActivityKind.COMMENT,
+                        ghark.models.CommentDetail(
                             actor="reviewer",
                             body="Fix it.",
                         ),
@@ -5842,8 +5973,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
             ) -> ghark.models.PollResult:
                 entries = (
                     (
-                        ghark.models.TimelineEntry(
-                            ghark.models.ActivityKind.COMMENT,
+                        ghark.models.CommentDetail(
                             actor="reviewer",
                             body="Fix it.",
                         ),
@@ -6161,26 +6291,25 @@ def _event(
     body: str = "",
     actor: str = "",
     *,
-    review_state: str = "",
-    text: str = "",
+    review_state: str | ghark.models.ReviewState = ghark.models.ReviewState.REVIEWED,
 ) -> ghark.models.ActivityEvent:
     pr = ghark.models.PullRequestRef("owner", "repo", 12)
     snapshot = _snapshot()
     activity_kind = ghark.models.ActivityKind[kind]
-    if activity_kind in {
-        ghark.models.ActivityKind.COMMENT,
-        ghark.models.ActivityKind.REVIEW,
-    }:
+    if activity_kind is ghark.models.ActivityKind.COMMENT:
+        event = ghark.models.ActivityEvent.from_timeline(
+            pr, snapshot, ghark.models.CommentDetail(actor=actor, body=body)
+        )
+    elif activity_kind is ghark.models.ActivityKind.REVIEW:
+        state = (
+            review_state
+            if isinstance(review_state, ghark.models.ReviewState)
+            else ghark.models.ReviewState(review_state)
+        )
         event = ghark.models.ActivityEvent.from_timeline(
             pr,
             snapshot,
-            ghark.models.TimelineEntry(
-                activity_kind,
-                summary=text,
-                actor=actor,
-                body=body,
-                review_state=review_state,
-            ),
+            ghark.models.ReviewDetail(actor=actor, state=state, body=body),
         )
     elif activity_kind is ghark.models.ActivityKind.THREAD_COMMENT:
         event = ghark.models.ActivityEvent.from_review_comment(
@@ -6193,9 +6322,29 @@ def _event(
                 actor=actor,
             ),
         )
+    elif activity_kind is ghark.models.ActivityKind.CHECKS:
+        event = ghark.models.ActivityEvent(
+            pr,
+            snapshot,
+            ghark.models.ChecksDetail(
+                ghark.models.CheckState.SUCCESS, ghark.models.CheckState.FAILURE
+            ),
+        )
+    elif activity_kind is ghark.models.ActivityKind.MERGEABILITY:
+        event = ghark.models.ActivityEvent(
+            pr,
+            snapshot,
+            ghark.models.MergeabilityDetail(
+                ghark.models.Mergeability.CONFLICTING, ghark.models.MergeState.DIRTY
+            ),
+        )
+    elif activity_kind is ghark.models.ActivityKind.COMMIT:
+        event = ghark.models.ActivityEvent(
+            pr, snapshot, ghark.models.CommitDetail(headline=body, actor=actor)
+        )
     else:
         event = ghark.models.ActivityEvent(
-            pr, snapshot, activity_kind, text=text, actor=actor
+            pr, snapshot, ghark.models.LifecycleDetail(activity_kind, actor=actor)
         )
     return event.for_reviewers(ReviewerRequestTests.REVIEWERS)
 
