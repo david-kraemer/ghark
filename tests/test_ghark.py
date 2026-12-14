@@ -260,6 +260,259 @@ class DomainRecordTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ghark.models.bound_diff_hunk("a", max_chars=0)
 
+    def test_bound_body_preserves_multiline_text_within_limits(self) -> None:
+        self.assertEqual(ghark.models.bound_body(""), "")
+        markdown = "Please try:\n\n```python\n    def f():\n        return 1\n```\n"
+        self.assertEqual(ghark.models.bound_body(markdown), markdown)
+        exact = "x" * ghark.models.MAX_BODY_CHARS
+        self.assertEqual(ghark.models.bound_body(exact), exact)
+
+    def test_bound_body_truncates_over_limit_with_note(self) -> None:
+        text = "a" * (ghark.models.MAX_BODY_CHARS + 50)
+
+        bounded = ghark.models.bound_body(text)
+
+        self.assertEqual(len(bounded), ghark.models.MAX_BODY_CHARS)
+        self.assertTrue(bounded.endswith("\n… [truncated]"))
+        self.assertEqual(
+            bounded[: -len("\n… [truncated]")],
+            text[: ghark.models.MAX_BODY_CHARS - len("\n… [truncated]")],
+        )
+
+        custom = ghark.models.bound_body("0123456789abcdef0123", max_chars=18)
+        self.assertEqual(custom, "0123\n… [truncated]")
+        self.assertEqual(len(custom), 18)
+
+    def test_bound_body_handles_tiny_limits_and_rejects_non_positive(self) -> None:
+        for limit, expected in (
+            (1, "…"),
+            (2, "a…"),
+            (14, "abcdefghijklm…"),
+            (15, "a\n… [truncated]"),
+        ):
+            with self.subTest(limit=limit):
+                result = ghark.models.bound_body(
+                    "abcdefghijklmnopqrstuvwxyz", max_chars=limit
+                )
+                self.assertEqual(result, expected)
+                self.assertLessEqual(len(result), limit)
+
+        for bad in (0, -1):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ghark.models.bound_body("abc", max_chars=bad)
+
+    def test_thread_comment_as_dict_is_rich_while_channel_message_stays_compact(
+        self,
+    ) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        long_body = (
+            "Please simplify this loop:\n\n"
+            "```python\n"
+            "    for item in items:\n"
+            "        process(item)\n"
+            "```\n\n" + ("Extra context explaining why this matters. " * 6)
+        )
+        long_hunk = "\n".join(f"+line {i}" for i in range(1, 30))
+        comment = ghark.models.ReviewComment(
+            comment_id=42,
+            created_at=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
+            body=long_body,
+            actor="reviewer",
+            review_id=99,
+            path="ghark/models.py",
+            line=88,
+            diff_hunk=long_hunk,
+            in_reply_to_id=17,
+            url="https://github.com/owner/repo/pull/12#discussion_r42",
+        )
+
+        event = ghark.models.ActivityEvent.from_review_comment(
+            pr, _snapshot(), comment
+        ).for_reviewers(frozenset({"reviewer"}))
+        payload = event.as_dict()
+        (message,) = ghark.models.ChannelMessage.from_events((event,))
+
+        self.assertEqual(payload["kind"], ghark.models.ActivityKind.THREAD_COMMENT)
+        self.assertEqual(payload["body"], long_body)
+        self.assertEqual(payload["comment_id"], 42)
+        self.assertEqual(payload["in_reply_to_id"], 17)
+        self.assertEqual(payload["review_id"], 99)
+        self.assertEqual(payload["path"], "ghark/models.py")
+        self.assertEqual(payload["line"], 88)
+        self.assertEqual(payload["diff_hunk"], ghark.models.bound_diff_hunk(long_hunk))
+        self.assertEqual(
+            payload["comment_url"],
+            "https://github.com/owner/repo/pull/12#discussion_r42",
+        )
+        self.assertTrue(payload["actionable"])
+        self.assertNotIn("review_state", payload)
+        self.assertNotIn("failed_checks", payload)
+
+        self.assertEqual(len(event.summary), 180)
+        self.assertIn(event.summary, message.content)
+        self.assertNotIn("+line 29", message.content)
+        self.assertNotIn("ghark/models.py", message.content)
+        self.assertNotIn(long_body, message.content)
+
+    def test_review_and_comment_as_dict_fields(self) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        snapshot = _snapshot()
+
+        review_with_body = ghark.models.ActivityEvent.from_timeline(
+            pr,
+            snapshot,
+            ghark.models.TimelineEntry(
+                ghark.models.ActivityKind.REVIEW,
+                "CHANGES_REQUESTED: Fix the edge case.\n\nSee tests.",
+                "reviewer",
+                url="https://github.com/owner/repo/pull/12#pullrequestreview-1",
+                review_state="CHANGES_REQUESTED",
+            ),
+        ).for_reviewers(frozenset({"reviewer"}))
+        self.assertEqual(
+            review_with_body.as_dict(),
+            {
+                "pr": "owner/repo#12",
+                "url": snapshot.url,
+                "title": snapshot.title,
+                "kind": ghark.models.ActivityKind.REVIEW,
+                "summary": "CHANGES_REQUESTED: Fix the edge case. See tests.",
+                "actor": "reviewer",
+                "actionable": True,
+                "body": "Fix the edge case.\n\nSee tests.",
+                "comment_url": "https://github.com/owner/repo/pull/12#pullrequestreview-1",
+                "review_state": "CHANGES_REQUESTED",
+            },
+        )
+
+        bare_review = ghark.models.ActivityEvent.from_timeline(
+            pr,
+            snapshot,
+            ghark.models.TimelineEntry(
+                ghark.models.ActivityKind.REVIEW,
+                "APPROVED",
+                "reviewer",
+                url="https://github.com/owner/repo/pull/12#pullrequestreview-2",
+                review_state="APPROVED",
+            ),
+        ).for_reviewers(frozenset({"reviewer"}))
+        bare_payload = bare_review.as_dict()
+        self.assertEqual(bare_payload["review_state"], "APPROVED")
+        self.assertEqual(
+            bare_payload["comment_url"],
+            "https://github.com/owner/repo/pull/12#pullrequestreview-2",
+        )
+        self.assertNotIn("body", bare_payload)
+        self.assertFalse(bare_payload["actionable"])
+
+        untyped_review = ghark.models.ActivityEvent(
+            pr, snapshot, ghark.models.ActivityKind.REVIEW, "Looks good", "alice"
+        )
+        self.assertEqual(untyped_review.body, "Looks good")
+
+        comment = ghark.models.ActivityEvent.from_timeline(
+            pr,
+            snapshot,
+            ghark.models.TimelineEntry(
+                ghark.models.ActivityKind.COMMENT,
+                "Line 1\n\nLine 2",
+                "reviewer",
+                url="https://github.com/owner/repo/pull/12#issuecomment-5",
+            ),
+        ).for_reviewers(frozenset({"reviewer"}))
+        self.assertEqual(
+            comment.as_dict(),
+            {
+                "pr": "owner/repo#12",
+                "url": snapshot.url,
+                "title": snapshot.title,
+                "kind": ghark.models.ActivityKind.COMMENT,
+                "summary": "Line 1 Line 2",
+                "actor": "reviewer",
+                "actionable": True,
+                "body": "Line 1\n\nLine 2",
+                "comment_url": "https://github.com/owner/repo/pull/12#issuecomment-5",
+            },
+        )
+
+    def test_checks_and_non_body_events_as_dict(self) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        failing_snapshot = dataclasses.replace(
+            _snapshot(),
+            checks=ghark.models.CheckState.FAILURE,
+            failed_checks=(
+                ghark.models.CheckFailure(
+                    "unit-tests",
+                    "FAILURE",
+                    "https://github.com/owner/repo/actions/runs/1",
+                ),
+                ghark.models.CheckFailure("lint", "TIMED_OUT"),
+            ),
+        )
+
+        failed_event = ghark.models.ActivityEvent.from_change(
+            pr,
+            failing_snapshot,
+            ghark.models.SnapshotChange(
+                ghark.models.ActivityKind.CHECKS, "Checks: PENDING → FAILURE"
+            ),
+        )
+        self.assertEqual(
+            failed_event.as_dict(),
+            {
+                "pr": "owner/repo#12",
+                "url": failing_snapshot.url,
+                "title": failing_snapshot.title,
+                "kind": ghark.models.ActivityKind.CHECKS,
+                "summary": "Checks: PENDING → FAILURE",
+                "actor": "",
+                "actionable": False,
+                "failed_checks": [
+                    {
+                        "name": "unit-tests",
+                        "conclusion": "FAILURE",
+                        "url": "https://github.com/owner/repo/actions/runs/1",
+                    },
+                    {"name": "lint", "conclusion": "TIMED_OUT"},
+                ],
+            },
+        )
+
+        passing_event = ghark.models.ActivityEvent.from_change(
+            pr,
+            _snapshot(),
+            ghark.models.SnapshotChange(
+                ghark.models.ActivityKind.CHECKS, "Checks: FAILURE → SUCCESS"
+            ),
+        )
+        base_keys = {"pr", "url", "title", "kind", "summary", "actor", "actionable"}
+        self.assertEqual(set(passing_event.as_dict()), base_keys)
+
+        # Non-CHECKS changes and non-body timeline events omit optional fields.
+        mergeability_event = ghark.models.ActivityEvent.from_change(
+            pr,
+            failing_snapshot,
+            ghark.models.SnapshotChange(
+                ghark.models.ActivityKind.MERGEABILITY,
+                "Merge state: CONFLICTING, DIRTY",
+            ),
+        )
+        self.assertEqual(set(mergeability_event.as_dict()), base_keys)
+
+        for kind, summary in (
+            (ghark.models.ActivityKind.COMMIT, "Add feature"),
+            (ghark.models.ActivityKind.MERGED, "Pull request merged"),
+            (ghark.models.ActivityKind.CLOSED, "Pull request closed"),
+        ):
+            with self.subTest(kind=kind):
+                event = ghark.models.ActivityEvent.from_timeline(
+                    pr,
+                    _snapshot(),
+                    ghark.models.TimelineEntry(kind, summary, "alice"),
+                )
+                self.assertEqual(event.body, "")
+                self.assertEqual(set(event.as_dict()), base_keys)
+
 
 class SessionStateTests(unittest.TestCase):
     def test_record_and_flush_activity(self) -> None:
@@ -880,6 +1133,47 @@ class RecordedGitHubTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+        # pending_events exposes rich context while ChannelMessage stays brief.
+        drained = ghark.server._pending_events(state, None)
+        self.assertEqual(drained["dropped_events"], 0)
+        self.assertEqual(len(drained["events"]), 12)
+        base_keys = {"pr", "url", "title", "kind", "summary", "actor", "actionable"}
+        self.assertEqual(set(drained["events"][0]), base_keys)
+        self.assertEqual(set(drained["events"][9]), base_keys)
+
+        review_dict = drained["events"][1]
+        self.assertEqual(review_dict["review_state"], "APPROVED")
+        self.assertEqual(
+            review_dict["body"],
+            "This looks like a workable alternative to #8995 to me!",
+        )
+
+        first_thread, second_thread = drained["events"][10], drained["events"][11]
+        self.assertEqual(first_thread["comment_id"], 1583153997)
+        self.assertEqual(first_thread["review_id"], 2028628010)
+        self.assertEqual(first_thread["path"], "pkg/cmd/attestation/verify/verify.go")
+        self.assertEqual(first_thread["line"], 130)
+        self.assertEqual(
+            first_thread["comment_url"],
+            "https://github.com/cli/cli/pull/9000#discussion_r1583153997",
+        )
+        self.assertIn("```go\r\nfunc TestVerifyCmdAuthChecks", first_thread["body"])
+        self.assertEqual(first_thread["diff_hunk"], first_comment.diff_hunk)
+        self.assertNotIn("in_reply_to_id", first_thread)
+
+        self.assertEqual(second_thread["comment_id"], 1583234287)
+        self.assertEqual(second_thread["review_id"], 2028628010)
+        self.assertEqual(second_thread["path"], "pkg/cmdutil/auth_check_test.go")
+        self.assertEqual(second_thread["line"], 113)
+        self.assertEqual(
+            second_thread["body"], "Lol not suspicious of coupling at all."
+        )
+        self.assertEqual(second_thread["diff_hunk"], second_comment.diff_hunk)
+        self.assertNotIn(first_thread["body"], message.content)
+        self.assertNotIn("The alternative here is to check", message.content)
+        self.assertNotIn(first_comment.diff_hunk, message.content)
+        self.assertNotIn(second_comment.diff_hunk, message.content)
+
     async def test_unknown_timeline_item_does_not_block_cursor(self) -> None:
         payload = _fixture("cli_cli_9000_events.json")
         timeline = payload["data"]["repository"]["pullRequest"]["timelineItems"]
@@ -1001,6 +1295,27 @@ class ReviewerRequestTests(unittest.TestCase):
         body = "Renamed.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
         self.assertFalse(_event("THREAD_COMMENT", body, "reviewer").actionable)
         self.assertFalse(_event("REVIEW", f"COMMENTED: {body}", "reviewer").actionable)
+
+    def test_long_signed_comment_is_not_actionable_and_is_bounded(self) -> None:
+        prefix = "Detail line.\n" * 800
+        self.assertGreater(len(prefix), ghark.models.MAX_BODY_CHARS)
+        signed = (
+            f"{prefix}\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+        )
+
+        signed_event = _event("COMMENT", signed, "reviewer")
+        self.assertFalse(signed_event.actionable)
+        self.assertLessEqual(len(signed_event.raw_summary), ghark.models.MAX_BODY_CHARS)
+        self.assertLessEqual(len(signed_event.body), ghark.models.MAX_BODY_CHARS)
+        self.assertTrue(signed_event.body.endswith("\n… [truncated]"))
+
+        unsigned_event = _event("COMMENT", prefix, "reviewer")
+        self.assertTrue(unsigned_event.actionable)
+        self.assertLessEqual(
+            len(unsigned_event.raw_summary), ghark.models.MAX_BODY_CHARS
+        )
+        self.assertLessEqual(len(unsigned_event.body), ghark.models.MAX_BODY_CHARS)
+        self.assertTrue(unsigned_event.body.endswith("\n… [truncated]"))
 
     def test_reviewer_quoting_signed_comment_is_still_actionable(self) -> None:
         quoted_above = (

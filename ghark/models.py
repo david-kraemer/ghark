@@ -10,6 +10,7 @@ from typing import Any, Self
 
 __all__ = [
     "CLAUDE_SIGNATURE",
+    "MAX_BODY_CHARS",
     "ActivityEvent",
     "ActivityKind",
     "AuthoredPullRequest",
@@ -28,6 +29,7 @@ __all__ = [
     "SnapshotChange",
     "TimelineEntry",
     "WatchState",
+    "bound_body",
     "bound_diff_hunk",
 ]
 
@@ -141,6 +143,12 @@ class CheckFailure:
     name: str
     conclusion: str
     url: str = ""
+
+    def as_dict(self) -> dict[str, str]:
+        result = {"name": self.name, "conclusion": self.conclusion}
+        if self.url:
+            result["url"] = self.url
+        return result
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -260,6 +268,15 @@ class ActivityEvent:
     raw_summary: str
     actor: str = ""
     actionable: bool = False
+    comment_id: int | None = None
+    in_reply_to_id: int | None = None
+    review_id: int | None = None
+    path: str = ""
+    line: int | None = None
+    diff_hunk: str = ""
+    comment_url: str = ""
+    review_state: str = ""
+    failed_checks: tuple[CheckFailure, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.kind, ActivityKind):
@@ -280,12 +297,29 @@ class ActivityEvent:
             )
             and not _has_trailing_signature(self.raw_summary)
         )
-        return dataclasses.replace(self, actionable=actionable)
+        return dataclasses.replace(
+            self,
+            raw_summary=bound_body(self.raw_summary),
+            actionable=actionable,
+        )
 
     @property
     def summary(self) -> str:
         summary = " ".join(self.raw_summary.split())
         return summary if len(summary) <= 180 else summary[:179] + "…"
+
+    @property
+    def body(self) -> str:
+        if self.kind in {ActivityKind.COMMENT, ActivityKind.THREAD_COMMENT}:
+            return bound_body(self.raw_summary)
+        if self.kind is ActivityKind.REVIEW:
+            if not self.review_state:
+                return bound_body(self.raw_summary)
+            prefix = f"{self.review_state}: "
+            if self.raw_summary.startswith(prefix):
+                return bound_body(self.raw_summary.removeprefix(prefix))
+            return ""
+        return ""
 
     @classmethod
     def from_timeline(
@@ -294,7 +328,15 @@ class ActivityEvent:
         snapshot: PullRequestSnapshot,
         entry: TimelineEntry,
     ) -> Self:
-        return cls(pr, snapshot, entry.kind, entry.summary, entry.actor)
+        return cls(
+            pr,
+            snapshot,
+            entry.kind,
+            entry.summary,
+            entry.actor,
+            comment_url=entry.url,
+            review_state=entry.review_state,
+        )
 
     @classmethod
     def from_change(
@@ -303,7 +345,16 @@ class ActivityEvent:
         snapshot: PullRequestSnapshot,
         change: SnapshotChange,
     ) -> Self:
-        return cls(pr, snapshot, change.kind, change.summary)
+        failed_checks = (
+            snapshot.failed_checks if change.kind is ActivityKind.CHECKS else ()
+        )
+        return cls(
+            pr,
+            snapshot,
+            change.kind,
+            change.summary,
+            failed_checks=failed_checks,
+        )
 
     @classmethod
     def from_review_comment(
@@ -318,6 +369,13 @@ class ActivityEvent:
             ActivityKind.THREAD_COMMENT,
             comment.body,
             comment.actor,
+            comment_id=comment.comment_id,
+            in_reply_to_id=comment.in_reply_to_id,
+            review_id=comment.review_id,
+            path=comment.path,
+            line=comment.line,
+            diff_hunk=bound_diff_hunk(comment.diff_hunk) if comment.diff_hunk else "",
+            comment_url=comment.url,
         )
 
     @property
@@ -337,8 +395,8 @@ class ActivityEvent:
         detail = f"{self.kind}: {self.summary}"
         return f"{detail} (by {self.actor})" if self.actor else detail
 
-    def as_dict(self) -> dict[str, str | bool]:
-        return {
+    def as_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
             "pr": str(self.pr),
             "url": self.snapshot.url,
             "title": self.snapshot.title,
@@ -347,6 +405,27 @@ class ActivityEvent:
             "actor": self.actor,
             "actionable": self.actionable,
         }
+        if body := self.body:
+            result["body"] = body
+        if self.comment_id is not None:
+            result["comment_id"] = self.comment_id
+        if self.in_reply_to_id is not None:
+            result["in_reply_to_id"] = self.in_reply_to_id
+        if self.review_id is not None:
+            result["review_id"] = self.review_id
+        if self.path:
+            result["path"] = self.path
+        if self.line is not None:
+            result["line"] = self.line
+        if self.diff_hunk:
+            result["diff_hunk"] = self.diff_hunk
+        if self.comment_url:
+            result["comment_url"] = self.comment_url
+        if self.review_state:
+            result["review_state"] = self.review_state
+        if self.failed_checks:
+            result["failed_checks"] = [check.as_dict() for check in self.failed_checks]
+        return result
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -503,6 +582,21 @@ class ChannelMessage:
                 "event_count": str(self.event_count),
             },
         }
+
+
+MAX_BODY_CHARS = 8_000
+_BODY_TRUNCATED = "\n… [truncated]"
+
+
+def bound_body(text: str, *, max_chars: int = MAX_BODY_CHARS) -> str:
+    """Bound an event body while preserving formatting within the limit."""
+    if max_chars < 1:
+        raise ValueError("Body limit must be positive.")
+    if len(text) <= max_chars:
+        return text
+    if max_chars > len(_BODY_TRUNCATED):
+        return text[: max_chars - len(_BODY_TRUNCATED)] + _BODY_TRUNCATED
+    return "…" if max_chars == 1 else text[: max_chars - 1] + "…"
 
 
 def bound_diff_hunk(hunk: str, *, max_lines: int = 20, max_chars: int = 2_000) -> str:
