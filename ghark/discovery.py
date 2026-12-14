@@ -14,7 +14,8 @@ import pathlib
 import re
 from collections.abc import Sequence
 
-from .github import GitHubClient, git_branch, git_common_dir, git_remote_urls
+from .gh.client import GitHubClient
+from .gh.git import git_branch, git_common_dir, git_remote_urls
 from .models import AuthoredPullRequest, PullRequestRef
 
 __all__ = [

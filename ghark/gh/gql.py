@@ -13,7 +13,7 @@ from graphql_query import (
     Variable,
 )
 
-from .models import WatchState
+from ..models import WatchState
 
 __all__ = [
     "gql_activity",

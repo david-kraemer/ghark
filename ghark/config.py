@@ -1,11 +1,12 @@
 """Immutable process settings."""
 
 import dataclasses
+import importlib.metadata
 import math
 import os
 import pathlib
 
-from .github import github_token
+from .gh.git import github_token
 from .models import normalize_reviewers
 from .wake import ghark_state_dir
 
@@ -18,6 +19,7 @@ __all__ = [
     "ghark_project_dir",
     "ghark_reviewers",
     "ghark_working_dir",
+    "package_version",
     "settings_from_env",
 ]
 
@@ -92,6 +94,14 @@ def ghark_log_file() -> pathlib.Path:
     if path := os.environ.get("GHARK_LOG_FILE"):
         return pathlib.Path(path).expanduser()
     return ghark_state_dir() / "ghark.log"
+
+
+def package_version() -> str:
+    """Installed ``ghark`` distribution version, or ``0.0.0`` when unavailable."""
+    try:
+        return importlib.metadata.version("ghark")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.0.0"
 
 
 def _environ_get_float(key: str, default: float) -> float:

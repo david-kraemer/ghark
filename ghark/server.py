@@ -20,9 +20,9 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
 
 from .channel import ClaudeChannel
-from .config import Settings, ghark_log_file, settings_from_env
+from .config import Settings, ghark_log_file, package_version, settings_from_env
 from .discovery import owned_pull_requests, resolve_checkout_dir
-from .github import GitHubClient, GitHubError
+from .gh.client import GitHubClient, GitHubError
 from .models import PullRequestRef, is_valid_session_id
 from .session import SessionState
 from .store import load_session, save_session
@@ -38,7 +38,7 @@ from .watcher import PullRequestPoller
 
 __all__ = ["create_server", "main", "serve"]
 
-__version__ = "0.1.0"
+__version__ = package_version()
 
 #: How long the subscriptions tool waits for startup discovery to finish.
 DISCOVERY_WAIT_SECONDS = 30

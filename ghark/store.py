@@ -18,11 +18,11 @@ from pydantic import (
     StrictInt,
     StrictStr,
     ValidationError,
-    ValidationInfo,
     field_validator,
     model_validator,
 )
 
+from .gh.schema import tolerant_enum
 from .models import (
     CheckState,
     Mergeability,
@@ -67,27 +67,22 @@ class _PullRequestSchema(_Schema):
 
 
 class _SnapshotSchema(_Schema):
-    status: PullRequestStatus = PullRequestStatus.UNKNOWN
-    mergeable: Mergeability = Mergeability.UNKNOWN
-    merge_state: MergeState = MergeState.UNKNOWN
+    status: Annotated[
+        PullRequestStatus,
+        tolerant_enum(PullRequestStatus, PullRequestStatus.UNKNOWN),
+    ] = PullRequestStatus.UNKNOWN
+    mergeable: Annotated[
+        Mergeability, tolerant_enum(Mergeability, Mergeability.UNKNOWN)
+    ] = Mergeability.UNKNOWN
+    merge_state: Annotated[
+        MergeState, tolerant_enum(MergeState, MergeState.UNKNOWN)
+    ] = MergeState.UNKNOWN
     head_oid: StrictStr = ""
-    checks: CheckState = CheckState.UNKNOWN
+    checks: Annotated[CheckState, tolerant_enum(CheckState, CheckState.UNKNOWN)] = (
+        CheckState.UNKNOWN
+    )
     title: StrictStr = ""
     url: StrictStr = ""
-
-    @field_validator("status", "mergeable", "merge_state", "checks", mode="before")
-    @classmethod
-    def _coerce_enum(cls, value: Any, info: ValidationInfo) -> Any:
-        if info.field_name is None:
-            raise ValueError("Missing field name for enum coercion.")
-        default = cls.model_fields[info.field_name].default
-        enum_type = type(default)
-        if isinstance(value, enum_type):
-            return value
-        if isinstance(value, str):
-            with contextlib.suppress(ValueError):
-                return enum_type(value)
-        return default
 
 
 class _WatchSchema(_Schema):

@@ -4,9 +4,11 @@ import asyncio
 import contextlib
 import dataclasses
 import datetime
+import importlib.metadata
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,8 +35,11 @@ from mcp.types import (
 import ghark.channel
 import ghark.config
 import ghark.discovery
-import ghark.github
-import ghark.gql
+import ghark.gh
+import ghark.gh.client
+import ghark.gh.git
+import ghark.gh.gql
+import ghark.gh.schema
 import ghark.models
 import ghark.server
 import ghark.session
@@ -1178,25 +1183,41 @@ class GitHubProjectionTests(unittest.TestCase):
             ),
             ghark.models.CheckFailure("ci/deploy", "ERROR", ""),
         )
+        pr_with_checks = {
+            "commits": {
+                "nodes": [
+                    {"commit": {"statusCheckRollup": {"contexts": {"nodes": nodes}}}}
+                ]
+            }
+        }
         self.assertEqual(
-            ghark.github._failed_checks({"contexts": {"nodes": nodes}}),
+            ghark.gh.schema.parse_failed_checks(pr_with_checks),
             expected,
         )
-        self.assertEqual(ghark.github._failed_checks({}), ())
-        self.assertEqual(ghark.github._failed_checks({"contexts": None}), ())
+        self.assertEqual(ghark.gh.schema.parse_failed_checks({}), ())
+        self.assertEqual(
+            ghark.gh.schema.parse_failed_checks(
+                {
+                    "commits": {
+                        "nodes": [{"commit": {"statusCheckRollup": {"contexts": None}}}]
+                    }
+                }
+            ),
+            (),
+        )
 
     def test_null_safe_projections(self) -> None:
         record = _pr_payload(timeline_items={})
         record["headRefOid"] = None
         record["title"] = None
         record["url"] = None
-        snapshot = ghark.github._snapshot(record)
+        snapshot = ghark.gh.schema.parse_snapshot(record)
         self.assertEqual(snapshot.head_oid, "")
         self.assertEqual(snapshot.title, "(untitled)")
         self.assertEqual(snapshot.url, "")
 
         with self.assertLogs("ghark", "WARNING") as logs:
-            entries = ghark.github._timeline_entries(
+            entries = ghark.gh.schema.parse_timeline(
                 [None], pr=ghark.models.PullRequestRef("owner", "repo", 12)
             )
         self.assertEqual(entries, ())
@@ -1206,15 +1227,17 @@ class GitHubProjectionTests(unittest.TestCase):
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         snapshot = _snapshot()
 
-        review = ghark.github._timeline_entry(
-            {
-                "__typename": "PullRequestReview",
-                "fullDatabaseId": "99",
-                "state": "CHANGES_REQUESTED",
-                "body": "Please fix this.",
-                "url": "https://github.com/owner/repo/pull/12#pullrequestreview-99",
-                "author": {"login": "reviewer"},
-            }
+        (review,) = ghark.gh.schema.parse_timeline(
+            [
+                {
+                    "__typename": "PullRequestReview",
+                    "fullDatabaseId": "99",
+                    "state": "CHANGES_REQUESTED",
+                    "body": "Please fix this.",
+                    "url": "https://github.com/owner/repo/pull/12#pullrequestreview-99",
+                    "author": {"login": "reviewer"},
+                }
+            ]
         )
         self.assertEqual(
             review,
@@ -1226,15 +1249,14 @@ class GitHubProjectionTests(unittest.TestCase):
                 url="https://github.com/owner/repo/pull/12#pullrequestreview-99",
             ),
         )
-        assert review is not None
         review_payload = ghark.models.ActivityEvent.from_timeline(
             pr, snapshot, review
         ).as_dict()
         self.assertEqual(review_payload["review_id"], 99)
         self.assertNotIn("comment_id", review_payload)
 
-        missing_state = ghark.github._timeline_entry(
-            {"__typename": "PullRequestReview", "state": "", "body": "Note"}
+        (missing_state,) = ghark.gh.schema.parse_timeline(
+            [{"__typename": "PullRequestReview", "state": "", "body": "Note"}]
         )
         self.assertEqual(
             missing_state,
@@ -1243,8 +1265,8 @@ class GitHubProjectionTests(unittest.TestCase):
             ),
         )
 
-        unknown_state = ghark.github._timeline_entry(
-            {"__typename": "PullRequestReview", "state": "FUTURE_STATE", "body": "Hi"}
+        (unknown_state,) = ghark.gh.schema.parse_timeline(
+            [{"__typename": "PullRequestReview", "state": "FUTURE_STATE", "body": "Hi"}]
         )
         self.assertEqual(
             unknown_state,
@@ -1253,14 +1275,16 @@ class GitHubProjectionTests(unittest.TestCase):
             ),
         )
 
-        comment = ghark.github._timeline_entry(
-            {
-                "__typename": "IssueComment",
-                "fullDatabaseId": "55",
-                "body": "Looks good.",
-                "url": "https://github.com/owner/repo/pull/12#issuecomment-55",
-                "author": {"login": "reviewer"},
-            }
+        (comment,) = ghark.gh.schema.parse_timeline(
+            [
+                {
+                    "__typename": "IssueComment",
+                    "fullDatabaseId": "55",
+                    "body": "Looks good.",
+                    "url": "https://github.com/owner/repo/pull/12#issuecomment-55",
+                    "author": {"login": "reviewer"},
+                }
+            ]
         )
         self.assertEqual(
             comment,
@@ -1271,21 +1295,24 @@ class GitHubProjectionTests(unittest.TestCase):
                 url="https://github.com/owner/repo/pull/12#issuecomment-55",
             ),
         )
-        assert comment is not None
         comment_payload = ghark.models.ActivityEvent.from_timeline(
             pr, snapshot, comment
         ).as_dict()
         self.assertEqual(comment_payload["comment_id"], 55)
         self.assertNotIn("review_id", comment_payload)
 
-        empty_commit = ghark.github._timeline_entry(
-            {"__typename": "PullRequestCommit", "commit": {"author": {"name": "Alice"}}}
+        (empty_commit,) = ghark.gh.schema.parse_timeline(
+            [
+                {
+                    "__typename": "PullRequestCommit",
+                    "commit": {"author": {"name": "Alice"}},
+                }
+            ]
         )
         self.assertEqual(
             empty_commit,
             ghark.models.CommitDetail(headline="", actor="Alice"),
         )
-        assert empty_commit is not None
         self.assertEqual(
             ghark.models.ActivityEvent.from_timeline(
                 pr, snapshot, empty_commit
@@ -1309,7 +1336,7 @@ class GitHubProjectionTests(unittest.TestCase):
             "html_url": "https://github.com/owner/repo/pull/12#discussion_r42",
         }
 
-        comment = ghark.github._review_comment(record)
+        (comment,) = ghark.gh.schema.parse_review_comments([record])
 
         self.assertEqual(comment.comment_id, 42)
         self.assertEqual(comment.review_id, 99)
@@ -1334,7 +1361,7 @@ class GitHubProjectionTests(unittest.TestCase):
         bad_types = dict(
             record, line=True, original_line=False, in_reply_to_id=True, html_url=None
         )
-        sanitized = ghark.github._review_comment(bad_types)
+        (sanitized,) = ghark.gh.schema.parse_review_comments([bad_types])
         self.assertIsNone(sanitized.line)
         self.assertIsNone(sanitized.in_reply_to_id)
         self.assertEqual(sanitized.url, "")
@@ -1348,14 +1375,14 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertGreater(query.count("{"), 0)
 
     def test_viewer_login_query_syntax(self) -> None:
-        query = ghark.gql.gql_viewer_login().render()
+        query = ghark.gh.gql.gql_viewer_login().render()
         self._assert_balanced_delimiters(query)
         self.assertTrue(query.startswith("query {"))
         self.assertIn("viewer {", query)
         self.assertIn("login", query)
 
     def test_viewer_pull_requests_query_syntax(self) -> None:
-        query = ghark.gql.gql_viewer_pull_requests().render()
+        query = ghark.gh.gql.gql_viewer_pull_requests().render()
         self._assert_balanced_delimiters(query)
         self.assertIn("query ViewerPullRequests(", query)
         self.assertIn("$after: String", query)
@@ -1373,7 +1400,7 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertIn("endCursor", query)
 
     def test_baseline_query_syntax(self) -> None:
-        query = ghark.gql.gql_baseline().render()
+        query = ghark.gh.gql.gql_baseline().render()
         self._assert_balanced_delimiters(query)
         self.assertIn("query PullRequest(", query)
         self.assertIn("$owner: String!", query)
@@ -1403,7 +1430,7 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertIn("fullDatabaseId", query)
 
     def test_activity_query_syntax(self) -> None:
-        query = ghark.gql.gql_activity().render()
+        query = ghark.gh.gql.gql_activity().render()
         self._assert_balanced_delimiters(query)
         self.assertIn("query PullRequestEvents(", query)
         self.assertIn("$owner: String!", query)
@@ -1449,7 +1476,7 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertIn("endCursor", query)
 
     def test_failed_checks_query_syntax(self) -> None:
-        query = ghark.gql.gql_failed_checks().render()
+        query = ghark.gh.gql.gql_failed_checks().render()
         self._assert_balanced_delimiters(query)
         self.assertIn("query PullRequestFailedChecks(", query)
         self.assertIn("$owner: String!", query)
@@ -1477,7 +1504,7 @@ class GraphQLQueryTests(unittest.TestCase):
                 ghark.models.PullRequestRef("org-b", "repo-b", 20)
             ),
         ]
-        operation, variables = ghark.gql.gql_batch_activity(watches)
+        operation, variables = ghark.gh.gql.gql_batch_activity(watches)
         query = operation.render()
         self._assert_balanced_delimiters(query)
         self.assertIn("query PullRequestBatch(", query)
@@ -1524,7 +1551,7 @@ class GraphQLQueryTests(unittest.TestCase):
 
     def test_batch_activity_query_empty_raises_value_error(self) -> None:
         with self.assertRaises(ValueError):
-            ghark.gql.gql_batch_activity([])
+            ghark.gh.gql.gql_batch_activity([])
 
     def test_batch_activity_query_is_compact_and_fresh(self) -> None:
         now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
@@ -1534,8 +1561,8 @@ class GraphQLQueryTests(unittest.TestCase):
             )
             for idx in range(20)
         ]
-        op_first, _ = ghark.gql.gql_batch_activity(watches)
-        op_second, _ = ghark.gql.gql_batch_activity(watches)
+        op_first, _ = ghark.gh.gql.gql_batch_activity(watches)
+        op_second, _ = ghark.gh.gql.gql_batch_activity(watches)
         query_first = op_first.render()
         query_second = op_second.render()
 
@@ -1552,13 +1579,246 @@ class GraphQLQueryTests(unittest.TestCase):
 
     def test_gql_layer_import_isolation(self) -> None:
         script = (
-            "import sys, ghark.gql; "
-            "forbidden = {'httpx', 'anyio', 'mcp', 'ghark.github', "
-            "'ghark.store', 'ghark.config', 'ghark.session', 'ghark.server'}; "
+            "import sys, ghark.gh.gql; "
+            "forbidden = {'httpx', 'anyio', 'mcp', 'ghark.gh.client', "
+            "'ghark.gh.git', 'ghark.gh.schema', 'ghark.store', 'ghark.config', "
+            "'ghark.session', 'ghark.server'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"
         )
         subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
+
+    def test_gql_and_schema_typename_parity(self) -> None:
+        timeline_query = ghark.gh.gql.gql_timeline_item().render()
+        requested_timeline = frozenset(
+            re.findall(r"\.\.\.\s+on\s+(\w+)", timeline_query)
+        )
+        spec_timeline = frozenset(
+            frag.type for _, frag in ghark.gh.gql.gql_timeline_specs()
+        )
+        self.assertEqual(requested_timeline, spec_timeline)
+        self.assertEqual(requested_timeline, ghark.gh.schema.TIMELINE_TYPENAMES)
+
+        checks_query = ghark.gh.gql.gql_failed_checks().render()
+        requested_checks = frozenset(re.findall(r"\.\.\.\s+on\s+(\w+)", checks_query))
+        self.assertEqual(requested_checks, ghark.gh.schema.CHECK_CONTEXT_TYPENAMES)
+
+    def test_gh_subpackage_import_isolation(self) -> None:
+        checks = (
+            (
+                "ghark.gh",
+                "{'httpx', 'pydantic', 'graphql_query', 'anyio', 'mcp', "
+                "'ghark.models', 'ghark.gh.git', 'ghark.gh.gql', "
+                "'ghark.gh.schema', 'ghark.gh.client'}",
+            ),
+            (
+                "ghark.gh.git",
+                "{'httpx', 'pydantic', 'graphql_query', 'mcp', "
+                "'ghark.gh.client', 'ghark.gh.schema', 'ghark.gh.gql'}",
+            ),
+            (
+                "ghark.config",
+                "{'httpx', 'pydantic', 'graphql_query', 'mcp', "
+                "'ghark.gh.client', 'ghark.gh.schema', 'ghark.gh.gql'}",
+            ),
+            (
+                "ghark.gh.schema",
+                "{'httpx', 'anyio', 'graphql_query', 'mcp', "
+                "'ghark.gh.client', 'ghark.gh.git', 'ghark.gh.gql', "
+                "'ghark.store', 'ghark.config'}",
+            ),
+        )
+        for module, forbidden in checks:
+            with self.subTest(module=module):
+                script = (
+                    f"import sys, {module}; "
+                    f"forbidden = {forbidden}; "
+                    "loaded = sorted(forbidden.intersection(sys.modules)); "
+                    "assert not loaded, loaded"
+                )
+                subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
+
+    def test_schema_fault_isolation_and_edge_cases(self) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+
+        # Malformed, null, and unknown timeline nodes are skipped individually.
+        with self.assertLogs("ghark", "WARNING") as logs:
+            timeline = ghark.gh.schema.parse_timeline(
+                [
+                    None,
+                    123,
+                    {"__typename": "FutureEvent", "actor": {"login": "x"}},
+                    {
+                        "__typename": "PullRequestReview",
+                        "state": "PENDING",
+                        "body": "draft",
+                    },
+                    {
+                        "__typename": "PullRequestReview",
+                        "fullDatabaseId": "5697166279",
+                        "state": "   ",
+                        "body": "blank state",
+                        "author": None,
+                    },
+                    {
+                        "__typename": "IssueComment",
+                        "fullDatabaseId": "not-a-number",
+                        "body": "hi",
+                        "author": {"login": "alice"},
+                    },
+                    {
+                        "__typename": "IssueComment",
+                        "fullDatabaseId": True,
+                        "body": "bool id",
+                    },
+                    {
+                        "__typename": "IssueComment",
+                        "fullDatabaseId": 77,
+                        "body": "int id",
+                    },
+                ],
+                pr=pr,
+            )
+        self.assertEqual(len(logs.output), 3)
+        self.assertTrue(any("FutureEvent" in line for line in logs.output))
+        self.assertEqual(
+            timeline,
+            (
+                ghark.models.ReviewDetail(
+                    actor="",
+                    state=ghark.models.ReviewState.REVIEWED,
+                    body="blank state",
+                    review_id=5697166279,
+                ),
+                ghark.models.CommentDetail(
+                    actor="alice",
+                    body="hi",
+                    comment_id=None,
+                ),
+                ghark.models.CommentDetail(
+                    actor="",
+                    body="bool id",
+                    comment_id=None,
+                ),
+                ghark.models.CommentDetail(
+                    actor="",
+                    body="int id",
+                    comment_id=77,
+                ),
+            ),
+        )
+
+        # Pending review alone logs no warning.
+        with self.assertNoLogs("ghark", "WARNING"):
+            self.assertEqual(
+                ghark.gh.schema.parse_timeline(
+                    [{"__typename": "PullRequestReview", "state": "PENDING"}]
+                ),
+                (),
+            )
+
+        # Blank title and unknown enum values degrade cleanly.
+        snap = ghark.gh.schema.parse_snapshot(
+            {
+                "title": "   ",
+                "state": "FUTURE_STATE",
+                "mergeable": 42,
+                "mergeStateStatus": "FUTURE_MERGE",
+                "commits": {
+                    "nodes": [
+                        {"commit": {"statusCheckRollup": {"state": "FUTURE_CHECK"}}}
+                    ]
+                },
+            }
+        )
+        self.assertEqual(snap.title, "(untitled)")
+        self.assertIs(snap.status, ghark.models.PullRequestStatus.UNKNOWN)
+        self.assertIs(snap.mergeable, ghark.models.Mergeability.UNKNOWN)
+        self.assertIs(snap.merge_state, ghark.models.MergeState.UNKNOWN)
+        self.assertIs(snap.checks, ghark.models.CheckState.UNKNOWN)
+
+        # Malformed REST review comments are logged and skipped individually.
+        valid_comment = {
+            "id": 10,
+            "created_at": "2026-01-01T02:00:00+02:00",
+            "body": "ok",
+            "user": {"login": "bob"},
+            "line": 0,
+            "original_line": 99,
+        }
+        with self.assertLogs("ghark", "WARNING") as comment_logs:
+            comments = ghark.gh.schema.parse_review_comments(
+                [
+                    None,
+                    {"id": 0, "created_at": "2026-01-01T00:00:00Z"},
+                    {"id": True, "created_at": "2026-01-01T00:00:00Z"},
+                    {"id": 5, "created_at": "2026-01-01T00:00:00"},
+                    {"id": 6, "created_at": 1700000000},
+                    valid_comment,
+                ],
+                pr=pr,
+            )
+        self.assertEqual(len(comment_logs.output), 5)
+        self.assertEqual(len(comments), 1)
+        self.assertEqual(comments[0].comment_id, 10)
+        self.assertEqual(comments[0].line, 0)
+        self.assertEqual(
+            comments[0].created_at,
+            datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC),
+        )
+
+        # Authored PRs tolerate None and skip malformed entries with a warning.
+        with self.assertLogs("ghark", "WARNING") as authored_logs:
+            authored = ghark.gh.schema.parse_authored_pull_requests(
+                [
+                    None,
+                    {"number": 0, "headRefName": "bad"},
+                    {
+                        "number": 7,
+                        "headRefName": "feat",
+                        "repository": {"name": "repo", "owner": {"login": "org"}},
+                    },
+                ]
+            )
+        self.assertEqual(len(authored_logs.output), 1)
+        self.assertEqual(
+            authored,
+            (
+                ghark.models.AuthoredPullRequest(
+                    ghark.models.PullRequestRef("org", "repo", 7), "feat"
+                ),
+            ),
+        )
+
+        # PageInfo handles missing, null, and empty cursors.
+        self.assertEqual(
+            ghark.gh.schema.parse_page_info({}), ghark.gh.schema.PageInfo()
+        )
+        self.assertEqual(
+            ghark.gh.schema.parse_page_info(
+                {"pageInfo": {"hasNextPage": True, "endCursor": ""}}
+            ),
+            ghark.gh.schema.PageInfo(has_next_page=True, end_cursor=None),
+        )
+        self.assertIs(ghark.gh.client.GitHubError, ghark.gh.GitHubError)
+
+    def test_package_version_and_user_agent(self) -> None:
+        self.assertEqual(ghark.config.package_version(), ghark.server.__version__)
+        client = ghark.gh.client.GitHubClient("token")
+        try:
+            self.assertEqual(
+                client._client.headers["User-Agent"],
+                f"ghark/{ghark.config.package_version()}",
+            )
+        finally:
+            anyio.run(client.close)
+
+        with unittest.mock.patch.object(
+            importlib.metadata,
+            "version",
+            side_effect=importlib.metadata.PackageNotFoundError("ghark"),
+        ):
+            self.assertEqual(ghark.config.package_version(), "0.0.0")
 
 
 class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
@@ -1732,11 +1992,11 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
                 self.subTest(error=type(error).__name__),
                 unittest.mock.patch.dict(os.environ, env, clear=True),
                 unittest.mock.patch.object(
-                    ghark.github.subprocess, "run", side_effect=error
+                    ghark.gh.git.subprocess, "run", side_effect=error
                 ) as run,
             ):
-                with self.assertRaises(ghark.github.GitHubError):
-                    ghark.github.github_token()
+                with self.assertRaises(ghark.gh.GitHubError):
+                    ghark.gh.git.github_token()
                 self.assertEqual(run.call_args.kwargs["timeout"], 10)
                 self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
 
@@ -1872,7 +2132,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
                     lambda _, body=payload: httpx.Response(200, json=body)
                 )
                 try:
-                    with self.assertRaises(ghark.github.GitHubError):
+                    with self.assertRaises(ghark.gh.GitHubError):
                         await bad_client.baseline(pr)
                 finally:
                     await bad_client.close()
@@ -2093,7 +2353,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             )
 
             # Bounded ETag cache evicts oldest entries beyond _MAX_ETAG_CACHE.
-            with unittest.mock.patch.object(ghark.github, "_MAX_ETAG_CACHE", 2):
+            with unittest.mock.patch.object(ghark.gh.client, "_MAX_ETAG_CACHE", 2):
                 p1 = ghark.models.PullRequestRef("owner", "repo", 1)
                 p2 = ghark.models.PullRequestRef("owner", "repo", 2)
                 p3 = ghark.models.PullRequestRef("owner", "repo", 3)
@@ -2223,7 +2483,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.timeline_cursor, f"c{pr.number}")
             self.assertEqual(result.review_comments, ())
             self.assertEqual(result.review_cursor, cursor)
-        self.assertIsInstance(single_err[prs[0]], ghark.github.GitHubError)
+        self.assertIsInstance(single_err[prs[0]], ghark.gh.GitHubError)
 
     async def test_observations_paginates_only_busy_pr(self) -> None:
         graphql_queries: list[tuple[str, dict[str, Any]]] = []
@@ -2408,7 +2668,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         try:
             direct = await client.observations(state.subscriptions())
             self.assertIsInstance(direct[pr_ok], ghark.models.PollResult)
-            self.assertIsInstance(direct[pr_bad], ghark.github.GitHubError)
+            self.assertIsInstance(direct[pr_bad], ghark.gh.GitHubError)
             self.assertIn("Could not resolve to a Repository", str(direct[pr_bad]))
 
             poller = ghark.watcher.PullRequestPoller(
@@ -2459,8 +2719,8 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await failing_client.close()
         self.assertEqual(http_calls, 1)
-        self.assertIsInstance(failed[pr0], ghark.github.GitHubError)
-        self.assertIsInstance(failed[pr1], ghark.github.GitHubError)
+        self.assertIsInstance(failed[pr0], ghark.gh.GitHubError)
+        self.assertIsInstance(failed[pr1], ghark.gh.GitHubError)
 
         # Untargeted GraphQL error with no usable data falls back to per-PR queries.
         fallback_queries: list[str] = []
@@ -2514,7 +2774,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             ["PullRequestBatch", "PullRequestEvents:1", "PullRequestEvents:2"],
         )
         self.assertIsInstance(recovered[pr0], ghark.models.PollResult)
-        self.assertIsInstance(recovered[pr1], ghark.github.GitHubError)
+        self.assertIsInstance(recovered[pr1], ghark.gh.GitHubError)
         self.assertIn("PR 2 denied", str(recovered[pr1]))
 
     async def test_observations_chunks_watches_by_batch_size(self) -> None:
@@ -2558,7 +2818,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
 
         client = await _mock_client(respond)
         try:
-            with unittest.mock.patch.object(ghark.github, "_BATCH_QUERY_SIZE", 2):
+            with unittest.mock.patch.object(ghark.gh.client, "_BATCH_QUERY_SIZE", 2):
                 results = await client.observations(watches)
         finally:
             await client.close()
@@ -2572,25 +2832,25 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         now = datetime.datetime(2026, 1, 1, 0, 0, 0, tzinfo=datetime.UTC).timestamp()
 
         self.assertEqual(
-            ghark.github._retry_after_seconds(
+            ghark.gh.client._retry_after_seconds(
                 httpx.Response(429, headers={"Retry-After": "  90  "}), now=now
             ),
             90.0,
         )
         self.assertEqual(
-            ghark.github._retry_after_seconds(
+            ghark.gh.client._retry_after_seconds(
                 httpx.Response(429, headers={"Retry-After": "12.5"}), now=now
             ),
             12.5,
         )
         self.assertEqual(
-            ghark.github._retry_after_seconds(
+            ghark.gh.client._retry_after_seconds(
                 httpx.Response(429, headers={"Retry-After": "0"}), now=now
             ),
             0.0,
         )
         self.assertEqual(
-            ghark.github._retry_after_seconds(
+            ghark.gh.client._retry_after_seconds(
                 httpx.Response(
                     429, headers={"Retry-After": "Thu, 01 Jan 2026 00:02:00 GMT"}
                 ),
@@ -2600,7 +2860,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         )
         # Naive HTTP-date (no timezone) is treated as UTC.
         self.assertEqual(
-            ghark.github._retry_after_seconds(
+            ghark.gh.client._retry_after_seconds(
                 httpx.Response(
                     429, headers={"Retry-After": "  Thu, 01 Jan 2026 00:02:00 -0000  "}
                 ),
@@ -2610,7 +2870,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         )
         # Default clock uses the response's HTTP Date header, not local time.
         self.assertEqual(
-            ghark.github._retry_after_seconds(
+            ghark.gh.client._retry_after_seconds(
                 httpx.Response(
                     403,
                     headers={
@@ -2623,7 +2883,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             46.0,
         )
         self.assertEqual(
-            ghark.github._retry_after_seconds(
+            ghark.gh.client._retry_after_seconds(
                 httpx.Response(
                     429, headers={"Retry-After": "Wed, 31 Dec 2025 23:59:00 GMT"}
                 ),
@@ -2633,7 +2893,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         )
         # force_reset=True honors X-RateLimit-Reset even when Remaining is non-zero.
         self.assertEqual(
-            ghark.github._retry_after_seconds(
+            ghark.gh.client._retry_after_seconds(
                 httpx.Response(
                     200,
                     headers={
@@ -2647,7 +2907,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             46.0,
         )
         self.assertEqual(
-            ghark.github._retry_after_seconds(
+            ghark.gh.client._retry_after_seconds(
                 httpx.Response(
                     403,
                     headers={
@@ -2675,7 +2935,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(headers=headers):
                 self.assertIsNone(
-                    ghark.github._retry_after_seconds(
+                    ghark.gh.client._retry_after_seconds(
                         httpx.Response(403, headers=headers), now=now
                     )
                 )
@@ -2764,7 +3024,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(case=label):
                 client = await _mock_client(lambda _, resp=response: resp)
                 try:
-                    with self.assertRaises(ghark.github.GitHubError) as ctx:
+                    with self.assertRaises(ghark.gh.GitHubError) as ctx:
                         await client.observation(watch)
                 finally:
                     await client.close()
@@ -2800,7 +3060,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
 
         rest_client = await _mock_client(rest_429)
         try:
-            with self.assertRaises(ghark.github.GitHubError) as ctx:
+            with self.assertRaises(ghark.gh.GitHubError) as ctx:
                 await rest_client.observation(watch)
         finally:
             await rest_client.close()
@@ -2814,7 +3074,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
 
         transport_client = await _mock_client(fail_transport)
         try:
-            with self.assertRaises(ghark.github.GitHubError) as ctx:
+            with self.assertRaises(ghark.gh.GitHubError) as ctx:
                 await transport_client.observation(watch)
         finally:
             await transport_client.close()
@@ -2858,7 +3118,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
 
         single_client = await _mock_client(rate_limited_response)
         try:
-            with self.assertRaises(ghark.github.GitHubError) as ctx:
+            with self.assertRaises(ghark.gh.GitHubError) as ctx:
                 await single_client.observation(watches[0])
         finally:
             await single_client.close()
@@ -2877,7 +3137,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
 
         batch_client = await _mock_client(counting_rate_limit)
         try:
-            with unittest.mock.patch.object(ghark.github, "_BATCH_QUERY_SIZE", 2):
+            with unittest.mock.patch.object(ghark.gh.client, "_BATCH_QUERY_SIZE", 2):
                 results = await batch_client.observations(watches)
         finally:
             await batch_client.close()
@@ -2885,8 +3145,8 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, 1)
         for pr in prs:
             err = results[pr]
-            self.assertIsInstance(err, ghark.github.GitHubError)
-            assert isinstance(err, ghark.github.GitHubError)
+            self.assertIsInstance(err, ghark.gh.GitHubError)
+            assert isinstance(err, ghark.gh.GitHubError)
             self.assertEqual(err.retry_after, 121.0)
             self.assertTrue(err.transient)
             self.assertTrue(err.rate_limited)
@@ -2906,7 +3166,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         try:
-            with self.assertRaises(ghark.github.GitHubError) as ctx:
+            with self.assertRaises(ghark.gh.GitHubError) as ctx:
                 await msg_client.observation(watches[0])
         finally:
             await msg_client.close()
@@ -2935,8 +3195,8 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         for pr in prs:
             err = results[pr]
-            self.assertIsInstance(err, ghark.github.GitHubError)
-            assert isinstance(err, ghark.github.GitHubError)
+            self.assertIsInstance(err, ghark.gh.GitHubError)
+            assert isinstance(err, ghark.gh.GitHubError)
             self.assertTrue(err.rate_limited)
             self.assertEqual(err.retry_after, retry_after)
 
@@ -2955,7 +3215,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
 
         client_403 = await _mock_client(secondary_403)
         try:
-            with unittest.mock.patch.object(ghark.github, "_BATCH_QUERY_SIZE", 2):
+            with unittest.mock.patch.object(ghark.gh.client, "_BATCH_QUERY_SIZE", 2):
                 res_403 = await client_403.observations(watches)
         finally:
             await client_403.close()
@@ -2972,7 +3232,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
 
         outage_client = await _mock_client(chunk_502)
         try:
-            with unittest.mock.patch.object(ghark.github, "_BATCH_QUERY_SIZE", 2):
+            with unittest.mock.patch.object(ghark.gh.client, "_BATCH_QUERY_SIZE", 2):
                 res_outage = await outage_client.observations(watches)
         finally:
             await outage_client.close()
@@ -3019,7 +3279,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
 
         rest_client = await _mock_client(rest_limit_mid_batch)
         try:
-            with unittest.mock.patch.object(ghark.github, "_BATCH_QUERY_SIZE", 3):
+            with unittest.mock.patch.object(ghark.gh.client, "_BATCH_QUERY_SIZE", 3):
                 res_rest = await rest_client.observations(watches)
         finally:
             await rest_client.close()
@@ -3067,7 +3327,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
 
         fc_client = await _mock_client(failed_checks_429)
         try:
-            with unittest.mock.patch.object(ghark.github, "_BATCH_QUERY_SIZE", 2):
+            with unittest.mock.patch.object(ghark.gh.client, "_BATCH_QUERY_SIZE", 2):
                 res_fc = await fc_client.observations(watches)
         finally:
             await fc_client.close()
@@ -3093,7 +3353,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         fb_client = await _mock_client(fallback_429)
         try:
             with (
-                unittest.mock.patch.object(ghark.github, "_BATCH_QUERY_SIZE", 2),
+                unittest.mock.patch.object(ghark.gh.client, "_BATCH_QUERY_SIZE", 2),
                 self.assertLogs("ghark", "WARNING"),
             ):
                 res_fb = await fb_client.observations(watches)
@@ -3117,7 +3377,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             lambda _: httpx.Response(200, json={"errors": [{"message": None}]})
         )
         try:
-            with self.assertRaises(ghark.github.GitHubError) as ctx:
+            with self.assertRaises(ghark.gh.GitHubError) as ctx:
                 await null_msg_client.observation(watch)
         finally:
             await null_msg_client.close()
@@ -3148,7 +3408,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
                 )
                 try:
                     with self.assertRaisesRegex(
-                        ghark.github.GitHubError, "cursor did not advance"
+                        ghark.gh.GitHubError, "cursor did not advance"
                     ):
                         await client.observation(watch)
                 finally:
@@ -3171,7 +3431,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
                 )
                 try:
                     with self.assertRaisesRegex(
-                        ghark.github.GitHubError, "cursor did not advance"
+                        ghark.gh.GitHubError, "cursor did not advance"
                     ):
                         await client.viewer_pull_requests()
                 finally:
@@ -3331,7 +3591,7 @@ class RecordedGitHubTests(unittest.IsolatedAsyncioTestCase):
 
         record = events_payload["data"]["repository"]["pullRequest"]
         open_snapshot = dataclasses.replace(
-            ghark.github._snapshot(record),
+            ghark.gh.schema.parse_snapshot(record),
             status=ghark.models.PullRequestStatus.OPEN,
         )
         state.subscribe(
@@ -3510,7 +3770,7 @@ class ReviewerRequestTests(unittest.TestCase):
         self.assertFalse(_event("CHECKS").actionable)
 
     def test_pending_review_is_not_reported(self) -> None:
-        entries = ghark.github._timeline_entries(
+        entries = ghark.gh.schema.parse_timeline(
             [
                 {"__typename": "PullRequestReview", "state": "PENDING", "body": ""},
                 {"__typename": "PullRequestReview", "state": "COMMENTED", "body": "x"},
@@ -3891,7 +4151,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                         ),
                         (),
                     ),
-                    pr_limited: ghark.github.GitHubError(
+                    pr_limited: ghark.gh.GitHubError(
                         "429 Too Many Requests",
                         retry_after=retry_after,
                         transient=True,
@@ -3956,7 +4216,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                 self, watch: ghark.models.WatchState
             ) -> ghark.models.PollResult:
                 if fail:
-                    raise ghark.github.GitHubError("502 Bad Gateway", transient=True)
+                    raise ghark.gh.GitHubError("502 Bad Gateway", transient=True)
                 cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
                 return ghark.models.PollResult(_snapshot(), "c1", cursor, (), ())
 
@@ -4017,9 +4277,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
             ) -> dict[ghark.models.PullRequestRef, ghark.models.PollResult | Exception]:
                 return {
                     pr_ok: ghark.models.PollResult(_snapshot(), "c0", cursor, (), ()),
-                    pr_missing: ghark.github.GitHubError(
-                        "404 Not Found", transient=False
-                    ),
+                    pr_missing: ghark.gh.GitHubError("404 Not Found", transient=False),
                 }
 
         poller = ghark.watcher.PullRequestPoller(
@@ -4042,7 +4300,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         outcomes = iter(
             [
-                ghark.github.GitHubError(
+                ghark.gh.GitHubError(
                     "429 Too Many Requests",
                     retry_after=90.0,
                     transient=True,
@@ -4142,7 +4400,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         class LazyViewerGitHub(_SingleObservationGitHub):
             async def viewer_login(self) -> str:
                 if fail_viewer:
-                    raise ghark.github.GitHubError(
+                    raise ghark.gh.GitHubError(
                         "429 Too Many Requests",
                         retry_after=60.0,
                         transient=True,
@@ -4230,7 +4488,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                         ),
                         (),
                     ),
-                    pr_limited: ghark.github.GitHubError(
+                    pr_limited: ghark.gh.GitHubError(
                         "403 Forbidden",
                         retry_after=None,
                         transient=True,
@@ -4267,7 +4525,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
             async def observation(
                 self, watch: ghark.models.WatchState
             ) -> ghark.models.PollResult:
-                raise ghark.github.GitHubError(
+                raise ghark.gh.GitHubError(
                     "503 Service Unavailable",
                     retry_after=45.0,
                     transient=True,
@@ -4318,7 +4576,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                         ),
                         (),
                     )
-                raise ghark.github.GitHubError("502 Bad Gateway", transient=True)
+                raise ghark.gh.GitHubError("502 Bad Gateway", transient=True)
 
         poller = ghark.watcher.PullRequestPoller(
             github=Pass2FailsGitHub(),  # type: ignore[arg-type]
@@ -4347,7 +4605,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         for pr in prs:
             state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor))
 
-        shared_err = ghark.github.GitHubError("502 Bad Gateway", transient=True)
+        shared_err = ghark.gh.GitHubError("502 Bad Gateway", transient=True)
 
         class SharedErrorGitHub:
             async def observations(
@@ -5610,9 +5868,9 @@ class SessionStoreTests(unittest.TestCase):
     def test_store_and_hook_layer_import_isolation(self) -> None:
         store_script = (
             "import sys, ghark.store; "
-            "forbidden = {'graphql_query', 'jinja2', 'ghark.gql', 'ghark.github', "
-            "'ghark.wake', 'ghark.session', 'ghark.server', 'ghark.config', "
-            "'httpx', 'anyio', 'mcp'}; "
+            "forbidden = {'graphql_query', 'jinja2', 'ghark.gh.gql', "
+            "'ghark.gh.client', 'ghark.gh.git', 'ghark.wake', 'ghark.session', "
+            "'ghark.server', 'ghark.config', 'httpx', 'anyio', 'mcp'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"
         )
@@ -5621,8 +5879,9 @@ class SessionStoreTests(unittest.TestCase):
         hooks_wake_script = (
             "import sys, ghark.hooks, ghark.wake; "
             "forbidden = {'pydantic', 'graphql_query', 'jinja2', 'httpx', 'mcp', "
-            "'anyio', 'ghark.store', 'ghark.github', 'ghark.gql', 'ghark.config', "
-            "'ghark.session', 'ghark.server'}; "
+            "'anyio', 'ghark.store', 'ghark.gh', 'ghark.gh.client', 'ghark.gh.gql', "
+            "'ghark.gh.git', 'ghark.gh.schema', 'ghark.config', 'ghark.session', "
+            "'ghark.server'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"
         )
@@ -5633,8 +5892,8 @@ class SessionStoreTests(unittest.TestCase):
         core_script = (
             "import sys, ghark.models, ghark.session; "
             "forbidden = {'pydantic', 'graphql_query', 'jinja2', 'httpx', 'mcp', "
-            "'anyio', 'ghark.store', 'ghark.github', 'ghark.gql', 'ghark.config', "
-            "'ghark.server'}; "
+            "'anyio', 'ghark.store', 'ghark.gh', 'ghark.gh.client', 'ghark.gh.gql', "
+            "'ghark.gh.git', 'ghark.gh.schema', 'ghark.config', 'ghark.server'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"
         )
@@ -6236,8 +6495,8 @@ def _fixture(name: str) -> Any:
 
 async def _mock_client(
     respond: Callable[[httpx.Request], httpx.Response],
-) -> ghark.github.GitHubClient:
-    client = ghark.github.GitHubClient("test-token")
+) -> ghark.gh.client.GitHubClient:
+    client = ghark.gh.client.GitHubClient("test-token")
     await client._client.aclose()
     client._client = httpx.AsyncClient(
         transport=httpx.MockTransport(respond),

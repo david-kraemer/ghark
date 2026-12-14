@@ -26,7 +26,7 @@ Layer 4 (Composition / CLI):   __main__.py, server.py, cli.py (Track 4)
                                       │
 Layer 3 (Coordination):        watcher.py
                                       │
-Layer 2 (Adapters & Config):   github.py, github_schema.py, gql.py, git.py,
+Layer 2 (Adapters & Config):   gh/{client,schema,gql,git}.py,
                                channel.py, discovery.py, store.py, config.py
                                       │
 Layer 1 (Core State & Stdlib): session.py, wake.py, hooks.py
@@ -45,36 +45,40 @@ Specific module rules:
   `async`/`await`, no I/O, no `os.environ`.
 - **`hooks.py` and `wake.py` (Layer 1)**: Import only `models.py` and stdlib
   (never `httpx`, `mcp`, `anyio`, `pydantic`, `graphql_query`, `jinja2`,
-  `typer`, `github.py`, `github_schema.py`, `gql.py`, `git.py`, `store.py`, or
-  `config.py`). `ghark/__init__.py` must remain empty/side-effect-free so hook
-  entry points (`ghark-hook-*`) never transitively import third-party packages.
-  Shared stdlib filesystem primitives (such as `write_text_atomic`) live in
-  Layer 1 so `wake.py`, `store.py`, and `cli.py` reuse one implementation.
-- **`git.py` (Layer 2)**: Owns local `git` and `gh` subprocess helpers
+  `typer`, `gh.*`, `store.py`, or `config.py`). `ghark/__init__.py` must remain
+  empty/side-effect-free so hook entry points (`ghark-hook-*`) never
+  transitively import third-party packages. Shared stdlib filesystem primitives
+  (such as `write_text_atomic`) live in Layer 1 so `wake.py`, `store.py`, and
+  `cli.py` reuse one implementation.
+- **`gh/__init__.py` (Layer 2)**: Zero imports (defines only the package-level
+  `GitHubError` exception with stdlib-only types) so importing `gh.git` never
+  transitively pulls `httpx`, `pydantic`, or `graphql_query` into `config.py`,
+  `discovery.py`, or `cli.py`.
+- **`gh/git.py` (Layer 2)**: Owns local `git` and `gh` subprocess helpers
   (`git*`, `gh*`, `github_token`). Depends only on stdlib and `anyio` so
   `config.py`, `discovery.py`, and `cli.py` (`ghark doctor`) never transitively
   import `httpx`, `pydantic`, or `graphql_query`.
-- **`gql.py` (Layer 2)**: Declarative, composable GraphQL query builders using
-  `graphql_query`, `models.py`, and stdlib only. Serves as the codebase's
+- **`gh/gql.py` (Layer 2)**: Declarative, composable GraphQL query builders
+  using `graphql_query`, `models.py`, and stdlib only. Serves as the codebase's
   exemplar for top-down layout and idiomatic Python builders.
-- **`github_schema.py` (Layer 2)**: Pydantic v2 wire-response models for GitHub
-  GraphQL and REST payloads (the inbound mirror of `gql.py`) plus shared
+- **`gh/schema.py` (Layer 2)**: Pydantic v2 wire-response models for GitHub
+  GraphQL and REST payloads (the inbound mirror of `gh/gql.py`) plus shared
   tolerant-enum coercion reused by `store.py`. Imports only `pydantic`,
   `models.py`, and stdlib.
-- **`store.py` (Layer 2)**: Uses `pydantic` (and shared tolerant-enum helpers)
-  for versioned `.state.json` schema validation, imports only `models.py`,
-  `github_schema.py` (or shared schema helpers), and Layer 1 `write_text_atomic`
-  internally, and takes `state_dir: pathlib.Path` explicitly rather than reading
+- **`store.py` (Layer 2)**: Uses `pydantic` (and shared tolerant-enum helpers
+  from `gh/schema.py`) for versioned `.state.json` schema validation, imports
+  only `models.py`, `gh/schema.py`, and Layer 1 `write_text_atomic` internally,
+  and takes `state_dir: pathlib.Path` explicitly rather than reading
   `os.environ` directly.
-- **`github.py` / `channel.py` / `discovery.py` (Layer 2)**: Own external
-  transports (`github.py` HTTP/GraphQL client, ETag cache, rate-limit handling,
-  and batch orchestration; `channel.py` MCP channel push) and checkout matching
-  (`discovery.py` over `git.py`), translating validated wire payloads into
-  frozen `models.py` records. Must never mutate `SessionState` or read/write
-  wake flags.
+- **`gh/client.py` / `channel.py` / `discovery.py` (Layer 2)**: Own external
+  transports (`gh/client.py` HTTP/GraphQL client, ETag cache, rate-limit
+  handling, and batch orchestration; `channel.py` MCP channel push) and
+  checkout matching (`discovery.py` over `gh/git.py`), translating validated
+  wire payloads into frozen `models.py` records. Must never mutate
+  `SessionState` or read/write wake flags.
 - **`config.py` (Layer 2)**: Translates environment variables into frozen
-  `Settings`, reading tokens via `git.py` (never importing `github.py`). No
-  Layer 0 or Layer 1 module may import `config.py`.
+  `Settings`, reading tokens via `gh/git.py` (never importing `gh/client.py`).
+  No Layer 0 or Layer 1 module may import `config.py`.
 - **`watcher.py` (Layer 3)**: Coordinates polling, backoff (`BackoffPolicy`),
   flagging, and channel delivery. Must never hold a second copy of
   subscriptions, cursors, or queues.
@@ -251,7 +255,7 @@ silently drop events.
 
 ### C9. Code Craft, Module Layout, and Library Boundaries
 
-`ghark/gql.py` is the reference exemplar for module structure and Python style
+`ghark/gh/gql.py` is the reference exemplar for module structure and Python style
 across the codebase:
 
 - **Top-down ("newspaper") organization**: Every module opens with its public
@@ -437,20 +441,24 @@ layouts.
      (case-insensitive, numeric PR order) in `models.py`, removing copies in
      `config.py`, `session.py`, `discovery.py`, and `store.py`.
 
-2. **Split `github.py` into `git.py`, `github_schema.py`, and lean `github.py` (`git.py`, `github_schema.py`, `github.py`, `config.py`, `discovery.py`, `store.py`)**:
-   - Extract `ghark/git.py` (`git*`, `gh*`, `github_token`), breaking the
-     `config.py → github.py` and `discovery.py → github.py` subprocess coupling.
-   - Add `ghark/github_schema.py` with Pydantic v2 wire-response models
-     (inbound mirror of `gql.py`), replacing ~230 lines of handrolled `_str` /
-     `_dict` / `_dict_nodes` dict-scraping in `github.py`. Validate list nodes
-     individually via `TypeAdapter` to preserve `C4` cursor-advancing fault
-     isolation, share one tolerant-enum validator with `store.py`, and add a
-     unit test asserting every `__typename` requested in `gql.py` has a matching
-     response schema.
-   - Replace raw 3- and 4-tuples in `github.py` (`_post_graphql`,
-     `_graphql_batch`, `_review_comment_records`) with frozen `_GraphqlResponse`
-     and `_CommentPage` records, decompose `_finish_observation()` into focused
-     steps, and source version metadata from `importlib.metadata`.
+2. **Restructure GitHub & git adapters into `ghark/gh/` (`gh/{__init__,git,gql,schema,client}.py`, `config.py`, `discovery.py`, `store.py`, `watcher.py`, `server.py`)**:
+   - Create `ghark/gh/` with a zero-import `gh/__init__.py` (defining only
+     package-level `GitHubError`, so `gh.git` stays lightweight and decoupled
+     from `gh.client`).
+   - Move `ghark/gql.py` → `ghark/gh/gql.py`.
+   - Extract `ghark/gh/git.py` (`git*`, `gh*`, `github_token`), breaking the
+     `config.py → gh.client` and `discovery.py → gh.client` subprocess coupling.
+   - Add `ghark/gh/schema.py` with Pydantic v2 wire-response models (inbound
+     mirror of `gh/gql.py`), replacing ~230 lines of handrolled `_str` /
+     `_dict` / `_dict_nodes` dict-scraping. Validate list nodes individually
+     via `TypeAdapter` to preserve `C4` cursor-advancing fault isolation, share
+     one tolerant-enum validator with `store.py`, and add a unit test asserting
+     every `__typename` requested in `gh/gql.py` has a matching response schema.
+   - Replace `ghark/github.py` with lean `ghark/gh/client.py`: replace raw 3-
+     and 4-tuples (`_post_graphql`, `_graphql_batch`, `_review_comment_records`)
+     with frozen `_GraphqlResponse` and `_CommentPage` records, decompose
+     `_finish_observation()` into focused steps, follow top-down layout, and
+     source version metadata from `importlib.metadata`.
 
 3. **`SessionService` + Pydantic MCP tool schemas + top-down layout (`server.py`)**:
    - Extract a cohesive `SessionService` owning `(state, github, settings,
@@ -482,8 +490,8 @@ layouts.
 
 **Constraints exercised**: C1, C2, C4, C7, C8, C9.
 
-**Done when**: Every module follows top-down layout (`gql.py` exemplar);
-`github.py` has zero manual dict-scraping or raw multi-tuples and no longer
+**Done when**: Every module follows top-down layout (`gh/gql.py` exemplar);
+`gh/client.py` has zero manual dict-scraping or raw multi-tuples and no longer
 owns `git`/`gh` subprocesses; `ActivityEvent` carries typed `ActivityDetail`
 payloads with zero pre-formatted prose on creation; `server.py` has zero
 handrolled JSON-Schema dicts or dual `persister` branches; strict `ruff` and
@@ -498,7 +506,7 @@ and merge conflicts by default, with opt-in triggers for other workflows) and
 remove manual JSON setup friction.
 
 **Changes**:
-1. **Trigger model & configuration (`models.py`, `gql.py`, `github_schema.py`, `config.py`, `session.py`, `watcher.py`, `wake.py`)**:
+1. **Trigger model & configuration (`models.py`, `gh/gql.py`, `gh/schema.py`, `config.py`, `session.py`, `watcher.py`, `wake.py`)**:
    - Introduce `WakeTrigger(StrEnum)` and configurable defaults via
      `GHARK_WAKE_ON` (supporting explicit lists or delta modifiers like
      `+approved,-conflict`) plus optional per-PR `wake_on` and `reviewers`
@@ -506,8 +514,8 @@ remove manual JSON setup friction.
    - Generalize `wake.raise_flag()` and `wake.wake_message()` to be data-driven
      over `Mapping[WakeTrigger, Sequence[PullRequestRef]]` rather than hardcoding
      per-trigger keyword arguments and `if` branches.
-   - Add new timeline event fragments in `gql.py` paired 1-to-1 with response
-     models in `github_schema.py` and typed `ActivityDetail` variants in
+   - Add new timeline event fragments in `gh/gql.py` paired 1-to-1 with
+     response models in `gh/schema.py` and typed `ActivityDetail` variants in
      `models.py`.
 
    | Tier | Triggers | Default | Notes / Guardrails |
@@ -520,14 +528,14 @@ remove manual JSON setup friction.
    - Recognize an optional invisible HTML marker (`<!-- ghark:agent -->`)
      alongside `CLAUDE_SIGNATURE` in the shared `has_agent_signature()` helper
      so Codex and other agents can reply without self-wake loops.
-3. **Setup, diagnostics, and inspection (`cli.py`, `server.py`, `git.py`)**:
+3. **Setup, diagnostics, and inspection (`cli.py`, `server.py`, `gh/git.py`)**:
    - Build `cli.py` with `typer` (defaulting to `serve` for backwards
      compatibility):
      - `ghark setup`: Idempotently installs/updates `ghark`'s Claude Code hooks
        in `~/.claude/settings.json` (or `--project`) via shared
        `write_text_atomic()` using direct console-script paths rather than
        `uv run` to eliminate per-call `uv` overhead and venv lock contention.
-     - `ghark doctor`: Uses `git.py` and state inspection to check GitHub
+     - `ghark doctor`: Uses `gh/git.py` and state inspection to check GitHub
        auth/token scopes, `gh` availability, hook wiring, state dir permissions,
        and active leases.
    - Optional `poll_now` / `status` MCP tools on `SessionService` (trigger an
