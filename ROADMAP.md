@@ -26,9 +26,9 @@ Layer 4 (Composition / CLI):   __main__.py, server.py, cli.py (Track 4)
                                       │
 Layer 3 (Coordination):        watcher.py
                                       │
-Layer 2 (Adapters & Config):   github.py, channel.py, discovery.py, config.py
+Layer 2 (Adapters & Config):   github.py, channel.py, discovery.py, store.py, config.py
                                       │
-Layer 1 (Core State & Stdlib): session.py, store.py (Track 3), wake.py, hooks.py
+Layer 1 (Core State & Stdlib): session.py, wake.py, hooks.py
                                       │
 Layer 0 (Pure Domain):         models.py
 ```
@@ -40,12 +40,15 @@ Specific module rules:
   never perform I/O, read `os.environ`, or read wall-clock time (`datetime.now`).
 - **`session.py` (Layer 1)**: Imports only `models.py` and stdlib. No
   `async`/`await`, no I/O, no `os.environ`.
-- **`hooks.py`, `wake.py`, and `store.py` (Layer 1)**: Import only `models.py`
-  and stdlib (never `httpx`, `mcp`, `anyio`, `github.py`, or `config.py`).
-  `ghark/__init__.py` must remain empty/side-effect-free so hook entry points
-  (`ghark-hook-*`) never transitively import third-party packages.
-- **`store.py` (Track 3)**: Takes `state_dir: pathlib.Path` explicitly rather
-  than reading environment variables directly.
+- **`hooks.py` and `wake.py` (Layer 1)**: Import only `models.py` and stdlib
+  (never `httpx`, `mcp`, `anyio`, `pydantic`, `graphql_query`, `jinja2`,
+  `github.py`, `store.py`, or `config.py`). `ghark/__init__.py` must remain
+  empty/side-effect-free so hook entry points (`ghark-hook-*`) never
+  transitively import third-party packages.
+- **`store.py` (Layer 2)**: Uses `pydantic` for versioned `.state.json` schema
+  validation, imports only `models.py` internally, and takes
+  `state_dir: pathlib.Path` explicitly rather than reading `os.environ`
+  directly.
 - **`github.py` / `channel.py` / `discovery.py` (Layer 2)**: Own external
   transports and subprocess adapters, translating raw responses into frozen
   `models.py` records. Must never mutate `SessionState` or read/write wake
@@ -316,8 +319,9 @@ worktrees work out of the box, and move `.pending` to a versioned JSON protocol.
 
 **Changes**:
 1. **Per-session state store (`store.py`, `server.py`, `wake.py`)**:
-   - Add stdlib-only `ghark/store.py` (Layer 1, imports `models.py` only) to
-     serialize/deserialize `SessionState`'s watches and `reviewers` to
+   - Add `ghark/store.py` (Layer 2, uses `pydantic` for schema validation and
+     imports `models.py` only internally) to serialize/deserialize
+     `SessionState`'s watches and `reviewers` to
      `<state_dir>/<session>.state.json` (`"version": 1`) using atomic replace.
    - Implement **commit-on-drain**: maintain a dedicated `_committed` watch map
      inside `SessionState` updated only on `subscribe` (adds the new PR),

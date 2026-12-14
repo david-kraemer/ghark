@@ -5103,15 +5103,81 @@ class SessionStoreTests(unittest.TestCase):
         (committed_after,) = state.committed_watches()
         self.assertEqual(committed_after.timeline_cursor, "c2")
 
-    def test_store_module_imports_only_stdlib_and_models(self) -> None:
-        script = (
+    def test_load_rejects_integer_timestamps_and_degrades_non_list_reviewers(
+        self,
+    ) -> None:
+        valid_entry = {
+            "pr": {"owner": "owner", "repo": "repo", "number": 1},
+            "snapshot": {
+                "status": "OPEN",
+                "mergeable": "MERGEABLE",
+                "merge_state": "CLEAN",
+                "head_oid": "abc",
+                "checks": "SUCCESS",
+                "title": "Title",
+                "url": "https://github.com/owner/repo/pull/1",
+            },
+            "timeline_cursor": "c1",
+            "review_cursor": "2026-01-01T00:05:00+00:00",
+            "subscribed_at": "2026-01-01T00:00:00+00:00",
+            "seen_comment_ids": [],
+            "pending_review_ids": [],
+            "updated_at": "",
+        }
+        int_timestamp_entry = {
+            **valid_entry,
+            "pr": {"owner": "owner", "repo": "repo", "number": 2},
+            "review_cursor": 1700000000,
+        }
+        path = ghark.store.state_file(self.state_dir, "s-int-ts")
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "reviewers": "alice",
+                    "watches": [int_timestamp_entry, valid_entry],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertLogs("ghark", "WARNING") as logs:
+            loaded = ghark.store.load_session(self.state_dir, "s-int-ts")
+        assert loaded is not None
+        self.assertEqual(loaded.reviewers, frozenset())
+        self.assertEqual(
+            [watch.pr for watch in loaded.watches],
+            [ghark.models.PullRequestRef("owner", "repo", 1)],
+        )
+        self.assertTrue(
+            any("malformed reviewers" in line.lower() for line in logs.output),
+            logs.output,
+        )
+        self.assertTrue(
+            any("malformed watch entry" in line.lower() for line in logs.output),
+            logs.output,
+        )
+
+    def test_store_and_hook_layer_import_isolation(self) -> None:
+        store_script = (
             "import sys, ghark.store; "
-            "forbidden = {'httpx', 'mcp', 'anyio', 'ghark.wake', 'ghark.config', "
-            "'ghark.github', 'ghark.session'}; "
+            "forbidden = {'httpx', 'mcp', 'anyio', 'ghark.mcp', 'ghark.wake', "
+            "'ghark.config', 'ghark.github', 'ghark.session', 'ghark.server'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"
         )
-        subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
+        subprocess.run([sys.executable, "-c", store_script], check=True, timeout=30)
+
+        hooks_wake_script = (
+            "import sys, ghark.hooks, ghark.wake; "
+            "forbidden = {'pydantic', 'graphql_query', 'jinja2', 'httpx', 'mcp', "
+            "'anyio', 'ghark.store', 'ghark.github', 'ghark.config', "
+            "'ghark.session', 'ghark.server'}; "
+            "loaded = sorted(forbidden.intersection(sys.modules)); "
+            "assert not loaded, loaded"
+        )
+        subprocess.run(
+            [sys.executable, "-c", hooks_wake_script], check=True, timeout=30
+        )
 
 
 class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
