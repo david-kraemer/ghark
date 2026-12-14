@@ -5,9 +5,11 @@ import datetime
 import email.utils
 import enum
 import logging
+import math
 import os
 import pathlib
 import subprocess
+import time
 from collections.abc import Sequence
 from typing import Any, TypeVar
 
@@ -45,6 +47,17 @@ logger = logging.getLogger("ghark")
 
 class GitHubError(RuntimeError):
     """A GitHub API request failed or returned invalid data."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after: float | None = None,
+        transient: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.transient = transient
 
 
 def github_token() -> str:
@@ -142,21 +155,48 @@ class GitHubClient:
         results: dict[PullRequestRef, PollResult | Exception] = {}
         for start in range(0, len(watches), _BATCH_QUERY_SIZE):
             chunk = watches[start : start + _BATCH_QUERY_SIZE]
-            await self._observe_chunk(chunk, results)
+            rate_error = await self._observe_chunk(chunk, results)
+            if rate_error is not None:
+                for watch in watches[start + _BATCH_QUERY_SIZE :]:
+                    results[watch.pr] = rate_error
+                break
         return results
 
     async def _observe_chunk(
         self,
         chunk: Sequence[WatchState],
         results: dict[PullRequestRef, PollResult | Exception],
-    ) -> None:
+    ) -> GitHubError | None:
         query, variables = _batch_activity_query(chunk)
         try:
-            data, errors, server_now = await self._graphql_batch(query, variables)
+            data, errors, server_now, rate_limit_retry = await self._graphql_batch(
+                query, variables
+            )
         except Exception as exc:
             for watch in chunk:
                 results[watch.pr] = exc
-            return
+            if isinstance(exc, GitHubError) and (
+                exc.retry_after is not None
+                or (
+                    exc.transient
+                    and ("429" in str(exc) or "rate limit" in str(exc).lower())
+                )
+            ):
+                return exc
+            return None
+
+        if _has_rate_limit_error(errors):
+            detail = "; ".join(
+                _str(error, "message", "GraphQL error") for error in errors
+            )
+            rate_error = GitHubError(
+                detail or "GraphQL rate limit exceeded",
+                retry_after=rate_limit_retry,
+                transient=True,
+            )
+            for watch in chunk:
+                results[watch.pr] = rate_error
+            return rate_error
 
         aliases = {f"pr{i}" for i in range(len(chunk))}
         alias_errors: dict[str, list[str]] = {}
@@ -193,7 +233,7 @@ class GitHubClient:
                     results[watch.pr] = await self.observation(watch)
                 except Exception as exc:
                     results[watch.pr] = exc
-            return
+            return None
 
         if untargeted_errors:
             logger.warning(
@@ -221,6 +261,7 @@ class GitHubClient:
                 )
             except Exception as exc:
                 results[watch.pr] = exc
+        return None
 
     async def _finish_observation(
         self,
@@ -319,7 +360,7 @@ class GitHubClient:
 
     async def _post_graphql(
         self, query: str, variables: dict[str, Any]
-    ) -> tuple[dict[str, Any], datetime.datetime]:
+    ) -> tuple[dict[str, Any], datetime.datetime, float | None]:
         try:
             response = await self._client.post(
                 _GRAPHQL_URL,
@@ -327,22 +368,33 @@ class GitHubClient:
             )
             response.raise_for_status()
             result = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
+        except httpx.HTTPError as exc:
+            raise _http_error(exc, "GitHub request failed") from exc
+        except ValueError as exc:
             raise GitHubError(f"GitHub request failed: {exc}") from exc
         if not isinstance(result, dict):
             raise GitHubError("GitHub returned an invalid GraphQL response.")
-        return result, _response_time(response)
+        return result, _response_time(response), _retry_after_seconds(response)
 
     async def _graphql_with_time(
         self, query: str, variables: dict[str, Any]
     ) -> tuple[dict[str, Any], datetime.datetime]:
-        result, server_now = await self._post_graphql(query, variables)
+        result, server_now, rate_limit_retry = await self._post_graphql(
+            query, variables
+        )
         if errors := result.get("errors"):
+            error_list = errors if isinstance(errors, list) else [errors]
             detail = "; ".join(
                 error.get("message", "GraphQL error")
-                for error in errors
+                for error in error_list
                 if isinstance(error, dict)
             )
+            if _has_rate_limit_error(error_list):
+                raise GitHubError(
+                    detail or "GraphQL rate limit exceeded",
+                    retry_after=rate_limit_retry,
+                    transient=True,
+                )
             raise GitHubError(detail or "GraphQL error")
         data = result.get("data")
         if not isinstance(data, dict):
@@ -351,8 +403,10 @@ class GitHubClient:
 
     async def _graphql_batch(
         self, query: str, variables: dict[str, Any]
-    ) -> tuple[dict[str, Any], list[dict[str, Any]], datetime.datetime]:
-        result, server_now = await self._post_graphql(query, variables)
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], datetime.datetime, float | None]:
+        result, server_now, rate_limit_retry = await self._post_graphql(
+            query, variables
+        )
         raw_data = result.get("data")
         data = raw_data if isinstance(raw_data, dict) else {}
         raw_errors = result.get("errors")
@@ -365,7 +419,7 @@ class GitHubClient:
             errors = [{"message": "GraphQL error"}]
         else:
             errors = []
-        return data, errors, server_now
+        return data, errors, server_now, rate_limit_retry
 
     async def _review_comment_records(
         self,
@@ -401,7 +455,9 @@ class GitHubClient:
                 if len(records) < _REVIEW_COMMENT_PAGE_SIZE:
                     return comments, page1_etag, False
                 page += 1
-        except (httpx.HTTPError, ValueError) as exc:
+        except httpx.HTTPError as exc:
+            raise _http_error(exc, "GitHub review comment request failed") from exc
+        except ValueError as exc:
             raise GitHubError(f"GitHub review comment request failed: {exc}") from exc
 
 
@@ -603,6 +659,80 @@ def _response_time(response: httpx.Response) -> datetime.datetime:
                 return parsed.replace(tzinfo=datetime.UTC)
             return parsed.astimezone(datetime.UTC)
     return datetime.datetime.now(datetime.UTC)
+
+
+def _retry_after_seconds(
+    response: httpx.Response, *, now: float | None = None
+) -> float | None:
+    """Return server-requested retry wait in seconds from rate-limit headers."""
+    current = time.time() if now is None else now
+    raw_retry = response.headers.get("Retry-After")
+    if raw_retry:
+        candidate = raw_retry.strip()
+        try:
+            seconds = float(candidate)
+        except ValueError:
+            try:
+                parsed = email.utils.parsedate_to_datetime(candidate)
+            except (TypeError, ValueError):
+                parsed = None
+            if parsed is not None:
+                if parsed.utcoffset() is None:
+                    parsed = parsed.replace(tzinfo=datetime.UTC)
+                return max(0.0, parsed.timestamp() - current)
+        else:
+            if math.isfinite(seconds) and seconds >= 0:
+                return seconds
+
+    remaining = (response.headers.get("X-RateLimit-Remaining") or "").strip()
+    if remaining == "0":
+        raw_reset = response.headers.get("X-RateLimit-Reset")
+        if raw_reset:
+            try:
+                reset = float(raw_reset.strip())
+            except ValueError:
+                return None
+            if math.isfinite(reset):
+                return max(0.0, reset - current) + 1.0
+    return None
+
+
+def _http_error(exc: httpx.HTTPError, prefix: str) -> GitHubError:
+    """Translate an httpx error into a ``GitHubError`` with retry metadata."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        response = exc.response
+        retry_after = (
+            _retry_after_seconds(response)
+            if response.status_code in {403, 429, 503}
+            else None
+        )
+        try:
+            body_text = response.text
+        except httpx.ResponseNotRead:
+            body_text = ""
+        remaining = (response.headers.get("X-RateLimit-Remaining") or "").strip()
+        is_rate_limit = response.status_code == 429 or (
+            response.status_code == 403
+            and (
+                retry_after is not None
+                or remaining == "0"
+                or "rate limit" in body_text.lower()
+            )
+        )
+        transient = is_rate_limit or response.status_code in {500, 502, 503, 504}
+        return GitHubError(
+            f"{prefix}: {exc}", retry_after=retry_after, transient=transient
+        )
+    if isinstance(exc, httpx.TransportError):
+        return GitHubError(f"{prefix}: {exc}", transient=True)
+    return GitHubError(f"{prefix}: {exc}")
+
+
+def _has_rate_limit_error(errors: Sequence[Any]) -> bool:
+    return any(
+        isinstance(error, dict) and error.get("type") == "RATE_LIMITED"
+        for error in errors
+    )
 
 
 def _graphql_variables(pr: PullRequestRef) -> dict[str, str | int]:

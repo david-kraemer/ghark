@@ -2265,6 +2265,279 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         for pr in prs:
             self.assertIsInstance(results[pr], ghark.models.PollResult)
 
+    def test_retry_after_seconds_parses_rate_limit_headers(self) -> None:
+        now = datetime.datetime(2026, 1, 1, 0, 0, 0, tzinfo=datetime.UTC).timestamp()
+
+        self.assertEqual(
+            ghark.github._retry_after_seconds(
+                httpx.Response(429, headers={"Retry-After": "90"}), now=now
+            ),
+            90.0,
+        )
+        self.assertEqual(
+            ghark.github._retry_after_seconds(
+                httpx.Response(429, headers={"Retry-After": "12.5"}), now=now
+            ),
+            12.5,
+        )
+        self.assertEqual(
+            ghark.github._retry_after_seconds(
+                httpx.Response(429, headers={"Retry-After": "0"}), now=now
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            ghark.github._retry_after_seconds(
+                httpx.Response(
+                    429, headers={"Retry-After": "Thu, 01 Jan 2026 00:02:00 GMT"}
+                ),
+                now=now,
+            ),
+            120.0,
+        )
+        self.assertEqual(
+            ghark.github._retry_after_seconds(
+                httpx.Response(
+                    429, headers={"Retry-After": "Wed, 31 Dec 2025 23:59:00 GMT"}
+                ),
+                now=now,
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            ghark.github._retry_after_seconds(
+                httpx.Response(
+                    403,
+                    headers={
+                        "X-RateLimit-Remaining": "0",
+                        "X-RateLimit-Reset": str(int(now + 45)),
+                    },
+                ),
+                now=now,
+            ),
+            46.0,
+        )
+        self.assertEqual(
+            ghark.github._retry_after_seconds(
+                httpx.Response(
+                    403,
+                    headers={
+                        "X-RateLimit-Remaining": "0",
+                        "X-RateLimit-Reset": str(int(now - 10)),
+                    },
+                ),
+                now=now,
+            ),
+            1.0,
+        )
+        for headers in (
+            {},
+            {"X-RateLimit-Remaining": "10", "X-RateLimit-Reset": str(int(now + 45))},
+            {"X-RateLimit-Remaining": "0"},
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "not-a-number"},
+            {"Retry-After": "-5"},
+            {"Retry-After": "nan"},
+            {"Retry-After": "inf"},
+            {"Retry-After": "not-a-date"},
+        ):
+            with self.subTest(headers=headers):
+                self.assertIsNone(
+                    ghark.github._retry_after_seconds(
+                        httpx.Response(403, headers=headers), now=now
+                    )
+                )
+
+    async def test_http_errors_populate_retry_after_and_transient(self) -> None:
+        now = 1_767_225_600.0
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        watch = ghark.models.Baseline(
+            _snapshot(), "c0", cursor, updated_at="2026-01-01T00:00:00Z"
+        ).watch(pr)
+
+        cases: list[tuple[str, httpx.Response, float | None, bool]] = [
+            (
+                "429_retry_after",
+                httpx.Response(429, headers={"Retry-After": "90"}),
+                90.0,
+                True,
+            ),
+            (
+                "403_ratelimit_reset",
+                httpx.Response(
+                    403,
+                    headers={
+                        "X-RateLimit-Remaining": "0",
+                        "X-RateLimit-Reset": str(int(now + 60)),
+                    },
+                ),
+                61.0,
+                True,
+            ),
+            (
+                "403_ratelimit_body",
+                httpx.Response(403, json={"message": "API rate limit exceeded"}),
+                None,
+                True,
+            ),
+            (
+                "403_forbidden",
+                httpx.Response(403, json={"message": "Resource not accessible"}),
+                None,
+                False,
+            ),
+            (
+                "502_bad_gateway",
+                httpx.Response(502),
+                None,
+                True,
+            ),
+            (
+                "503_retry_after",
+                httpx.Response(503, headers={"Retry-After": "45"}),
+                45.0,
+                True,
+            ),
+            (
+                "404_not_found",
+                httpx.Response(404),
+                None,
+                False,
+            ),
+        ]
+
+        for label, response, expected_retry, expected_transient in cases:
+            with self.subTest(case=label):
+                client = await _mock_client(lambda _, resp=response: resp)
+                try:
+                    with (
+                        unittest.mock.patch("ghark.github.time.time", return_value=now),
+                        self.assertRaises(ghark.github.GitHubError) as ctx,
+                    ):
+                        await client.observation(watch)
+                finally:
+                    await client.close()
+                self.assertEqual(ctx.exception.retry_after, expected_retry)
+                self.assertIs(ctx.exception.transient, expected_transient)
+                self.assertNotIn("test-token", str(ctx.exception))
+
+        # REST review comment request propagates the same error metadata.
+        def rest_429(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/graphql":
+                return httpx.Response(
+                    200,
+                    headers={"Date": "Thu, 01 Jan 2026 00:01:00 GMT"},
+                    json={
+                        "data": {
+                            "repository": {
+                                "pullRequest": _pr_payload(
+                                    timeline_items={
+                                        "nodes": [],
+                                        "pageInfo": {
+                                            "hasNextPage": False,
+                                            "endCursor": "c1",
+                                        },
+                                    },
+                                    updated_at="2026-01-01T00:01:00Z",
+                                )
+                            }
+                        }
+                    },
+                )
+            return httpx.Response(429, headers={"Retry-After": "75"})
+
+        rest_client = await _mock_client(rest_429)
+        try:
+            with self.assertRaises(ghark.github.GitHubError) as ctx:
+                await rest_client.observation(watch)
+        finally:
+            await rest_client.close()
+        self.assertEqual(ctx.exception.retry_after, 75.0)
+        self.assertTrue(ctx.exception.transient)
+
+        # Transport errors are marked transient without retry_after.
+        def fail_transport(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("connection refused", request=request)
+
+        transport_client = await _mock_client(fail_transport)
+        try:
+            with self.assertRaises(ghark.github.GitHubError) as ctx:
+                await transport_client.observation(watch)
+        finally:
+            await transport_client.close()
+        self.assertIsNone(ctx.exception.retry_after)
+        self.assertTrue(ctx.exception.transient)
+
+    async def test_graphql_rate_limited_does_not_fall_back_to_per_pr_calls(
+        self,
+    ) -> None:
+        now = 1_767_225_600.0
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        prs = [ghark.models.PullRequestRef("owner", "repo", n) for n in (1, 2, 3)]
+        watches = [
+            ghark.models.Baseline(
+                _snapshot(), "c0", cursor, updated_at="2026-01-01T00:00:00Z"
+            ).watch(pr)
+            for pr in prs
+        ]
+
+        # Single-PR GraphQL RATE_LIMITED raises transient GitHubError with retry_after.
+        def rate_limited_response(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(int(now + 120)),
+                },
+                json={
+                    "errors": [
+                        {
+                            "type": "RATE_LIMITED",
+                            "message": "API rate limit already exceeded for user ID 1.",
+                        }
+                    ]
+                },
+            )
+
+        single_client = await _mock_client(rate_limited_response)
+        try:
+            with (
+                unittest.mock.patch("ghark.github.time.time", return_value=now),
+                self.assertRaises(ghark.github.GitHubError) as ctx,
+            ):
+                await single_client.observation(watches[0])
+        finally:
+            await single_client.close()
+        self.assertEqual(ctx.exception.retry_after, 121.0)
+        self.assertTrue(ctx.exception.transient)
+        self.assertIn("API rate limit already exceeded", str(ctx.exception))
+
+        # Batch observations() must NOT fall back to N per-PR queries or extra chunks.
+        calls = 0
+
+        def counting_rate_limit(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return rate_limited_response(request)
+
+        batch_client = await _mock_client(counting_rate_limit)
+        try:
+            with (
+                unittest.mock.patch("ghark.github.time.time", return_value=now),
+                unittest.mock.patch.object(ghark.github, "_BATCH_QUERY_SIZE", 2),
+            ):
+                results = await batch_client.observations(watches)
+        finally:
+            await batch_client.close()
+
+        self.assertEqual(calls, 1)
+        for pr in prs:
+            err = results[pr]
+            self.assertIsInstance(err, ghark.github.GitHubError)
+            assert isinstance(err, ghark.github.GitHubError)
+            self.assertEqual(err.retry_after, 121.0)
+            self.assertTrue(err.transient)
+
 
 class RecordedGitHubTests(unittest.IsolatedAsyncioTestCase):
     """Drive the poll path with responses recorded from cli/cli#9000."""
@@ -2928,6 +3201,227 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
             self.flag.read_text(),
             "owner/repo#1\nmerged: owner/repo#3\n",
         )
+
+    async def test_rate_limit_backoff_caps_retry_after_logs_warning_and_skips_followup(
+        self,
+    ) -> None:
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        pr_active = ghark.models.PullRequestRef("owner", "repo", 1)
+        pr_limited = ghark.models.PullRequestRef("owner", "repo", 2)
+        state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
+        for pr in (pr_active, pr_limited):
+            state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor))
+
+        calls = 0
+        retry_values = iter([90.0, 10_000.0])
+
+        class RateLimitedGitHub:
+            async def observations(
+                self, watches: list[ghark.models.WatchState]
+            ) -> dict[ghark.models.PullRequestRef, ghark.models.PollResult | Exception]:
+                nonlocal calls
+                calls += 1
+                retry_after = next(retry_values)
+                return {
+                    pr_active: ghark.models.PollResult(
+                        _snapshot(),
+                        f"c{calls}",
+                        cursor,
+                        (
+                            ghark.models.TimelineEntry(
+                                ghark.models.ActivityKind.COMMENT,
+                                actor="reviewer",
+                                body="Got through before limit.",
+                            ),
+                        ),
+                        (),
+                    ),
+                    pr_limited: ghark.github.GitHubError(
+                        "429 Too Many Requests",
+                        retry_after=retry_after,
+                        transient=True,
+                    ),
+                }
+
+        sent: list[tuple[ghark.models.ActivityEvent, ...]] = []
+
+        class RecordingChannel(ghark.channel.ClaudeChannel):
+            async def send(
+                self, events: tuple[ghark.models.ActivityEvent, ...]
+            ) -> None:
+                sent.append(events)
+
+        poller = ghark.watcher.PullRequestPoller(
+            github=RateLimitedGitHub(),  # type: ignore[arg-type]
+            state=state,
+            channel=RecordingChannel(),
+            claude_session="s1",
+            interval=30,
+            batch_window=0.05,
+        )
+
+        with (
+            unittest.mock.patch(
+                "ghark.watcher.random.uniform", side_effect=lambda lo, hi: (lo + hi) / 2
+            ),
+            self.assertLogs("ghark", "WARNING") as logs,
+        ):
+            delay_first = await poller.poll()
+            delay_capped = await poller.poll()
+
+        # batch_window follow-up was skipped on both polls (1 observations call each).
+        self.assertEqual(calls, 2)
+        # 90.0 + midpoint of [0.0, 5.0] = 92.5; 10_000.0 capped at 3_600.0.
+        self.assertEqual(delay_first, 92.5)
+        self.assertEqual(delay_capped, ghark.watcher._MAX_RATE_LIMIT_SECONDS)
+        # Active PR's event was still delivered and flagged.
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(self.flag.read_text(), "owner/repo#1\n")
+        warnings = [line for line in logs.output if "WARNING:" in line]
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("92.5s", warnings[0])
+        self.assertIn("3600.0s", warnings[1])
+
+    async def test_consecutive_transient_failures_back_off_exponentially_and_reset(
+        self,
+    ) -> None:
+        state = self.subscribed_state()
+        fail = True
+
+        class FlakyGitHub:
+            async def observation(
+                self, watch: ghark.models.WatchState
+            ) -> ghark.models.PollResult:
+                if fail:
+                    raise ghark.github.GitHubError("502 Bad Gateway", transient=True)
+                cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+                return ghark.models.PollResult(_snapshot(), "c1", cursor, (), ())
+
+        poller = ghark.watcher.PullRequestPoller(
+            github=FlakyGitHub(),  # type: ignore[arg-type]
+            state=state,
+            channel=ghark.channel.ClaudeChannel(),
+            claude_session="s1",
+            interval=30,
+            batch_window=0,
+            max_backoff=300.0,
+        )
+
+        with (
+            unittest.mock.patch("ghark.watcher.random.uniform", return_value=1.0),
+            self.assertLogs("ghark", "WARNING") as logs,
+        ):
+            delays = [await poller.poll() for _ in range(5)]
+
+        self.assertEqual(delays, [60.0, 120.0, 240.0, 300.0, 300.0])
+        warnings = [line for line in logs.output if "WARNING:" in line]
+        self.assertEqual(len(warnings), 5)
+        self.assertIn("60.0s", warnings[0])
+        self.assertIn("300.0s", warnings[3])
+
+        # Jitter stays clamped within [interval, max_backoff].
+        with (
+            unittest.mock.patch("ghark.watcher.random.uniform", return_value=1.25),
+            self.assertLogs("ghark", "WARNING"),
+        ):
+            self.assertEqual(await poller.poll(), 300.0)
+
+        # Next successful poll resets backoff back to interval and resets counter.
+        fail = False
+        self.assertEqual(await poller.poll(), 30.0)
+
+        fail = True
+        with (
+            unittest.mock.patch("ghark.watcher.random.uniform", return_value=0.75),
+            self.assertLogs("ghark", "WARNING"),
+        ):
+            # 1st failure after reset: base = 60.0, jitter * 0.75 = 45.0.
+            self.assertEqual(await poller.poll(), 45.0)
+
+    async def test_single_pr_404_while_another_succeeds_does_not_back_off(
+        self,
+    ) -> None:
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        pr_ok = ghark.models.PullRequestRef("owner", "repo", 1)
+        pr_missing = ghark.models.PullRequestRef("owner", "repo", 2)
+        state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
+        for pr in (pr_ok, pr_missing):
+            state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor))
+
+        class Partial404GitHub:
+            async def observations(
+                self, watches: list[ghark.models.WatchState]
+            ) -> dict[ghark.models.PullRequestRef, ghark.models.PollResult | Exception]:
+                return {
+                    pr_ok: ghark.models.PollResult(_snapshot(), "c0", cursor, (), ()),
+                    pr_missing: ghark.github.GitHubError(
+                        "404 Not Found", transient=False
+                    ),
+                }
+
+        poller = ghark.watcher.PullRequestPoller(
+            github=Partial404GitHub(),  # type: ignore[arg-type]
+            state=state,
+            channel=ghark.channel.ClaudeChannel(),
+            claude_session="s1",
+            interval=30,
+            batch_window=0,
+        )
+
+        with self.assertLogs("ghark", "ERROR") as logs:
+            delay = await poller.poll()
+
+        self.assertEqual(delay, 30)
+        self.assertFalse(any("WARNING:" in line for line in logs.output))
+
+    async def test_run_sleeps_for_delay_returned_by_poll(self) -> None:
+        state = self.subscribed_state()
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        outcomes = iter(
+            [
+                ghark.github.GitHubError(
+                    "429 Too Many Requests", retry_after=90.0, transient=True
+                ),
+                ghark.models.PollResult(_snapshot(), "c1", cursor, (), ()),
+            ]
+        )
+
+        class StepGitHub:
+            async def observation(
+                self, watch: ghark.models.WatchState
+            ) -> ghark.models.PollResult:
+                outcome = next(outcomes)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+        poller = ghark.watcher.PullRequestPoller(
+            github=StepGitHub(),  # type: ignore[arg-type]
+            state=state,
+            channel=ghark.channel.ClaudeChannel(),
+            claude_session="s1",
+            interval=30,
+            batch_window=0,
+        )
+        recorded_sleeps: list[float] = []
+
+        class _StopLoop(Exception):
+            pass
+
+        async def fake_sleep(seconds: float) -> None:
+            recorded_sleeps.append(seconds)
+            if len(recorded_sleeps) >= 3:
+                raise _StopLoop
+
+        with (
+            unittest.mock.patch("ghark.watcher.anyio.sleep", side_effect=fake_sleep),
+            unittest.mock.patch("ghark.watcher.random.uniform", return_value=2.0),
+            self.assertLogs("ghark", "WARNING"),
+            self.assertRaises(_StopLoop),
+        ):
+            await poller.run()
+
+        self.assertEqual(recorded_sleeps, [30, 92.0, 30])
 
 
 class _QuietGitHub:
