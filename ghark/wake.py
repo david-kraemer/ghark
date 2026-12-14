@@ -222,22 +222,29 @@ def server_lease(session: str, ancestors: Sequence[int] = ()) -> Iterator[None]:
     The flag is lowered before the lease is taken, so a waiter never trusts a
     flag left by an earlier server. An earlier server that is still exiting
     gets ``LEASE_WAIT`` seconds to let go; past that the server runs without
-    the lease, and waiters treat it as absent.
+    the lease, and waiters treat it as absent without touching the live
+    server's flag.
 
     :param ancestors: The server's ancestor process IDs, written into the lease
         so a waiter whose session ID has changed can still find it.
     """
-    clear_flag(session)
+    if not _leased(session):
+        clear_flag(session)
     lease = _lease_file(session)
-    with _exclusive(lease, wait=LEASE_WAIT) as held:
-        if held:
-            lease.write_text("".join(f"{pid}\n" for pid in ancestors))
+    with _exclusive(lease, wait=LEASE_WAIT) as lock:
+        if lock is not None:
+            clear_flag(session)
+            lock.seek(0)
+            lock.truncate()
+            lock.write("".join(f"{pid}\n" for pid in ancestors))
+            lock.flush()
         else:
             logger.warning("Another ghark server holds session %s.", session)
         try:
             yield
         finally:
-            clear_flag(session)
+            if lock is not None:
+                clear_flag(session)
 
 
 def server_ancestors() -> tuple[int, ...]:
@@ -385,8 +392,10 @@ def _lease_ancestors(lease: pathlib.Path) -> tuple[int, ...]:
 def _parent_pid(pid: int) -> int:
     """``pid``'s parent, or 0 when ``ps`` cannot say."""
     try:
+        # stdin is the MCP transport; the child must not inherit it.
         result = subprocess.run(
             ["ps", "-o", "ppid=", "-p", str(pid)],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5,
@@ -412,14 +421,14 @@ def _leased(session: str) -> bool:
 
 
 @contextlib.contextmanager
-def _exclusive(path: pathlib.Path, wait: float = 0) -> Iterator[bool]:
-    """Hold an exclusive lock on ``path`` for the block; yield whether it was won.
+def _exclusive(path: pathlib.Path, wait: float = 0) -> Iterator[TextIO | None]:
+    """Hold an exclusive lock on ``path`` for the block; yield its handle if won.
 
     :param wait: Seconds to keep trying before giving up.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as lock:
-        yield _lock(lock, time.monotonic() + wait)
+    with path.open("a+") as lock:
+        yield lock if _lock(lock, time.monotonic() + wait) else None
 
 
 def _lock(lock: TextIO, deadline: float) -> bool:

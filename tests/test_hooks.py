@@ -389,6 +389,15 @@ class WakeDecisionTests(unittest.TestCase):
         self.assertEqual(ancestors[0], os.getppid())
         self.assertLessEqual(len(ancestors), ghark.wake.ANCESTOR_DEPTH)
 
+    def test_parent_pid_closes_stdin(self) -> None:
+        completed = subprocess.CompletedProcess(["ps"], 0, stdout="4242\n", stderr="")
+        with mock.patch.object(
+            ghark.wake.subprocess, "run", return_value=completed
+        ) as run:
+            self.assertEqual(ghark.wake._parent_pid(1234), 4242)
+
+        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
     def test_session_id_comes_from_the_event_then_the_environment(self) -> None:
         environ = {"CLAUDE_CODE_SESSION_ID": "from-env"}
         cases = [
@@ -488,6 +497,24 @@ class WaiterTests(unittest.TestCase):
             self.assertEqual(ghark.wake._lease_ancestors(lease), (10, 20))
             with ghark.wake.server_lease("s1", ancestors=(30,)):
                 self.assertEqual(ghark.wake._lease_ancestors(lease), (10, 20))
+        with ghark.wake.server_lease("s1", ancestors=(30,)):
+            self.assertEqual(ghark.wake._lease_ancestors(lease), (30,))
+
+    def test_second_lease_does_not_clobber_live_servers_flag(self) -> None:
+        flag = ghark.wake.pending_flag("s1")
+        with (
+            mock.patch.object(ghark.wake, "LEASE_WAIT", 0),
+            ghark.wake.server_lease("s1", ancestors=(10, 20)),
+        ):
+            ghark.wake.raise_flag("s1", [_pr(12)])
+            with self.assertLogs("ghark", "WARNING"):
+                with ghark.wake.server_lease("s1", ancestors=(30,)):
+                    self.assertTrue(flag.exists())
+                    self.assertEqual(flag.read_text(), "owner/repo#12\n")
+            self.assertTrue(flag.exists())
+            self.assertEqual(flag.read_text(), "owner/repo#12\n")
+
+        self.assertFalse(flag.exists())
 
     def test_raise_flag_leaves_no_staging_file(self) -> None:
         ghark.wake.raise_flag("s1", [_pr(12)])

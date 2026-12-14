@@ -21,7 +21,13 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.server.models import InitializationOptions
 from mcp.server.session import ServerSession
 from mcp.shared.message import SessionMessage
-from mcp.types import ServerCapabilities
+from mcp.types import (
+    JSONRPCMessage,
+    JSONRPCNotification,
+    JSONRPCRequest,
+    ListToolsRequest,
+    ServerCapabilities,
+)
 
 import ghark.channel
 import ghark.config
@@ -356,6 +362,110 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_cursors_use_github_date_header_and_never_move_backward(self) -> None:
+        dates = iter(
+            [
+                "Thu, 01 Jan 2026 00:00:10 GMT",
+                "Thu, 01 Jan 2026 02:01:00 +0200",
+                "Thu, 01 Jan 2026 00:00:30 GMT",
+            ]
+        )
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/graphql":
+                query = request.read().decode()
+                if "PullRequestEvents" in query:
+                    pr_record = _pr_payload(
+                        timeline_items={
+                            "nodes": [],
+                            "pageInfo": {"hasNextPage": False, "endCursor": "c2"},
+                        }
+                    )
+                else:
+                    pr_record = _pr_payload(
+                        timeline_items={"pageInfo": {"endCursor": "c1"}}
+                    )
+                return httpx.Response(
+                    200,
+                    headers={"Date": next(dates)},
+                    json={"data": {"repository": {"pullRequest": pr_record}}},
+                )
+            return httpx.Response(200, json=[])
+
+        client = await _mock_client(respond)
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        try:
+            baseline = await client.baseline(pr)
+            watch = baseline.watch(pr)
+            first = await client.observation(watch)
+            watch = watch.after_poll(first)
+            second = await client.observation(watch)
+        finally:
+            await client.close()
+
+        self.assertEqual(
+            baseline.review_cursor,
+            datetime.datetime(2026, 1, 1, 0, 0, 10, tzinfo=datetime.UTC),
+        )
+        self.assertEqual(
+            first.review_cursor,
+            datetime.datetime(2026, 1, 1, 0, 1, 0, tzinfo=datetime.UTC),
+        )
+        # An earlier server Date header must not move review_cursor backward.
+        self.assertEqual(second.review_cursor, first.review_cursor)
+        self.assertEqual(watch.after_poll(second).review_cursor, first.review_cursor)
+
+    async def test_missing_or_invalid_date_header_falls_back_to_local_utc(self) -> None:
+        for headers in ({}, {"Date": "not-a-date"}):
+            with self.subTest(headers=headers):
+
+                def respond(
+                    request: httpx.Request,
+                    response_headers: dict[str, str] = headers,
+                ) -> httpx.Response:
+                    pr_record = _pr_payload(
+                        timeline_items={"pageInfo": {"endCursor": "c1"}}
+                    )
+                    return httpx.Response(
+                        200,
+                        headers=response_headers,
+                        json={"data": {"repository": {"pullRequest": pr_record}}},
+                    )
+
+                before = datetime.datetime.now(datetime.UTC)
+                client = await _mock_client(respond)
+                try:
+                    baseline = await client.baseline(
+                        ghark.models.PullRequestRef("owner", "repo", 12)
+                    )
+                finally:
+                    await client.close()
+                after = datetime.datetime.now(datetime.UTC)
+
+                self.assertEqual(baseline.review_cursor.tzinfo, datetime.UTC)
+                self.assertGreaterEqual(baseline.review_cursor, before)
+                self.assertLessEqual(baseline.review_cursor, after)
+
+    def test_github_token_handles_missing_or_timed_out_gh(self) -> None:
+        env = {
+            k: v for k, v in os.environ.items() if k not in {"GH_TOKEN", "GITHUB_TOKEN"}
+        }
+        for error in (
+            FileNotFoundError("gh"),
+            subprocess.TimeoutExpired(["gh", "auth", "token"], 10),
+        ):
+            with (
+                self.subTest(error=type(error).__name__),
+                unittest.mock.patch.dict(os.environ, env, clear=True),
+                unittest.mock.patch.object(
+                    ghark.github.subprocess, "run", side_effect=error
+                ) as run,
+            ):
+                with self.assertRaises(ghark.github.GitHubError):
+                    ghark.github.github_token()
+                self.assertEqual(run.call_args.kwargs["timeout"], 10)
+                self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
 
 class RecordedGitHubTests(unittest.IsolatedAsyncioTestCase):
     """Drive the poll path with responses recorded from cli/cli#9000."""
@@ -568,7 +678,10 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
             async def observation(
                 self, watch: ghark.models.WatchState
             ) -> ghark.models.PollResult:
-                return ghark.models.PollResult(_snapshot(), "next", cursor, entries, ())
+                new_entries = entries if watch.timeline_cursor is None else ()
+                return ghark.models.PollResult(
+                    _snapshot(), "next", cursor, new_entries, ()
+                )
 
         return ghark.watcher.PullRequestPoller(
             github=GitHub(),  # type: ignore[arg-type]
@@ -607,6 +720,15 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         state = self.subscribed_state()
         poller = self.poller(state)
         poller.batch_window = 0.05
+        sent: list[tuple[ghark.models.ActivityEvent, ...]] = []
+
+        class RecordingChannel(ghark.channel.ClaudeChannel):
+            async def send(
+                self, events: tuple[ghark.models.ActivityEvent, ...]
+            ) -> None:
+                sent.append(events)
+
+        poller.channel = RecordingChannel()
 
         poll = asyncio.create_task(poller.poll())
         await asyncio.sleep(0.01)
@@ -614,6 +736,58 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         await poll
 
         self.assertFalse(self.flag.exists())
+        self.assertEqual(sent, [])
+
+    async def test_batch_window_coalesces_followup_events_into_one_message(
+        self,
+    ) -> None:
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        state = self.subscribed_state()
+        first = (
+            ghark.models.TimelineEntry(
+                ghark.models.ActivityKind.COMMENT, "First note.", "reviewer"
+            ),
+        )
+        followup = (
+            ghark.models.TimelineEntry(
+                ghark.models.ActivityKind.COMMENT, "Second note.", "reviewer"
+            ),
+        )
+        polls = iter([("c1", first), ("c2", followup)])
+
+        class BurstGitHub:
+            async def observation(
+                self, watch: ghark.models.WatchState
+            ) -> ghark.models.PollResult:
+                next_cursor, entries = next(polls)
+                return ghark.models.PollResult(
+                    _snapshot(), next_cursor, cursor, entries, ()
+                )
+
+        sent: list[tuple[ghark.models.ActivityEvent, ...]] = []
+
+        class RecordingChannel(ghark.channel.ClaudeChannel):
+            async def send(
+                self, events: tuple[ghark.models.ActivityEvent, ...]
+            ) -> None:
+                sent.append(events)
+
+        poller = ghark.watcher.PullRequestPoller(
+            github=BurstGitHub(),  # type: ignore[arg-type]
+            state=state,
+            channel=RecordingChannel(),
+            claude_session="s1",
+            interval=30,
+            batch_window=0.01,
+        )
+        await poller.poll()
+
+        self.assertEqual(len(sent), 1)
+        (message,) = ghark.models.ChannelMessage.from_events(sent[0])
+        self.assertEqual(message.event_count, 2)
+        self.assertIn("First note.", message.content)
+        self.assertIn("Second note.", message.content)
+        self.assertEqual(self.flag.read_text(), "owner/repo#12\n")
 
     async def test_failed_flag_write_is_retried_on_the_next_poll(self) -> None:
         state = self.subscribed_state()
@@ -705,6 +879,18 @@ class DiscoveryConfigTests(unittest.TestCase):
         for value, expected in [("", True), ("1", True), ("0", False), ("Off", False)]:
             with unittest.mock.patch.dict(os.environ, {"GHARK_DISCOVER": value}):
                 self.assertIs(ghark.config.ghark_discover(), expected, value)
+
+    def test_invalid_interval_env_vars_fall_back_to_defaults(self) -> None:
+        for bad in ("", "soon", "nan", "inf"):
+            with (
+                self.subTest(value=bad),
+                unittest.mock.patch.dict(
+                    os.environ,
+                    {"GHARK_POLL_SECONDS": bad, "GHARK_BATCH_SECONDS": bad},
+                ),
+            ):
+                self.assertEqual(ghark.config.ghark_poll_seconds(), 30)
+                self.assertEqual(ghark.config.ghark_batch_seconds(), 5)
 
     def test_project_dir_prefers_claude_then_pwd(self) -> None:
         env = {"CLAUDE_PROJECT_DIR": "/claude", "PWD": "/pwd"}
@@ -849,6 +1035,89 @@ class ClaudeChannelTests(unittest.IsolatedAsyncioTestCase):
             {"repo": "owner/repo", "number": "12", "event_count": "1"},
         )
         self.assertIn("review: APPROVED (by alice)", sent.params["content"])
+
+    async def test_list_tools_attaches_channel_for_discovered_subscriptions(
+        self,
+    ) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        event = ghark.models.ActivityEvent(
+            pr, _snapshot(), ghark.models.ActivityKind.COMMENT, "Hi", "reviewer"
+        )
+        channel = ghark.channel.ClaudeChannel()
+        github = await _mock_client(lambda _: httpx.Response(200, json={"data": {}}))
+        self.addAsyncCleanup(github.close)
+        server = ghark.server.create_server(
+            state=ghark.session.SessionState(),
+            github=github,
+            channel=channel,
+            settings=ghark.config.Settings(
+                github_token="test-token", poll_interval=3600, discover=False
+            ),
+            claude_session=None,
+        )
+        options = server.create_initialization_options(
+            experimental_capabilities={"claude/channel": {}}
+        )
+        client_to_server_send, server_read = anyio.create_memory_object_stream[
+            SessionMessage | Exception
+        ](4)
+        server_write, server_to_client_read = anyio.create_memory_object_stream[
+            SessionMessage
+        ](4)
+
+        async with (
+            client_to_server_send,
+            server_read,
+            server_write,
+            server_to_client_read,
+            anyio.create_task_group() as tasks,
+        ):
+            tasks.start_soon(server.run, server_read, server_write, options)
+            await client_to_server_send.send(
+                SessionMessage(
+                    JSONRPCMessage(
+                        JSONRPCRequest(
+                            jsonrpc="2.0",
+                            id=1,
+                            method="initialize",
+                            params={
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {},
+                                "clientInfo": {"name": "test", "version": "0"},
+                            },
+                        )
+                    )
+                )
+            )
+            await server_to_client_read.receive()
+            await client_to_server_send.send(
+                SessionMessage(
+                    JSONRPCMessage(
+                        JSONRPCNotification(
+                            jsonrpc="2.0", method="notifications/initialized"
+                        )
+                    )
+                )
+            )
+            await client_to_server_send.send(
+                SessionMessage(
+                    JSONRPCMessage(
+                        JSONRPCRequest(jsonrpc="2.0", id=2, method="tools/list")
+                    )
+                )
+            )
+            await server_to_client_read.receive()
+            with self.assertNoLogs("ghark"):
+                await channel.send((event,))
+            sent = (await server_to_client_read.receive()).message.root
+            await client_to_server_send.aclose()
+
+        self.assertEqual(sent.method, "notifications/claude/channel")
+        self.assertIn("comment: Hi (by reviewer)", sent.params["content"])
+
+        # Invoking the handler outside a request context must not raise.
+        result = await server.request_handlers[ListToolsRequest](ListToolsRequest())
+        self.assertEqual(len(result.root.tools), 4)
 
 
 class MCPServerTests(unittest.IsolatedAsyncioTestCase):

@@ -2,6 +2,7 @@
 
 import dataclasses
 import datetime
+import email.utils
 import enum
 import logging
 import os
@@ -99,8 +100,9 @@ class GitHubClient:
 
     async def baseline(self, pr: PullRequestRef) -> Baseline:
         """Read the initial snapshot and timeline cursor for a subscription."""
-        review_cursor = datetime.datetime.now(datetime.UTC)
-        data = await self._graphql(_BASELINE_QUERY, _graphql_variables(pr))
+        data, review_cursor = await self._graphql_with_time(
+            _BASELINE_QUERY, _graphql_variables(pr)
+        )
         record = _pr_from_data(data, pr)
         return Baseline(
             snapshot=_snapshot(record),
@@ -113,9 +115,9 @@ class GitHubClient:
 
     async def observation(self, watch: WatchState) -> PollResult:
         """Read new timeline activity and review comments since the last poll."""
-        poll_started = datetime.datetime.now(datetime.UTC)
         variables = _graphql_variables(watch.pr) | {"after": watch.timeline_cursor}
-        data = await self._graphql(_ACTIVITY_QUERY, variables)
+        data, server_now = await self._graphql_with_time(_ACTIVITY_QUERY, variables)
+        poll_started = max(watch.review_cursor, server_now)
         record = _pr_from_data(data, watch.pr)
         connection = record["timelineItems"]
         nodes = list(connection["nodes"])
@@ -147,6 +149,12 @@ class GitHubClient:
         )
 
     async def _graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        data, _ = await self._graphql_with_time(query, variables)
+        return data
+
+    async def _graphql_with_time(
+        self, query: str, variables: dict[str, Any]
+    ) -> tuple[dict[str, Any], datetime.datetime]:
         try:
             response = await self._client.post(
                 _GRAPHQL_URL,
@@ -161,7 +169,7 @@ class GitHubClient:
                 error.get("message", "GraphQL error") for error in errors
             )
             raise GitHubError(detail)
-        return result["data"]
+        return result["data"], _response_time(response)
 
     async def _review_comment_records(
         self, pr: PullRequestRef, since: datetime.datetime
@@ -191,10 +199,17 @@ class GitHubClient:
 
 def gh(*args: str) -> str:
     # stdin is the MCP transport; the child must not inherit it.
-    result = subprocess.run(
-        ["gh", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True
-    )
-    return result.stdout.strip()
+    try:
+        result = subprocess.run(
+            ["gh", *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=_GH_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
 
 
 def gh_auth_token() -> str:
@@ -227,6 +242,7 @@ async def git_branch(directory: pathlib.Path) -> str:
     return (await git(directory, "branch", "--show-current")).strip()
 
 
+_GH_TIMEOUT_SECONDS = 10
 _GIT_TIMEOUT_SECONDS = 10
 _GRAPHQL_URL = "https://api.github.com/graphql"
 _REST_URL = "https://api.github.com"
@@ -296,6 +312,21 @@ query PullRequestEvents(
 
 
 EnumValue = TypeVar("EnumValue", bound=enum.StrEnum)
+
+
+def _response_time(response: httpx.Response) -> datetime.datetime:
+    """Server time from an HTTP ``Date`` header in UTC, else the local clock."""
+    date = response.headers.get("Date")
+    if date:
+        try:
+            parsed = email.utils.parsedate_to_datetime(date)
+        except (TypeError, ValueError):
+            pass
+        else:
+            if parsed.utcoffset() is None:
+                return parsed.replace(tzinfo=datetime.UTC)
+            return parsed.astimezone(datetime.UTC)
+    return datetime.datetime.now(datetime.UTC)
 
 
 def _graphql_variables(pr: PullRequestRef) -> dict[str, str | int]:

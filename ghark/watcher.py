@@ -33,10 +33,20 @@ class PullRequestPoller:
             await self.poll()
 
     async def poll(self) -> None:
-        """Poll every watch once, then deliver what it found.
+        """Poll every watch once, coalesce bursts over ``batch_window``, then deliver.
 
         Nothing here may raise: an exception ends the server process.
         """
+        batch = await self._poll_once()
+        if batch and self.batch_window > 0:
+            await asyncio.sleep(self.batch_window)
+            batch.extend(await self._poll_once())
+        self._flag_pending_activity()
+        deliverable = self.state.unread(batch)
+        if deliverable:
+            await self.channel.send(deliverable)
+
+    async def _poll_once(self) -> list[ActivityEvent]:
         batch: list[ActivityEvent] = []
         for watch in self.state.subscriptions():
             try:
@@ -44,11 +54,7 @@ class PullRequestPoller:
                 batch.extend(self.state.record_poll(watch, result))
             except Exception:
                 logger.exception("Poll failed for %s", watch.pr)
-        if batch and self.batch_window:
-            await asyncio.sleep(self.batch_window)
-        self._flag_pending_activity()
-        if batch:
-            await self.channel.send(tuple(batch))
+        return batch
 
     def _flag_pending_activity(self) -> None:
         """Flag unread review requests, merges, and closes for the waiter.

@@ -2,6 +2,7 @@
 
 import collections
 import dataclasses
+from collections.abc import Iterable
 
 from .models import (
     ActivityEvent,
@@ -79,6 +80,11 @@ class SessionState:
         """The PRs with unread events of this kind, in queue order."""
         prs = (event.pr for event in self._pending if event.kind is kind)
         return tuple(dict.fromkeys(prs))
+
+    def unread(self, events: Iterable[ActivityEvent]) -> tuple[ActivityEvent, ...]:
+        """Return the events from ``events`` that remain in the unread queue."""
+        pending = {id(event) for event in self._pending}
+        return tuple(event for event in events if id(event) in pending)
 
     def flush_pending(self) -> PendingBatch:
         events = tuple(self._pending)

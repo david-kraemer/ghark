@@ -161,15 +161,20 @@ def create_server(
         lifespan=lifespan,
     )
 
+    def _attach_channel() -> None:
+        with contextlib.suppress(LookupError):
+            channel.attach(server.request_context.session)
+
     @server.list_tools()
     async def list_tools() -> list[Tool]:
+        _attach_channel()
         return TOOLS
 
     @server.call_tool()
     async def call_tool(
         name: str, arguments: dict[str, Any]
     ) -> dict[str, Any] | CallToolResult:
-        channel.attach(server.request_context.session)
+        _attach_channel()
         try:
             match ToolName(name):
                 case ToolName.SUBSCRIBE:

@@ -85,9 +85,11 @@ def ghark_log_file() -> pathlib.Path:
     return ghark_state_dir() / "ghark.log"
 
 
-def _environ_get_float(key: str, default: float | None = None) -> float:
-    value = os.environ[key] if default is None else os.environ.get(key, default)
-    return float(value)
+def _environ_get_float(key: str, default: float) -> float:
+    try:
+        return float(os.environ.get(key, default))
+    except ValueError:
+        return default
 
 
 def _seconds(value: float, default: float, minimum: float) -> float:
