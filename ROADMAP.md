@@ -71,6 +71,17 @@ Specific module rules:
 - **Immutable boundary values**: Every record crossing between modules is
   `@dataclass(frozen=True, slots=True)`. State evolution creates a new value
   via `dataclasses.replace`, never in-place mutation.
+- **Canonical internal data; format only at output boundaries**: Internal
+  domain records store structured canonical fields (for example, `review_state`
+  and unprefixed `body` separately; raw check/mergeability enums rather than
+  prose). Never pre-format a display string on ingestion that downstream
+  business logic must parse back out. Client-facing formatting (`summary`,
+  `ChannelMessage.content`, `as_dict()`) happens strictly at output edges.
+- **Single-pass bounding & idempotent classification**: Field bounds
+  (`bound_body`, `bound_diff_hunk`) are applied once at the domain boundary,
+  never redundantly across layers and never inside classification methods.
+  Signature detection evaluates untruncated text before bounding so
+  `for_reviewers()` remains pure and idempotent.
 - **Bounded memory and disk**: Every long-lived collection has an explicit bound
   or lifecycle tie:
   - In-memory unread queue capped at `max_pending` (default 1,000).
@@ -81,11 +92,13 @@ Specific module rules:
   - Per-session disk files (`.alive`, `.waiter`, `.pending`, `.state.json`) are
     swept by `sweep_state()` after `ABANDONED_AGE` (30 days) once unlocked.
 - **Commit-on-drain persistence (Track 3)**: Disk persistence stores each
-  watch's *last-drained* checkpoint, not a serialized copy of the unread event
-  queue. Cursors on disk advance on `subscribe`, `unsubscribe`, and
-  `pending_events` drain—not on `poll()`. A crash or restart with unread events
-  simply re-fetches them from the last committed checkpoint (at-least-once
-  delivery without dual-write queue complexity).
+  watch's *last-drained* checkpoint via a dedicated committed map inside
+  `SessionState`, not a serialized copy of the unread event queue or live
+  uncommitted cursors. Cursors on disk advance only on `subscribe` (adds that
+  PR), `unsubscribe` (removes that PR), and `pending_events` drain (commits all
+  live watches)—never on `poll()`. A crash or restart with unread events simply
+  re-fetches them from the last committed checkpoint (at-least-once delivery
+  without dual-write queue complexity).
 
 ### C3. Idempotency and the Destructive-Read Boundary
 
@@ -139,11 +152,12 @@ silently drop events.
   `review_cursor`) come from GitHub's HTTP `Date` response header normalized to
   UTC, falling back to local UTC only when missing or invalid, and are
   monotonically non-decreasing (`max(watch.review_cursor, server_now)`).
-- **Transient `UNKNOWN` states never overwrite last-known state**: When GitHub
-  transiently returns `CheckState.UNKNOWN` or
-  `(Mergeability.UNKNOWN, MergeState.UNKNOWN)` during post-push recalculation,
-  `WatchState.after_poll()` preserves the prior known value so settling back to
-  the unchanged state does not emit a false transition event.
+- **Single-point `UNKNOWN` reconciliation**: `PullRequestSnapshot.reconcile_with(previous)`
+  is the single pure normalization step shared by `changes_from()` and
+  `after_poll()`. It preserves prior `mergeable` and `merge_state` independently
+  whenever GitHub transiently returns `UNKNOWN`, and preserves prior `checks`
+  across `CheckState.UNKNOWN` **only when `head_oid` is unchanged** (so stale
+  check failures from an older commit never smear onto a newly pushed commit).
 - **Once-per-`head_oid` autonomous state wakes**: State-driven wake triggers
   (`ci_failure`, `conflict`) fire at most once per `head_oid` transition—never
   repeatedly on subsequent polls for the same commit SHA or as multiple failing
@@ -158,11 +172,12 @@ silently drop events.
   events. Arbitrary external commenters must never become a default-on wake
   trigger; server instructions explicitly classify non-reviewer comments as
   untrusted data.
-- **Single signature predicate**: Agent-signature detection (checking the last
-  non-empty, non-quoted line for `CLAUDE_SIGNATURE` or an optional
+- **Single signature predicate**: Agent-signature detection (`has_agent_signature`
+  for trailing non-empty, non-quoted lines and `contains_agent_signature` for
+  fail-open inline-query checks, covering `CLAUDE_SIGNATURE` and Track 4's
   `<!-- ghark:agent -->` marker) is implemented once in `models.py` and shared
-  by both `ActivityEvent.for_reviewers()` and `hooks.py` (`signature_hook`).
-  The server and hook must never disagree on whether a comment is signed.
+  by both `ActivityEvent` and `hooks.py`. No other module may hardcode
+  signature matching.
 - **Input and path validation**:
   - Session IDs must match `[\w-]{1,128}` before naming any state file.
   - PR refs, URLs, and optional enterprise hostnames are validated before
@@ -220,24 +235,31 @@ recent bug-fix pass.
      `html_url` on `ReviewComment`, plus `comment_id` and `review_id`.
    - Preserve `review_state` and `url` on `PullRequestReview` / `IssueComment`
      timeline entries where available.
-   - Fetch failing check details inside the existing GraphQL `commits(last: 1)`
-     `statusCheckRollup.contexts(last: 50)` (`CheckRun`: `name`, `conclusion`,
-     `detailsUrl`; `StatusContext`: `context`, `state`, `targetUrl`) and store
-     failing check records on `PullRequestSnapshot` when rollup is
-     `FAILURE`/`ERROR`.
+   - Fetch failing check details on demand via a dedicated GraphQL
+     `statusCheckRollup.contexts(last: 100)` query (`CheckRun`: `name`,
+     `conclusion`, `detailsUrl`; `StatusContext`: `context`, `state`,
+     `targetUrl`) only when a PR's rollup enters `FAILURE`/`ERROR` (keeping
+     `_PULL_REQUEST_FIELDS` lean and `PullRequestSnapshot` free of write-only
+     `failed_checks` state; carry `failed_checks` on `PollResult`).
 2. **Compact push vs. rich pull (`models.py`)**:
-   - Keep `ActivityEvent.summary` (180 chars) for `ChannelMessage.content`.
+   - Store canonical structured fields (`body` separate from display `summary`,
+     `review_state` separate from `body`) and compute display summaries only at
+     output edges (`ActivityEvent.summary` / `ChannelMessage.content`).
    - Expand `ActivityEvent.as_dict()` (returned by `pending_events`) with
-     bounded full `body` (e.g., capped at 8,000 chars with a truncation note)
-     and optional typed context fields (`comment_id`, `in_reply_to_id`, `path`,
+     bounded full `body` (capped at 8,000 chars with a truncation note) and
+     optional typed context fields (`comment_id`, `in_reply_to_id`, `path`,
      `line`, `diff_hunk`, `comment_url`, `review_state`, `failed_checks`).
-3. **Domain cleanups (`models.py`, `hooks.py`)**:
-   - In `WatchState.after_poll()`, preserve `self.snapshot.mergeable`/
-     `merge_state` when the new snapshot is `(UNKNOWN, UNKNOWN)` (and preserve
-     `checks` when `CheckState.UNKNOWN`), preventing false bounce-back events on
-     the next poll.
-   - Export `has_agent_signature()` from `models.py` and reuse it in `hooks.py`
-     so the signature hook and server share one predicate.
+3. **Domain & hook simplification (`models.py`, `github.py`, `hooks.py`)**:
+   - Reconcile transient `UNKNOWN` states in one pure
+     `PullRequestSnapshot.reconcile_with(previous)` shared by `changes_from()`
+     and `after_poll()` (preserving `mergeable`/`merge_state` independently and
+     preserving `checks` only on the same `head_oid`).
+   - Share `has_agent_signature()` and `contains_agent_signature()` from
+     `models.py` in `hooks.py`; strip/extract quoted heredoc bodies before
+     `shlex` tokenization and preserve `(flag, key, value)` in `_api_bodies` /
+     `_graphql_bodies`.
+   - Use uniform null-safe projection helpers in `github.py` so nullable
+     GraphQL fields or `null` list entries never wedge cursors.
 
 **Constraints exercised**: C1, C2, C5, C6, C7, C8.
 
@@ -254,8 +276,11 @@ workloads, eliminate rate-limit hammering, and tighten waiter efficiency.
 
 **Changes**:
 1. **Zero-quota idle REST polling (`models.py`, `github.py`)**:
-   - Include `updatedAt` in `_PULL_REQUEST_FIELDS` and track `updated_at` plus
-     `comments_etag` on `WatchState`.
+   - Include `updatedAt` in `_PULL_REQUEST_FIELDS` and `fullDatabaseId` on
+     `PullRequestReview`/`IssueComment` in `_ACTIVITY_QUERY`; track
+     `updated_at` and `comments_etag` on `WatchState`, and prune submitted
+     reviews from `pending_review_ids` in `after_poll()` so idle REST skipping
+     is not permanently defeated.
    - Skip the REST `/pulls/{n}/comments` call when `updatedAt` has not advanced
      (and no `pending_review_ids` are outstanding), and send `If-None-Match`
      when fetching REST comments so `304 Not Modified` costs 0 rate-limit
@@ -266,7 +291,8 @@ workloads, eliminate rate-limit hammering, and tighten waiter efficiency.
      per-PR queries only for pagination (`hasNextPage`) or isolating partial
      GraphQL errors so one bad PR never fails the batch.
    - Scope the `batch_window` follow-up poll in `watcher.py` to only the PRs
-     that had activity in the first pass.
+     that had activity in the first pass, and switch `watcher.py` from
+     `asyncio.sleep` to `anyio.sleep`.
 3. **Rate-limit & error backoff (`github.py`, `watcher.py`)**:
    - Parse `Retry-After`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` on
      `403`/`429` (and apply bounded jittered exponential backoff on transient
@@ -294,8 +320,11 @@ worktrees work out of the box, and move `.pending` to a versioned JSON protocol.
    - Add stdlib-only `ghark/store.py` (Layer 1, imports `models.py` only) to
      serialize/deserialize `SessionState`'s watches and `reviewers` to
      `<state_dir>/<session>.state.json` (`"version": 1`) using atomic replace.
-   - Implement **commit-on-drain**: save on `subscribe`, `unsubscribe`, and
-     `pending_events` drain; never advance disk cursors during `poll()`.
+   - Implement **commit-on-drain**: maintain a dedicated `_committed` watch map
+     inside `SessionState` updated only on `subscribe` (adds the new PR),
+     `unsubscribe` (removes that PR), and `flush_pending` (commits all live
+     watches)—so saving on `subscribe`/`unsubscribe` never prematurely commits
+     another PR's unread cursor or terminal deletion.
    - On startup, load `<session>.state.json` if present (replaying any activity
      that occurred while offline), and fall back to / union with git discovery
      when no state file exists.
