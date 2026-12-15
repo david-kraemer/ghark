@@ -6,8 +6,6 @@ import subprocess
 
 import anyio
 
-from . import GitHubError
-
 __all__ = [
     "gh",
     "gh_auth_token",
@@ -27,7 +25,7 @@ def github_token() -> str:
         return token
     if token := gh_auth_token():
         return token
-    raise GitHubError("Set GH_TOKEN or GITHUB_TOKEN, or log in with gh auth login.")
+    raise RuntimeError("Set GH_TOKEN or GITHUB_TOKEN, or log in with gh auth login.")
 
 
 async def git_branch(directory: pathlib.Path) -> str:

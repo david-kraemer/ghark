@@ -1,12 +1,13 @@
 """Domain records and their pure behavior."""
 
+import contextlib
 import dataclasses
 import datetime
 import enum
 import itertools
 import re
 from collections.abc import Iterable, Iterator
-from typing import Any, Self, TypeAlias
+from typing import Any, Self, TypeAlias, TypeVar
 
 __all__ = [
     "CLAUDE_SIGNATURE",
@@ -39,6 +40,7 @@ __all__ = [
     "WatchState",
     "bound_body",
     "bound_diff_hunk",
+    "coerce_enum",
     "contains_agent_signature",
     "has_agent_signature",
     "is_valid_session_id",
@@ -737,6 +739,29 @@ def normalize_reviewers(values: Iterable[str]) -> frozenset[str]:
     return frozenset(
         stripped.lower() for value in values if (stripped := value.strip())
     )
+
+
+_EnumT = TypeVar("_EnumT", bound=enum.StrEnum)
+
+
+def coerce_enum(
+    enum_type: type[_EnumT],
+    value: Any,
+    default: _EnumT,
+    *,
+    blank: _EnumT | None = None,
+) -> _EnumT:
+    """Coerce ``value`` to ``enum_type``, falling back to ``default`` (or ``blank``)."""
+    if isinstance(value, enum_type):
+        return value
+    if isinstance(value, str):
+        text = value.strip() if blank is not None else value
+        if blank is not None and not text:
+            return blank
+        with contextlib.suppress(ValueError):
+            return enum_type(text)
+        return default
+    return default if blank is None else blank
 
 
 def bound_body(text: str, *, max_chars: int = MAX_BODY_CHARS) -> str:

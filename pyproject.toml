@@ -37,3 +37,6 @@ select = ["E", "F", "I", "UP", "B", "C4", "C90", "PIE", "RET", "SIM", "PERF", "R
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+"ghark/gh/__init__.py" = ["F403"]

@@ -10,7 +10,7 @@ from collections.abc import Sequence
 import anyio
 
 from .channel import ClaudeChannel
-from .gh.client import GitHubClient, GitHubError
+from .gh import GitHubClient, GitHubError
 from .models import (
     ActivityEvent,
     ActivityKind,

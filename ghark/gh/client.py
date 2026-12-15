@@ -24,7 +24,6 @@ from ..models import (
     TimelineDetail,
     WatchState,
 )
-from . import GitHubError
 from .gql import (
     gql_activity,
     gql_baseline,
@@ -34,21 +33,37 @@ from .gql import (
     gql_viewer_pull_requests,
 )
 from .schema import (
-    GraphqlErrorItem,
-    PullRequestRecord,
-    extract_pull_request,
-    parse_failed_checks,
-    parse_graphql_errors,
-    parse_pull_request,
-    parse_review_comments,
-    parse_timeline,
-    parse_viewer_login,
-    parse_viewer_pull_requests_page,
+    GraphqlError,
+    PullRequestPayload,
+    gql_parse_errors,
+    gql_parse_failed_checks,
+    gql_parse_pull_request,
+    gql_parse_timeline,
+    gql_parse_viewer_login,
+    gql_parse_viewer_pull_requests,
+    rest_parse_review_comments,
 )
 
 __all__ = ["GitHubClient", "GitHubError"]
 
 logger = logging.getLogger("ghark")
+
+
+class GitHubError(RuntimeError):
+    """A GitHub API request failed or returned invalid data."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after: float | None = None,
+        transient: bool = False,
+        rate_limited: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.transient = transient
+        self.rate_limited = rate_limited
 
 
 @dataclasses.dataclass(slots=True)
@@ -79,7 +94,7 @@ class GitHubClient:
         """Read the login of the token's owner."""
         data = await self._graphql(gql_viewer_login(), {})
         try:
-            return parse_viewer_login(data)
+            return gql_parse_viewer_login(data)
         except ValueError as exc:
             raise GitHubError(
                 f"GitHub viewer login response is invalid: {exc}"
@@ -92,7 +107,7 @@ class GitHubClient:
         while True:
             data = await self._graphql(gql_viewer_pull_requests(), variables)
             try:
-                page = parse_viewer_pull_requests_page(data)
+                page = gql_parse_viewer_pull_requests(data)
             except ValueError as exc:
                 raise GitHubError(
                     f"GitHub viewer pull requests response is invalid: {exc}"
@@ -112,7 +127,7 @@ class GitHubClient:
         )
         record = _require_pr_record(data, pr)
         return Baseline(
-            snapshot=record.snapshot,
+            snapshot=record.to_snapshot(),
             timeline_cursor=record.timeline_page.end_cursor,
             review_cursor=review_cursor,
             pending_review_ids=record.pending_review_ids,
@@ -183,7 +198,8 @@ class GitHubClient:
             response.errors, len(chunk)
         )
         has_usable_data = any(
-            bool(extract_pull_request(data, alias=f"pr{i}")) for i in range(len(chunk))
+            gql_parse_pull_request(data, alias=f"pr{i}") is not None
+            for i in range(len(chunk))
         )
         if not data or (untargeted_errors and not has_usable_data):
             return await self._fallback_chunk(chunk, results, untargeted_errors)
@@ -238,8 +254,8 @@ class GitHubClient:
             if messages := alias_errors.get(alias):
                 results[watch.pr] = GitHubError("; ".join(messages))
                 continue
-            raw_pr = extract_pull_request(data, alias=alias)
-            if not raw_pr:
+            record = gql_parse_pull_request(data, alias=alias)
+            if record is None:
                 message = (
                     "; ".join(untargeted_errors)
                     if untargeted_errors
@@ -249,7 +265,7 @@ class GitHubClient:
                 continue
             try:
                 results[watch.pr] = await self._finish_observation(
-                    watch, parse_pull_request(raw_pr), server_now
+                    watch, record, server_now
                 )
             except Exception as exc:
                 results[watch.pr] = exc
@@ -262,14 +278,15 @@ class GitHubClient:
     async def _finish_observation(
         self,
         watch: WatchState,
-        initial_record: PullRequestRecord,
+        initial_record: PullRequestPayload,
         server_now: datetime.datetime,
     ) -> PollResult:
         poll_started = max(watch.review_cursor, server_now)
         record, timeline_entries, cursor = await self._collect_timeline(
             watch, initial_record
         )
-        failed_checks = await self._maybe_failed_checks(watch, record.snapshot)
+        snapshot = record.to_snapshot()
+        failed_checks = await self._maybe_failed_checks(watch, snapshot)
         comments, review_cursor = await self._maybe_review_comments(
             watch,
             record.updated_at,
@@ -278,7 +295,7 @@ class GitHubClient:
             poll_started,
         )
         return PollResult(
-            snapshot=record.snapshot,
+            snapshot=snapshot,
             timeline_cursor=cursor,
             review_cursor=review_cursor,
             timeline_entries=timeline_entries,
@@ -288,8 +305,8 @@ class GitHubClient:
         )
 
     async def _collect_timeline(
-        self, watch: WatchState, initial_record: PullRequestRecord
-    ) -> tuple[PullRequestRecord, tuple[TimelineDetail, ...], str | None]:
+        self, watch: WatchState, initial_record: PullRequestPayload
+    ) -> tuple[PullRequestPayload, tuple[TimelineDetail, ...], str | None]:
         record = initial_record
         nodes: list[Any] = list(record.timeline_nodes)
         page = record.timeline_page
@@ -309,7 +326,7 @@ class GitHubClient:
                 nodes.extend(record.timeline_nodes)
                 page = record.timeline_page
         cursor = page.end_cursor or cursor
-        return record, parse_timeline(nodes, pr=watch.pr), cursor
+        return record, gql_parse_timeline(nodes, pr=watch.pr), cursor
 
     async def _maybe_failed_checks(
         self, watch: WatchState, snapshot: PullRequestSnapshot
@@ -325,15 +342,14 @@ class GitHubClient:
         """Fetch failing check runs and status contexts for the latest commit."""
         try:
             data = await self._graphql(gql_failed_checks(), _graphql_variables(pr))
-            raw_pr = extract_pull_request(data, alias="repository")
-            if raw_pr is None:
+            if gql_parse_pull_request(data) is None:
                 raise GitHubError(f"Pull request not found: {pr}")
         except GitHubError as exc:
             if exc.rate_limited or exc.retry_after is not None:
                 raise
             logger.warning("Could not fetch failed checks for %s: %s", pr, exc)
             return ()
-        return parse_failed_checks(raw_pr)
+        return gql_parse_failed_checks(data)
 
     async def _maybe_review_comments(
         self,
@@ -360,7 +376,9 @@ class GitHubClient:
         if page.not_modified or (not page.records and page.etag_cached):
             return (), watch.review_cursor
         comments = (
-            parse_review_comments(page.records, pr=watch.pr) if page.records else ()
+            rest_parse_review_comments(page.records, pr=watch.pr)
+            if page.records
+            else ()
         )
         return comments, poll_started
 
@@ -407,7 +425,7 @@ class GitHubClient:
         server_now = _response_time(response)
         raw_data = result.get("data")
         data = raw_data if isinstance(raw_data, dict) else None
-        errors = parse_graphql_errors(result.get("errors"))
+        errors = gql_parse_errors(result.get("errors"))
         rate_limit_retry = (
             _retry_after_seconds(response, now=server_now.timestamp(), force_reset=True)
             if any(error.is_rate_limited for error in errors)
@@ -506,7 +524,7 @@ class GitHubClient:
 @dataclasses.dataclass(frozen=True, slots=True)
 class _GraphqlResponse:
     data: dict[str, Any] | None
-    errors: tuple[GraphqlErrorItem, ...]
+    errors: tuple[GraphqlError, ...]
     server_now: datetime.datetime
     rate_limit_retry: float | None = None
 
@@ -522,11 +540,11 @@ class _CommentPage:
     etag_cached: bool
 
 
-def _require_pr_record(data: dict[str, Any], pr: PullRequestRef) -> PullRequestRecord:
-    raw_pr = extract_pull_request(data, alias="repository")
-    if raw_pr is None:
+def _require_pr_record(data: dict[str, Any], pr: PullRequestRef) -> PullRequestPayload:
+    record = gql_parse_pull_request(data)
+    if record is None:
         raise GitHubError(f"Pull request not found: {pr}")
-    return parse_pull_request(raw_pr)
+    return record
 
 
 def _graphql_variables(pr: PullRequestRef) -> dict[str, str | int]:
@@ -534,7 +552,7 @@ def _graphql_variables(pr: PullRequestRef) -> dict[str, str | int]:
 
 
 def _partition_batch_errors(
-    errors: Sequence[GraphqlErrorItem], count: int
+    errors: Sequence[GraphqlError], count: int
 ) -> tuple[dict[str, list[str]], list[str]]:
     aliases = {f"pr{i}" for i in range(count)}
     alias_errors: dict[str, list[str]] = {}

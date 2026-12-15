@@ -26,7 +26,7 @@ Layer 4 (Composition / CLI):   __main__.py, server.py, cli.py (Track 4)
                                       │
 Layer 3 (Coordination):        watcher.py
                                       │
-Layer 2 (Adapters & Config):   gh/{client,schema,gql,git}.py,
+Layer 2 (Adapters & Config):   gh/{client,schema,gql}.py, git.py,
                                channel.py, discovery.py, store.py, config.py
                                       │
 Layer 1 (Core State & Stdlib): session.py, wake.py, hooks.py
@@ -45,40 +45,38 @@ Specific module rules:
   `async`/`await`, no I/O, no `os.environ`.
 - **`hooks.py` and `wake.py` (Layer 1)**: Import only `models.py` and stdlib
   (never `httpx`, `mcp`, `anyio`, `pydantic`, `graphql_query`, `jinja2`,
-  `typer`, `gh.*`, `store.py`, or `config.py`). `ghark/__init__.py` must remain
-  empty/side-effect-free so hook entry points (`ghark-hook-*`) never
-  transitively import third-party packages. Shared stdlib filesystem primitives
-  (such as `write_text_atomic`) live in Layer 1 so `wake.py`, `store.py`, and
-  `cli.py` reuse one implementation.
-- **`gh/__init__.py` (Layer 2)**: Zero imports (defines only the package-level
-  `GitHubError` exception with stdlib-only types) so importing `gh.git` never
-  transitively pulls `httpx`, `pydantic`, or `graphql_query` into `config.py`,
-  `discovery.py`, or `cli.py`.
-- **`gh/git.py` (Layer 2)**: Owns local `git` and `gh` subprocess helpers
+  `typer`, `git.py`, `gh.*`, `store.py`, or `config.py`). `ghark/__init__.py`
+  must remain empty/side-effect-free so hook entry points (`ghark-hook-*`)
+  never transitively import third-party packages. Shared stdlib filesystem
+  primitives (such as `write_text_atomic`) live in Layer 1 so `wake.py`,
+  `store.py`, and `cli.py` reuse one implementation.
+- **`git.py` (Layer 2)**: Owns local `git` and `gh` subprocess helpers
   (`git*`, `gh*`, `github_token`). Depends only on stdlib and `anyio` so
   `config.py`, `discovery.py`, and `cli.py` (`ghark doctor`) never transitively
   import `httpx`, `pydantic`, or `graphql_query`.
+- **`gh/__init__.py` (Layer 2)**: Pure package re-exports (`from .client import *`,
+  `from .gql import *`, `from .schema import *`); each submodule controls its
+  own public surface via `__all__`.
 - **`gh/gql.py` (Layer 2)**: Declarative, composable GraphQL query builders
   using `graphql_query`, `models.py`, and stdlib only. Serves as the codebase's
   exemplar for top-down layout and idiomatic Python builders.
 - **`gh/schema.py` (Layer 2)**: Pydantic v2 wire-response models for GitHub
-  GraphQL and REST payloads (the inbound mirror of `gh/gql.py`) plus shared
-  tolerant-enum coercion reused by `store.py`. Imports only `pydantic`,
-  `models.py`, and stdlib.
-- **`store.py` (Layer 2)**: Uses `pydantic` (and shared tolerant-enum helpers
-  from `gh/schema.py`) for versioned `.state.json` schema validation, imports
-  only `models.py`, `gh/schema.py`, and Layer 1 `write_text_atomic` internally,
-  and takes `state_dir: pathlib.Path` explicitly rather than reading
-  `os.environ` directly.
+  GraphQL and REST payloads (the inbound mirror of `gh/gql.py`), reusing
+  `models.coerce_enum`. Imports only `pydantic`, `models.py`, and stdlib.
+- **`store.py` (Layer 2)**: Uses `pydantic` and `models.coerce_enum` for
+  versioned `.state.json` schema validation, imports only `models.py` and
+  `wake.write_text_atomic` internally (never `gh.*`), and takes
+  `state_dir: pathlib.Path` explicitly rather than reading `os.environ`
+  directly.
 - **`gh/client.py` / `channel.py` / `discovery.py` (Layer 2)**: Own external
-  transports (`gh/client.py` HTTP/GraphQL client, ETag cache, rate-limit
-  handling, and batch orchestration; `channel.py` MCP channel push) and
-  checkout matching (`discovery.py` over `gh/git.py`), translating validated
+  transports (`gh/client.py` HTTP/GraphQL client, `GitHubError`, ETag cache,
+  rate-limit handling, and batch orchestration; `channel.py` MCP channel push)
+  and checkout matching (`discovery.py` over `git.py`), translating validated
   wire payloads into frozen `models.py` records. Must never mutate
   `SessionState` or read/write wake flags.
 - **`config.py` (Layer 2)**: Translates environment variables into frozen
-  `Settings`, reading tokens via `gh/git.py` (never importing `gh/client.py`).
-  No Layer 0 or Layer 1 module may import `config.py`.
+  `Settings`, reading tokens via `git.py` (never importing `gh.*`). No Layer 0
+  or Layer 1 module may import `config.py`.
 - **`watcher.py` (Layer 3)**: Coordinates polling, backoff (`BackoffPolicy`),
   flagging, and channel delivery. Must never hold a second copy of
   subscriptions, cursors, or queues.

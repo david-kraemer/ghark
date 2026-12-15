@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .channel import ClaudeChannel
 from .config import Settings, ghark_log_file, package_version, settings_from_env
 from .discovery import owned_pull_requests, resolve_checkout_dir
-from .gh.client import GitHubClient, GitHubError
+from .gh import GitHubClient, GitHubError
 from .models import PullRequestRef, is_valid_session_id
 from .session import SessionState
 from .store import load_session, save_session

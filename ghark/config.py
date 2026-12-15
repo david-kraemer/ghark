@@ -6,7 +6,7 @@ import math
 import os
 import pathlib
 
-from .gh.git import github_token
+from .git import github_token
 from .models import normalize_reviewers
 from .wake import ghark_state_dir
 

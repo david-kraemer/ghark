@@ -18,7 +18,6 @@ from pydantic import (
     ValidationError,
 )
 
-from .gh.schema import tolerant_enum
 from .models import (
     CheckState,
     Mergeability,
@@ -27,6 +26,7 @@ from .models import (
     PullRequestSnapshot,
     PullRequestStatus,
     WatchState,
+    coerce_enum,
     normalize_reviewers,
     validate_session_id,
 )
@@ -133,18 +133,24 @@ class _PrSchema(_Schema):
 
 class _SnapshotSchema(_Schema):
     status: Annotated[
-        PullRequestStatus, tolerant_enum(PullRequestStatus, PullRequestStatus.UNKNOWN)
+        PullRequestStatus,
+        BeforeValidator(
+            lambda v: coerce_enum(PullRequestStatus, v, PullRequestStatus.UNKNOWN)
+        ),
     ] = PullRequestStatus.UNKNOWN
     mergeable: Annotated[
-        Mergeability, tolerant_enum(Mergeability, Mergeability.UNKNOWN)
+        Mergeability,
+        BeforeValidator(lambda v: coerce_enum(Mergeability, v, Mergeability.UNKNOWN)),
     ] = Mergeability.UNKNOWN
     merge_state: Annotated[
-        MergeState, tolerant_enum(MergeState, MergeState.UNKNOWN)
+        MergeState,
+        BeforeValidator(lambda v: coerce_enum(MergeState, v, MergeState.UNKNOWN)),
     ] = MergeState.UNKNOWN
     head_oid: StrictStr = ""
-    checks: Annotated[CheckState, tolerant_enum(CheckState, CheckState.UNKNOWN)] = (
-        CheckState.UNKNOWN
-    )
+    checks: Annotated[
+        CheckState,
+        BeforeValidator(lambda v: coerce_enum(CheckState, v, CheckState.UNKNOWN)),
+    ] = CheckState.UNKNOWN
     title: StrictStr = ""
     url: StrictStr = ""
 

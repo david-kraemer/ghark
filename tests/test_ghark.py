@@ -38,9 +38,9 @@ import ghark.config
 import ghark.discovery
 import ghark.gh
 import ghark.gh.client
-import ghark.gh.git
 import ghark.gh.gql
 import ghark.gh.schema
+import ghark.git
 import ghark.models
 import ghark.server
 import ghark.session
@@ -1192,15 +1192,27 @@ class GitHubProjectionTests(unittest.TestCase):
             }
         }
         self.assertEqual(
-            ghark.gh.schema.parse_failed_checks(pr_with_checks),
+            ghark.gh.gql_parse_failed_checks(
+                {"repository": {"pullRequest": pr_with_checks}}
+            ),
             expected,
         )
-        self.assertEqual(ghark.gh.schema.parse_failed_checks({}), ())
+        self.assertEqual(ghark.gh.gql_parse_failed_checks({}), ())
         self.assertEqual(
-            ghark.gh.schema.parse_failed_checks(
+            ghark.gh.gql_parse_failed_checks(
                 {
-                    "commits": {
-                        "nodes": [{"commit": {"statusCheckRollup": {"contexts": None}}}]
+                    "repository": {
+                        "pullRequest": {
+                            "commits": {
+                                "nodes": [
+                                    {
+                                        "commit": {
+                                            "statusCheckRollup": {"contexts": None}
+                                        }
+                                    }
+                                ]
+                            }
+                        }
                     }
                 }
             ),
@@ -1212,13 +1224,17 @@ class GitHubProjectionTests(unittest.TestCase):
         record["headRefOid"] = None
         record["title"] = None
         record["url"] = None
-        snapshot = ghark.gh.schema.parse_snapshot(record)
+        parsed = ghark.gh.gql_parse_pull_request(
+            {"repository": {"pullRequest": record}}
+        )
+        assert parsed is not None
+        snapshot = parsed.to_snapshot()
         self.assertEqual(snapshot.head_oid, "")
         self.assertEqual(snapshot.title, "(untitled)")
         self.assertEqual(snapshot.url, "")
 
         with self.assertLogs("ghark", "WARNING") as logs:
-            entries = ghark.gh.schema.parse_timeline(
+            entries = ghark.gh.gql_parse_timeline(
                 [None], pr=ghark.models.PullRequestRef("owner", "repo", 12)
             )
         self.assertEqual(entries, ())
@@ -1228,7 +1244,7 @@ class GitHubProjectionTests(unittest.TestCase):
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         snapshot = _snapshot()
 
-        (review,) = ghark.gh.schema.parse_timeline(
+        (review,) = ghark.gh.gql_parse_timeline(
             [
                 {
                     "__typename": "PullRequestReview",
@@ -1256,7 +1272,7 @@ class GitHubProjectionTests(unittest.TestCase):
         self.assertEqual(review_payload["review_id"], 99)
         self.assertNotIn("comment_id", review_payload)
 
-        (missing_state,) = ghark.gh.schema.parse_timeline(
+        (missing_state,) = ghark.gh.gql_parse_timeline(
             [{"__typename": "PullRequestReview", "state": "", "body": "Note"}]
         )
         self.assertEqual(
@@ -1266,7 +1282,7 @@ class GitHubProjectionTests(unittest.TestCase):
             ),
         )
 
-        (unknown_state,) = ghark.gh.schema.parse_timeline(
+        (unknown_state,) = ghark.gh.gql_parse_timeline(
             [{"__typename": "PullRequestReview", "state": "FUTURE_STATE", "body": "Hi"}]
         )
         self.assertEqual(
@@ -1276,7 +1292,7 @@ class GitHubProjectionTests(unittest.TestCase):
             ),
         )
 
-        (comment,) = ghark.gh.schema.parse_timeline(
+        (comment,) = ghark.gh.gql_parse_timeline(
             [
                 {
                     "__typename": "IssueComment",
@@ -1302,7 +1318,7 @@ class GitHubProjectionTests(unittest.TestCase):
         self.assertEqual(comment_payload["comment_id"], 55)
         self.assertNotIn("review_id", comment_payload)
 
-        (empty_commit,) = ghark.gh.schema.parse_timeline(
+        (empty_commit,) = ghark.gh.gql_parse_timeline(
             [
                 {
                     "__typename": "PullRequestCommit",
@@ -1337,7 +1353,7 @@ class GitHubProjectionTests(unittest.TestCase):
             "html_url": "https://github.com/owner/repo/pull/12#discussion_r42",
         }
 
-        (comment,) = ghark.gh.schema.parse_review_comments([record])
+        (comment,) = ghark.gh.rest_parse_review_comments([record])
 
         self.assertEqual(comment.comment_id, 42)
         self.assertEqual(comment.review_id, 99)
@@ -1362,7 +1378,7 @@ class GitHubProjectionTests(unittest.TestCase):
         bad_types = dict(
             record, line=True, original_line=False, in_reply_to_id=True, html_url=None
         )
-        (sanitized,) = ghark.gh.schema.parse_review_comments([bad_types])
+        (sanitized,) = ghark.gh.rest_parse_review_comments([bad_types])
         self.assertIsNone(sanitized.line)
         self.assertIsNone(sanitized.in_reply_to_id)
         self.assertEqual(sanitized.url, "")
@@ -1578,55 +1594,32 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertIsNot(op_first, op_second)
         self.assertEqual(query_first, query_second)
 
-    def test_gql_layer_import_isolation(self) -> None:
-        script = (
-            "import sys, ghark.gh.gql; "
-            "forbidden = {'httpx', 'anyio', 'mcp', 'ghark.gh.client', "
-            "'ghark.gh.git', 'ghark.gh.schema', 'ghark.store', 'ghark.config', "
-            "'ghark.session', 'ghark.server'}; "
-            "loaded = sorted(forbidden.intersection(sys.modules)); "
-            "assert not loaded, loaded"
-        )
-        subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
-
     def test_gql_and_schema_typename_parity(self) -> None:
-        timeline_query = ghark.gh.gql.gql_timeline_item().render()
+        timeline_query = ghark.gh.gql_timeline_item().render()
         requested_timeline = frozenset(
             re.findall(r"\.\.\.\s+on\s+(\w+)", timeline_query)
         )
         spec_timeline = frozenset(
-            frag.type for _, frag in ghark.gh.gql.gql_timeline_specs()
+            frag.type for _, frag in ghark.gh.gql_timeline_specs()
         )
         self.assertEqual(requested_timeline, spec_timeline)
-        self.assertEqual(requested_timeline, ghark.gh.schema.TIMELINE_TYPENAMES)
+        self.assertEqual(requested_timeline, ghark.gh.TIMELINE_TYPENAMES)
 
-        checks_query = ghark.gh.gql.gql_failed_checks().render()
+        checks_query = ghark.gh.gql_failed_checks().render()
         requested_checks = frozenset(re.findall(r"\.\.\.\s+on\s+(\w+)", checks_query))
-        self.assertEqual(requested_checks, ghark.gh.schema.CHECK_CONTEXT_TYPENAMES)
+        self.assertEqual(requested_checks, ghark.gh.CHECK_CONTEXT_TYPENAMES)
 
-    def test_gh_subpackage_import_isolation(self) -> None:
+    def test_git_and_config_import_isolation(self) -> None:
         checks = (
             (
-                "ghark.gh",
-                "{'httpx', 'pydantic', 'graphql_query', 'anyio', 'mcp', "
-                "'ghark.models', 'ghark.gh.git', 'ghark.gh.gql', "
-                "'ghark.gh.schema', 'ghark.gh.client'}",
-            ),
-            (
-                "ghark.gh.git",
+                "ghark.git",
                 "{'httpx', 'pydantic', 'graphql_query', 'mcp', "
-                "'ghark.gh.client', 'ghark.gh.schema', 'ghark.gh.gql'}",
+                "'ghark.gh', 'ghark.gh.client', 'ghark.gh.schema', 'ghark.gh.gql'}",
             ),
             (
                 "ghark.config",
                 "{'httpx', 'pydantic', 'graphql_query', 'mcp', "
-                "'ghark.gh.client', 'ghark.gh.schema', 'ghark.gh.gql'}",
-            ),
-            (
-                "ghark.gh.schema",
-                "{'httpx', 'anyio', 'graphql_query', 'mcp', "
-                "'ghark.gh.client', 'ghark.gh.git', 'ghark.gh.gql', "
-                "'ghark.store', 'ghark.config'}",
+                "'ghark.gh', 'ghark.gh.client', 'ghark.gh.schema', 'ghark.gh.gql'}",
             ),
         )
         for module, forbidden in checks:
@@ -1644,7 +1637,7 @@ class GraphQLQueryTests(unittest.TestCase):
 
         # Malformed, null, and unknown timeline nodes are skipped individually.
         with self.assertLogs("ghark", "WARNING") as logs:
-            timeline = ghark.gh.schema.parse_timeline(
+            timeline = ghark.gh.gql_parse_timeline(
                 [
                     None,
                     123,
@@ -1712,26 +1705,36 @@ class GraphQLQueryTests(unittest.TestCase):
         # Pending review alone logs no warning.
         with self.assertNoLogs("ghark", "WARNING"):
             self.assertEqual(
-                ghark.gh.schema.parse_timeline(
+                ghark.gh.gql_parse_timeline(
                     [{"__typename": "PullRequestReview", "state": "PENDING"}]
                 ),
                 (),
             )
 
         # Blank title and unknown enum values degrade cleanly.
-        snap = ghark.gh.schema.parse_snapshot(
+        pr_payload = ghark.gh.gql_parse_pull_request(
             {
-                "title": "   ",
-                "state": "FUTURE_STATE",
-                "mergeable": 42,
-                "mergeStateStatus": "FUTURE_MERGE",
-                "commits": {
-                    "nodes": [
-                        {"commit": {"statusCheckRollup": {"state": "FUTURE_CHECK"}}}
-                    ]
-                },
+                "repository": {
+                    "pullRequest": {
+                        "title": "   ",
+                        "state": "FUTURE_STATE",
+                        "mergeable": 42,
+                        "mergeStateStatus": "FUTURE_MERGE",
+                        "commits": {
+                            "nodes": [
+                                {
+                                    "commit": {
+                                        "statusCheckRollup": {"state": "FUTURE_CHECK"}
+                                    }
+                                }
+                            ]
+                        },
+                    }
+                }
             }
         )
+        assert pr_payload is not None
+        snap = pr_payload.to_snapshot()
         self.assertEqual(snap.title, "(untitled)")
         self.assertIs(snap.status, ghark.models.PullRequestStatus.UNKNOWN)
         self.assertIs(snap.mergeable, ghark.models.Mergeability.UNKNOWN)
@@ -1748,7 +1751,7 @@ class GraphQLQueryTests(unittest.TestCase):
             "original_line": 99,
         }
         with self.assertLogs("ghark", "WARNING") as comment_logs:
-            comments = ghark.gh.schema.parse_review_comments(
+            comments = ghark.gh.rest_parse_review_comments(
                 [
                     None,
                     {"id": 0, "created_at": "2026-01-01T00:00:00Z"},
@@ -1770,38 +1773,42 @@ class GraphQLQueryTests(unittest.TestCase):
 
         # Authored PRs tolerate None and skip malformed entries with a warning.
         with self.assertLogs("ghark", "WARNING") as authored_logs:
-            authored = ghark.gh.schema.parse_authored_pull_requests(
-                [
-                    None,
-                    {"number": 0, "headRefName": "bad"},
-                    {
-                        "number": 7,
-                        "headRefName": "feat",
-                        "repository": {"name": "repo", "owner": {"login": "org"}},
-                    },
-                ]
+            page = ghark.gh.gql_parse_viewer_pull_requests(
+                {
+                    "viewer": {
+                        "pullRequests": {
+                            "nodes": [
+                                None,
+                                {"number": 0, "headRefName": "bad"},
+                                {
+                                    "number": 7,
+                                    "headRefName": "feat",
+                                    "repository": {
+                                        "name": "repo",
+                                        "owner": {"login": "org"},
+                                    },
+                                },
+                            ],
+                            "pageInfo": {"hasNextPage": True, "endCursor": ""},
+                        }
+                    }
+                }
             )
         self.assertEqual(len(authored_logs.output), 1)
         self.assertEqual(
-            authored,
+            page.pull_requests,
             (
                 ghark.models.AuthoredPullRequest(
                     ghark.models.PullRequestRef("org", "repo", 7), "feat"
                 ),
             ),
         )
-
-        # PageInfo handles missing, null, and empty cursors.
         self.assertEqual(
-            ghark.gh.schema.parse_page_info({}), ghark.gh.schema.PageInfo()
-        )
-        self.assertEqual(
-            ghark.gh.schema.parse_page_info(
-                {"pageInfo": {"hasNextPage": True, "endCursor": ""}}
-            ),
-            ghark.gh.schema.PageInfo(has_next_page=True, end_cursor=None),
+            page.page_info,
+            ghark.gh.PageInfo(has_next_page=True, end_cursor=None),
         )
         self.assertIs(ghark.gh.client.GitHubError, ghark.gh.GitHubError)
+        self.assertIs(ghark.gh.client.GitHubClient, ghark.gh.GitHubClient)
 
     def test_package_version_and_user_agent(self) -> None:
         self.assertEqual(ghark.config.package_version(), ghark.server.__version__)
@@ -1993,11 +2000,11 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
                 self.subTest(error=type(error).__name__),
                 unittest.mock.patch.dict(os.environ, env, clear=True),
                 unittest.mock.patch.object(
-                    ghark.gh.git.subprocess, "run", side_effect=error
+                    ghark.git.subprocess, "run", side_effect=error
                 ) as run,
             ):
-                with self.assertRaises(ghark.gh.GitHubError):
-                    ghark.gh.git.github_token()
+                with self.assertRaises(RuntimeError):
+                    ghark.git.github_token()
                 self.assertEqual(run.call_args.kwargs["timeout"], 10)
                 self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
 
@@ -3593,9 +3600,10 @@ class RecordedGitHubTests(unittest.IsolatedAsyncioTestCase):
                 200, json=_fixture("cli_cli_9000_review_comments.json")
             )
 
-        record = events_payload["data"]["repository"]["pullRequest"]
+        parsed_record = ghark.gh.gql_parse_pull_request(events_payload["data"])
+        assert parsed_record is not None
         open_snapshot = dataclasses.replace(
-            ghark.gh.schema.parse_snapshot(record),
+            parsed_record.to_snapshot(),
             status=ghark.models.PullRequestStatus.OPEN,
         )
         state.subscribe(
@@ -3774,7 +3782,7 @@ class ReviewerRequestTests(unittest.TestCase):
         self.assertFalse(_event("CHECKS").actionable)
 
     def test_pending_review_is_not_reported(self) -> None:
-        entries = ghark.gh.schema.parse_timeline(
+        entries = ghark.gh.gql_parse_timeline(
             [
                 {"__typename": "PullRequestReview", "state": "PENDING", "body": ""},
                 {"__typename": "PullRequestReview", "state": "COMMENTED", "body": "x"},
@@ -5889,8 +5897,8 @@ class SessionStoreTests(unittest.TestCase):
     def test_store_and_hook_layer_import_isolation(self) -> None:
         store_script = (
             "import sys, ghark.store; "
-            "forbidden = {'graphql_query', 'jinja2', 'ghark.gh.gql', "
-            "'ghark.gh.client', 'ghark.gh.git', 'ghark.session', "
+            "forbidden = {'graphql_query', 'jinja2', 'ghark.gh', 'ghark.gh.gql', "
+            "'ghark.gh.client', 'ghark.git', 'ghark.session', "
             "'ghark.server', 'ghark.config', 'httpx', 'anyio', 'mcp'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"
@@ -5900,8 +5908,8 @@ class SessionStoreTests(unittest.TestCase):
         hooks_wake_script = (
             "import sys, ghark.hooks, ghark.wake; "
             "forbidden = {'pydantic', 'graphql_query', 'jinja2', 'httpx', 'mcp', "
-            "'anyio', 'ghark.store', 'ghark.gh', 'ghark.gh.client', 'ghark.gh.gql', "
-            "'ghark.gh.git', 'ghark.gh.schema', 'ghark.config', 'ghark.session', "
+            "'anyio', 'ghark.store', 'ghark.git', 'ghark.gh', 'ghark.gh.client', "
+            "'ghark.gh.gql', 'ghark.gh.schema', 'ghark.config', 'ghark.session', "
             "'ghark.server'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"
@@ -5913,8 +5921,8 @@ class SessionStoreTests(unittest.TestCase):
         core_script = (
             "import sys, ghark.models, ghark.session; "
             "forbidden = {'pydantic', 'graphql_query', 'jinja2', 'httpx', 'mcp', "
-            "'anyio', 'ghark.store', 'ghark.gh', 'ghark.gh.client', 'ghark.gh.gql', "
-            "'ghark.gh.git', 'ghark.gh.schema', 'ghark.config', 'ghark.server'}; "
+            "'anyio', 'ghark.store', 'ghark.git', 'ghark.gh', 'ghark.gh.client', "
+            "'ghark.gh.gql', 'ghark.gh.schema', 'ghark.config', 'ghark.server'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"
         )

@@ -1387,7 +1387,7 @@ class WaiterTests(unittest.TestCase):
         script = (
             "import sys, ghark.wake; "
             "forbidden = {'httpx', 'mcp', 'anyio', 'ghark.config', "
-            "'ghark.gh', 'ghark.gh.client', 'ghark.gh.git', 'ghark.gh.gql', "
+            "'ghark.git', 'ghark.gh', 'ghark.gh.client', 'ghark.gh.gql', "
             "'ghark.gh.schema', 'ghark.session', 'ghark.store', 'ghark.watcher'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"
