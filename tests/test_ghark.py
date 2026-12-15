@@ -5436,7 +5436,7 @@ class SessionStoreTests(unittest.TestCase):
         # save_session() cleans up its staging .tmp file when os.replace fails.
         with (
             unittest.mock.patch(
-                "ghark.store.os.replace", side_effect=OSError("disk full")
+                "ghark.wake.os.replace", side_effect=OSError("disk full")
             ),
             self.assertRaises(OSError),
         ):
@@ -5869,7 +5869,7 @@ class SessionStoreTests(unittest.TestCase):
         store_script = (
             "import sys, ghark.store; "
             "forbidden = {'graphql_query', 'jinja2', 'ghark.gh.gql', "
-            "'ghark.gh.client', 'ghark.gh.git', 'ghark.wake', 'ghark.session', "
+            "'ghark.gh.client', 'ghark.gh.git', 'ghark.session', "
             "'ghark.server', 'ghark.config', 'httpx', 'anyio', 'mcp'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"

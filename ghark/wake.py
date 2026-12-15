@@ -65,6 +65,7 @@ __all__ = [
     "wake_after",
     "wake_hook",
     "wake_message",
+    "write_text_atomic",
 ]
 
 logger = logging.getLogger("ghark")
@@ -370,27 +371,8 @@ def raise_flag(
         "lease_pid": resolved_pid,
         "triggers": triggers,
     }
-    content = json.dumps(payload) + "\n"
-
     flag = pending_flag(session, state_dir=state_dir)
-    flag.parent.mkdir(parents=True, exist_ok=True)
-    staging_path: pathlib.Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=flag.parent,
-            prefix=f".{flag.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as staging:
-            staging_path = pathlib.Path(staging.name)
-            staging.write(content)
-        os.replace(staging_path, flag)
-    finally:
-        if staging_path is not None:
-            with contextlib.suppress(OSError):
-                staging_path.unlink(missing_ok=True)
+    write_text_atomic(flag, json.dumps(payload) + "\n")
 
 
 def clear_flag(session: str, *, state_dir: pathlib.Path | None = None) -> None:
@@ -470,6 +452,28 @@ def ghark_state_dir() -> pathlib.Path:
     """Directory for the log and the per-session wake files."""
     state = os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local/state"
     return pathlib.Path(state) / "ghark"
+
+
+def write_text_atomic(path: pathlib.Path, content: str) -> None:
+    """Atomically write ``content`` to ``path`` via a sibling staging file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging_path: pathlib.Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as staging:
+            staging_path = pathlib.Path(staging.name)
+            staging.write(content)
+        os.replace(staging_path, path)
+    finally:
+        if staging_path is not None:
+            with contextlib.suppress(OSError):
+                staging_path.unlink(missing_ok=True)
 
 
 def _resolve_state_dir(state_dir: pathlib.Path | None) -> pathlib.Path:

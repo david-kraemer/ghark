@@ -1,25 +1,21 @@
 """Atomic per-session persistence for committed watch checkpoints."""
 
-import contextlib
 import dataclasses
 import datetime
+import json
 import logging
-import os
 import pathlib
-import tempfile
 from collections.abc import Sequence
-from typing import Annotated, Any, Self
+from typing import Annotated, Any
 
 from pydantic import (
-    AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     StrictInt,
     StrictStr,
     ValidationError,
-    field_validator,
-    model_validator,
 )
 
 from .gh.schema import tolerant_enum
@@ -34,6 +30,7 @@ from .models import (
     normalize_reviewers,
     validate_session_id,
 )
+from .wake import write_text_atomic
 
 __all__ = [
     "STATE_VERSION",
@@ -45,8 +42,6 @@ __all__ = [
 
 STATE_VERSION = 1
 
-_PositiveInt = Annotated[StrictInt, Field(ge=1)]
-
 logger = logging.getLogger("ghark")
 
 
@@ -54,222 +49,6 @@ logger = logging.getLogger("ghark")
 class SavedSession:
     watches: tuple[WatchState, ...] = ()
     reviewers: frozenset[str] = frozenset()
-
-
-class _Schema(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-
-class _PullRequestSchema(_Schema):
-    owner: StrictStr
-    repo: StrictStr
-    number: _PositiveInt
-
-
-class _SnapshotSchema(_Schema):
-    status: Annotated[
-        PullRequestStatus,
-        tolerant_enum(PullRequestStatus, PullRequestStatus.UNKNOWN),
-    ] = PullRequestStatus.UNKNOWN
-    mergeable: Annotated[
-        Mergeability, tolerant_enum(Mergeability, Mergeability.UNKNOWN)
-    ] = Mergeability.UNKNOWN
-    merge_state: Annotated[
-        MergeState, tolerant_enum(MergeState, MergeState.UNKNOWN)
-    ] = MergeState.UNKNOWN
-    head_oid: StrictStr = ""
-    checks: Annotated[CheckState, tolerant_enum(CheckState, CheckState.UNKNOWN)] = (
-        CheckState.UNKNOWN
-    )
-    title: StrictStr = ""
-    url: StrictStr = ""
-
-
-class _WatchSchema(_Schema):
-    pr: _PullRequestSchema
-    snapshot: _SnapshotSchema
-    timeline_cursor: StrictStr | None = None
-    review_cursor: AwareDatetime
-    subscribed_at: AwareDatetime
-    seen_comment_ids: list[_PositiveInt] = Field(default_factory=list)
-    pending_review_ids: list[_PositiveInt] = Field(default_factory=list)
-    updated_at: StrictStr = ""
-
-    @field_validator("timeline_cursor", mode="after")
-    @classmethod
-    def _normalize_timeline_cursor(cls, value: str | None) -> str | None:
-        return value or None
-
-    @field_validator("review_cursor", "subscribed_at", mode="before")
-    @classmethod
-    def _require_iso_string(cls, value: Any) -> datetime.datetime:
-        if isinstance(value, datetime.datetime):
-            return value
-        if not isinstance(value, str) or not value:
-            raise ValueError("Timestamp must be an ISO 8601 string.")
-        return datetime.datetime.fromisoformat(value)
-
-    @field_validator("review_cursor", "subscribed_at", mode="after")
-    @classmethod
-    def _normalize_utc(cls, value: datetime.datetime) -> datetime.datetime:
-        try:
-            return value.astimezone(datetime.UTC)
-        except OverflowError as exc:
-            raise ValueError("Timestamp is out of UTC range.") from exc
-
-    @model_validator(mode="after")
-    def _check_cursor_order(self) -> Self:
-        if self.review_cursor < self.subscribed_at:
-            raise ValueError("Review cursor cannot predate the subscription.")
-        return self
-
-    def to_watch(self) -> WatchState:
-        return WatchState(
-            pr=PullRequestRef(self.pr.owner, self.pr.repo, self.pr.number),
-            snapshot=PullRequestSnapshot(
-                status=self.snapshot.status,
-                mergeable=self.snapshot.mergeable,
-                merge_state=self.snapshot.merge_state,
-                head_oid=self.snapshot.head_oid,
-                checks=self.snapshot.checks,
-                title=self.snapshot.title,
-                url=self.snapshot.url,
-            ),
-            timeline_cursor=self.timeline_cursor,
-            review_cursor=self.review_cursor,
-            subscribed_at=self.subscribed_at,
-            seen_comment_ids=frozenset(self.seen_comment_ids),
-            pending_review_ids=frozenset(self.pending_review_ids),
-            updated_at=self.updated_at,
-        )
-
-    @classmethod
-    def from_watch(cls, watch: WatchState) -> Self:
-        return cls(
-            pr=_PullRequestSchema.model_validate(watch.pr, from_attributes=True),
-            snapshot=_SnapshotSchema.model_validate(
-                watch.snapshot, from_attributes=True
-            ),
-            timeline_cursor=watch.timeline_cursor,
-            review_cursor=watch.review_cursor,
-            subscribed_at=watch.subscribed_at,
-            seen_comment_ids=sorted(watch.seen_comment_ids),
-            pending_review_ids=sorted(watch.pending_review_ids),
-            updated_at=watch.updated_at,
-        )
-
-
-class _SessionEnvelope(_Schema):
-    version: StrictInt
-    reviewers: Any = Field(default_factory=list)
-    watches: list[Any] = Field(default_factory=list)
-
-    @field_validator("version")
-    @classmethod
-    def _check_version(cls, value: int) -> int:
-        if value != STATE_VERSION:
-            raise ValueError(f"unsupported version {value!r}")
-        return value
-
-
-class _SavedSessionSchema(_Schema):
-    version: StrictInt
-    reviewers: list[StrictStr]
-    watches: list[_WatchSchema]
-
-
-def _format_validation_error(exc: ValidationError) -> str:
-    parts: list[str] = []
-    for err in exc.errors(include_url=False, include_input=False):
-        loc = ".".join(str(part) for part in err["loc"])
-        msg = err["msg"]
-        parts.append(f"{loc}: {msg}" if loc else msg)
-    return "; ".join(parts)
-
-
-def _read_envelope(path: pathlib.Path, session: str) -> _SessionEnvelope | None:
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    except (OSError, UnicodeDecodeError) as exc:
-        logger.warning(
-            "Could not read state file %s for session %s: %s", path, session, exc
-        )
-        return None
-
-    try:
-        return _SessionEnvelope.model_validate_json(raw)
-    except ValidationError as exc:
-        logger.warning(
-            "Ignoring state file %s for session %s: %s",
-            path,
-            session,
-            _format_validation_error(exc),
-        )
-        return None
-
-
-def _load_reviewers(raw: Any, path: pathlib.Path, session: str) -> frozenset[str]:
-    if isinstance(raw, list):
-        return normalize_reviewers(value for value in raw if isinstance(value, str))
-    logger.warning("Ignoring malformed reviewers in %s for session %s.", path, session)
-    return frozenset()
-
-
-def _load_watches(
-    entries: Sequence[Any], path: pathlib.Path, session: str
-) -> tuple[WatchState, ...]:
-    watches: list[WatchState] = []
-    seen_prs: set[PullRequestRef] = set()
-    for entry in entries:
-        try:
-            watch = _WatchSchema.model_validate(entry).to_watch()
-        except (ValidationError, ValueError) as exc:
-            detail = (
-                _format_validation_error(exc)
-                if isinstance(exc, ValidationError)
-                else str(exc)
-            )
-            logger.warning(
-                "Skipping malformed watch entry in %s for session %s: %s",
-                path,
-                session,
-                detail,
-            )
-            continue
-        if watch.pr in seen_prs:
-            logger.warning(
-                "Skipping duplicate watch entry %s in %s for session %s.",
-                watch.pr,
-                path,
-                session,
-            )
-            continue
-        seen_prs.add(watch.pr)
-        watches.append(watch)
-    return tuple(watches)
-
-
-def _write_atomic(path: pathlib.Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staging_path: pathlib.Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as staging:
-            staging_path = pathlib.Path(staging.name)
-            staging.write(content)
-        os.replace(staging_path, path)
-    finally:
-        if staging_path is not None:
-            with contextlib.suppress(OSError):
-                staging_path.unlink(missing_ok=True)
 
 
 def state_file(state_dir: pathlib.Path, session: str) -> pathlib.Path:
@@ -285,20 +64,16 @@ def save_session(
 ) -> None:
     """Atomically write committed watches and reviewers for ``session``."""
     path = state_file(state_dir, session)
-    unique_watches: dict[PullRequestRef, WatchState] = {}
+    unique: dict[PullRequestRef, WatchState] = {}
     for watch in watches:
-        unique_watches.setdefault(watch.pr, watch)
-    payload = _SavedSessionSchema(
-        version=STATE_VERSION,
-        reviewers=sorted(normalize_reviewers(reviewers)),
-        watches=[
-            _WatchSchema.from_watch(watch)
-            for watch in sorted(
-                unique_watches.values(), key=lambda watch: watch.pr.sort_key
-            )
-        ],
-    )
-    _write_atomic(path, payload.model_dump_json(indent=2) + "\n")
+        unique.setdefault(watch.pr, watch)
+    ordered = sorted(unique.values(), key=lambda watch: watch.pr.sort_key)
+    payload = {
+        "version": STATE_VERSION,
+        "reviewers": sorted(normalize_reviewers(reviewers)),
+        "watches": [dataclasses.asdict(watch) for watch in ordered],
+    }
+    write_text_atomic(path, json.dumps(payload, indent=2, default=_json_default) + "\n")
 
 
 def load_session(state_dir: pathlib.Path, session: str) -> SavedSession | None:
@@ -317,3 +92,154 @@ def load_session(state_dir: pathlib.Path, session: str) -> SavedSession | None:
         )
         return None
     return SavedSession(watches=watches, reviewers=reviewers)
+
+
+# --- Serialization & schema validation ----------------------------------------
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, datetime.datetime):
+        return value.astimezone(datetime.UTC).isoformat().replace("+00:00", "Z")
+    if isinstance(value, frozenset):
+        return sorted(value)
+    raise TypeError(f"Unsupported type: {type(value).__name__}")
+
+
+def _parse_utc_iso(value: Any) -> datetime.datetime:
+    if not isinstance(value, str) or not value:
+        raise ValueError("Timestamp must be an ISO 8601 string.")
+    parsed = datetime.datetime.fromisoformat(value)
+    if parsed.utcoffset() is None:
+        raise ValueError("Timestamp must include a timezone.")
+    try:
+        return parsed.astimezone(datetime.UTC)
+    except OverflowError as exc:
+        raise ValueError("Timestamp is out of UTC range.") from exc
+
+
+_PositiveInt = Annotated[StrictInt, Field(ge=1)]
+_UtcIso = Annotated[datetime.datetime, BeforeValidator(_parse_utc_iso)]
+
+
+class _Schema(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+
+class _PrSchema(_Schema):
+    owner: StrictStr
+    repo: StrictStr
+    number: _PositiveInt
+
+
+class _SnapshotSchema(_Schema):
+    status: Annotated[
+        PullRequestStatus, tolerant_enum(PullRequestStatus, PullRequestStatus.UNKNOWN)
+    ] = PullRequestStatus.UNKNOWN
+    mergeable: Annotated[
+        Mergeability, tolerant_enum(Mergeability, Mergeability.UNKNOWN)
+    ] = Mergeability.UNKNOWN
+    merge_state: Annotated[
+        MergeState, tolerant_enum(MergeState, MergeState.UNKNOWN)
+    ] = MergeState.UNKNOWN
+    head_oid: StrictStr = ""
+    checks: Annotated[CheckState, tolerant_enum(CheckState, CheckState.UNKNOWN)] = (
+        CheckState.UNKNOWN
+    )
+    title: StrictStr = ""
+    url: StrictStr = ""
+
+
+class _WatchSchema(_Schema):
+    pr: _PrSchema
+    snapshot: _SnapshotSchema
+    timeline_cursor: StrictStr | None = None
+    review_cursor: _UtcIso
+    subscribed_at: _UtcIso
+    seen_comment_ids: list[_PositiveInt] = Field(default_factory=list)
+    pending_review_ids: list[_PositiveInt] = Field(default_factory=list)
+    updated_at: StrictStr = ""
+
+    def to_watch(self) -> WatchState:
+        return WatchState(
+            pr=PullRequestRef(**self.pr.model_dump()),
+            snapshot=PullRequestSnapshot(**self.snapshot.model_dump()),
+            timeline_cursor=self.timeline_cursor or None,
+            review_cursor=self.review_cursor,
+            subscribed_at=self.subscribed_at,
+            seen_comment_ids=frozenset(self.seen_comment_ids),
+            pending_review_ids=frozenset(self.pending_review_ids),
+            updated_at=self.updated_at,
+        )
+
+
+class _SessionEnvelope(_Schema):
+    version: Annotated[StrictInt, Field(ge=STATE_VERSION, le=STATE_VERSION)]
+    reviewers: Any = Field(default_factory=list)
+    watches: list[Any] = Field(default_factory=list)
+
+
+def _read_envelope(path: pathlib.Path, session: str) -> _SessionEnvelope | None:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning(
+            "Could not read state file %s for session %s: %s", path, session, exc
+        )
+        return None
+    try:
+        return _SessionEnvelope.model_validate_json(raw)
+    except ValidationError as exc:
+        detail = _format_error(exc)
+        logger.warning(
+            "Ignoring state file %s for session %s: %s", path, session, detail
+        )
+        return None
+
+
+def _load_reviewers(raw: Any, path: pathlib.Path, session: str) -> frozenset[str]:
+    if isinstance(raw, list):
+        return normalize_reviewers(v for v in raw if isinstance(v, str))
+    logger.warning("Ignoring malformed reviewers in %s for session %s.", path, session)
+    return frozenset()
+
+
+def _load_watches(
+    entries: Sequence[Any], path: pathlib.Path, session: str
+) -> tuple[WatchState, ...]:
+    watches: list[WatchState] = []
+    seen: set[PullRequestRef] = set()
+    for entry in entries:
+        try:
+            watch = _WatchSchema.model_validate(entry).to_watch()
+        except (ValidationError, ValueError) as exc:
+            detail = (
+                _format_error(exc) if isinstance(exc, ValidationError) else str(exc)
+            )
+            logger.warning(
+                "Skipping malformed watch entry in %s for session %s: %s",
+                path,
+                session,
+                detail,
+            )
+            continue
+        if watch.pr in seen:
+            logger.warning(
+                "Skipping duplicate watch entry %s in %s for session %s.",
+                watch.pr,
+                path,
+                session,
+            )
+            continue
+        seen.add(watch.pr)
+        watches.append(watch)
+    return tuple(watches)
+
+
+def _format_error(exc: ValidationError) -> str:
+    parts = []
+    for err in exc.errors(include_url=False, include_input=False):
+        loc = ".".join(str(part) for part in err["loc"])
+        parts.append(f"{loc}: {err['msg']}" if loc else err["msg"])
+    return "; ".join(parts)
