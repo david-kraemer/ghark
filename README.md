@@ -50,7 +50,8 @@ shared daemon required.
   (`gh auth token` is used as a fallback)
 - `uv` to install and run the server
 - Claude Code for wake hooks and optional channel delivery; other MCP clients
-  (such as Codex) can use `poll_now`, `pending_events`, and `status`
+  (such as Google Antigravity with Gemini, or Codex) can use `poll_now`,
+  `pending_events`, and `status`
 
 The token needs read access to the repositories and pull requests you watch.
 Fine-grained tokens need **Pull requests: read-only**, **Contents: read-only**,
@@ -63,6 +64,8 @@ Install the project in editable mode:
 ```sh
 uv sync
 ```
+
+### Claude Code
 
 Install `ghark`'s Claude Code hooks and register the stdio MCP server
 automatically:
@@ -95,7 +98,47 @@ Custom channels are a Claude Code preview feature. Without the channel flag, the
 tools and wake hooks still work and events remain available through
 `pending_events`.
 
-For Codex, add a stdio server entry to `~/.codex/config.toml`:
+### Google Antigravity (Gemini)
+
+Register `ghark` as a stdio MCP server in `~/.gemini/config/mcp_config.json`
+(global across Antigravity CLI, App, and IDE sessions) or inside a plugin's
+`mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "ghark": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/checkout", "ghark"]
+    }
+  }
+}
+```
+
+You can also point `"command"` directly at `/path/to/checkout/.venv/bin/ghark`
+and pass optional `"env"` overrides (such as `GHARK_HOST`, `GHARK_REVIEWERS`, or
+`GHARK_WAKE_ON`). Once connected, Antigravity automatically exposes all six
+`ghark` tools to Gemini.
+
+Antigravity does not use Claude Code's `asyncRewake` hooks or MCP channel
+pushes, so there are two ways to run the review loop:
+
+- **On-demand**: Ask Gemini to call `poll_now` followed by `pending_events` (or
+  `status`) whenever you want an immediate check.
+- **Periodic autonomous checks**: Use Antigravity's `/schedule` command to
+  periodically prompt Gemini to call `pending_events` (or `poll_now` +
+  `pending_events`) and address any new review comments, CI failures, or merge
+  conflicts while the session stays open.
+
+To keep Gemini's own PR comments and reviews from waking the loop when posting
+with your GitHub token, add a workspace or global rule in `GEMINI.md` (or
+`.agents/rules/`) instructing the agent to end every PR comment or review it
+posts with the invisible marker `<!-- ghark:agent -->` on the last non-empty,
+non-quoted line.
+
+### Codex
+
+Add a stdio server entry to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.ghark]
