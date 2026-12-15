@@ -14,13 +14,14 @@ dependencies = [
   # MCP 1.30.0 imports rich.pretty.data, which Rich does not provide.
   "mcp[cli]>=1.29,<1.30",
   "pydantic>=2,<3",
+  "typer>=0.15,<1",
 ]
 
 [dependency-groups]
 dev = ["ruff>=0.12"]
 
 [project.scripts]
-ghark = "ghark.server:main"
+ghark = "ghark.cli:main"
 ghark-hook-signature = "ghark.hooks:signature_hook"
 ghark-hook-subscribe = "ghark.hooks:subscribe_hook"
 ghark-hook-wake = "ghark.wake:wake_hook"

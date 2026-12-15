@@ -45,9 +45,12 @@ from .models import (
 )
 
 __all__ = [
+    "DEFAULT_TIMEOUT",
     "FLAG_VERSION",
     "LEASE_VERSION",
+    "LiveLease",
     "WakeFlag",
+    "active_leases",
     "claude_pid",
     "claude_session_id",
     "clear_flag",
@@ -70,6 +73,15 @@ logger = logging.getLogger("ghark")
 
 FLAG_VERSION = 1
 LEASE_VERSION = 1
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class LiveLease:
+    """Metadata read from a currently locked ``<session>.alive`` lease file."""
+
+    session: str
+    pid: int | None
+    ancestors: tuple[int, ...]
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -250,6 +262,22 @@ def clear_flag(session: str, *, state_dir: pathlib.Path | None = None) -> None:
     pending_flag(session, state_dir=state_dir).unlink(missing_ok=True)
 
 
+def active_leases(*, state_dir: pathlib.Path | None = None) -> tuple[LiveLease, ...]:
+    """Return currently held live server leases in ``state_dir``."""
+    directory = _resolve_state_dir(state_dir)
+    try:
+        paths = sorted(directory.glob("*.alive"))
+    except OSError:
+        return ()
+    leases: list[LiveLease] = []
+    for lease_path in paths:
+        if not is_valid_session_id(lease_path.stem):
+            continue
+        if (lease := _live_lease(lease_path.stem, state_dir=directory)) is not None:
+            leases.append(lease)
+    return tuple(leases)
+
+
 def sweep_state(now: float, *, state_dir: pathlib.Path | None = None) -> None:
     """Delete state files abandoned by sessions that ended long ago."""
     directory = _resolve_state_dir(state_dir)
@@ -312,13 +340,6 @@ def write_text_atomic(path: pathlib.Path, content: str) -> None:
 
 
 # --- Internal lease, lock, and state helpers ----------------------------------
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _LiveLease:
-    session: str
-    pid: int | None
-    ancestors: tuple[int, ...]
 
 
 def _format_wake_flag(flag: WakeFlag) -> str | None:
@@ -506,7 +527,7 @@ def _served_session(
     *,
     cached: str | None = None,
     state_dir: pathlib.Path | None = None,
-) -> _LiveLease | None:
+) -> LiveLease | None:
     """The live server lease serving this session, if any."""
     directory = _resolve_state_dir(state_dir)
     if (own := _live_lease(session, state_dir=directory)) is not None:
@@ -520,9 +541,7 @@ def _served_session(
     return _scan_leases_for_ancestor(directory, claude)
 
 
-def _scan_leases_for_ancestor(
-    directory: pathlib.Path, claude: int
-) -> _LiveLease | None:
+def _scan_leases_for_ancestor(directory: pathlib.Path, claude: int) -> LiveLease | None:
     try:
         leases = sorted(directory.glob("*.alive"))
     except OSError:
@@ -567,7 +586,7 @@ def _parse_lease(text: str) -> tuple[int | None, tuple[int, ...]]:
 
 def _live_lease(
     session: str, *, state_dir: pathlib.Path | None = None
-) -> _LiveLease | None:
+) -> LiveLease | None:
     """Live server lease metadata for ``session``, or ``None`` if not held."""
     try:
         with _lease_file(session, state_dir=state_dir).open(encoding="utf-8") as lease:
@@ -586,13 +605,13 @@ def _is_unlocked(lease: TextIO) -> bool:
     return True
 
 
-def _decode_live_lease(session: str, lease: TextIO) -> _LiveLease:
+def _decode_live_lease(session: str, lease: TextIO) -> LiveLease:
     try:
         text = lease.read()
     except (OSError, UnicodeDecodeError):
-        return _LiveLease(session=session, pid=None, ancestors=())
+        return LiveLease(session=session, pid=None, ancestors=())
     pid, ancestors = _parse_lease(text)
-    return _LiveLease(session=session, pid=pid, ancestors=ancestors)
+    return LiveLease(session=session, pid=pid, ancestors=ancestors)
 
 
 def _parent_pid(pid: int) -> int:

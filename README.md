@@ -8,28 +8,31 @@
   A local MCP server that wakes your coding session when a pull request needs a response.
 </p>
 
-`ghark` lets a Claude Code session respond to review on the pull requests it
-opens. When the reviewer comments, the session wakes, makes the changes,
-pushes, and replies, without being told to. It runs as a local stdio MCP
-server.
+`ghark` lets a Claude Code session respond to review comments, failing CI
+checks, and merge conflicts on the pull requests it opens. When a reviewer
+comments or checks fail, the session wakes, makes the changes, pushes, and
+replies, without being told to. It runs as a local stdio MCP server.
 
 Each server process owns its subscriptions. No webhook endpoint, public host,
 or shared service is required. The process polls GitHub while the session is
-open. It stops when the session ends.
+open, persists committed watch checkpoints per session, and stops when the
+session ends.
 
 ## Requirements
 
 - Python 3.11 or later
-- A GitHub personal access token in `GH_TOKEN` or `GITHUB_TOKEN`, or an active
-  `gh` login (`gh auth token` is used as a fallback)
-- `uv` to run the server
-- Claude Code for channel delivery; other clients can use `pending_events`
+- A GitHub personal access token in `GH_TOKEN` or `GITHUB_TOKEN` (or
+  `GH_ENTERPRISE_TOKEN` for GitHub Enterprise Server), or an active `gh` login
+  (`gh auth token` is used as a fallback)
+- `uv` to install and run the server
+- Claude Code for wake hooks and optional channel delivery; other MCP clients
+  (such as Codex) can use `poll_now`, `pending_events`, and `status`
 
 The token needs read access to the repositories and pull requests you watch.
 Fine-grained tokens need **Pull requests: read-only**, **Contents: read-only**,
 and read access to checks and commit statuses.
 
-## Run
+## Quick start
 
 Install the project in editable mode:
 
@@ -37,7 +40,19 @@ Install the project in editable mode:
 uv sync
 ```
 
-Add it to Claude Code as a local MCP server:
+Install `ghark`'s Claude Code hooks automatically:
+
+```sh
+uv run ghark setup
+```
+
+Verify your GitHub authentication, `gh` CLI, hook wiring, and state directory:
+
+```sh
+uv run ghark doctor
+```
+
+Add `ghark` to Claude Code as a local MCP server:
 
 ```sh
 claude mcp add --scope user ghark -- uv run --directory /path/to/checkout ghark
@@ -51,7 +66,8 @@ claude --dangerously-load-development-channels server:ghark
 ```
 
 Custom channels are a Claude Code preview feature. Without the channel flag,
-the tools still work and events remain available through `pending_events`.
+the tools and wake hooks still work and events remain available through
+`pending_events`.
 
 For Codex, add a stdio server entry to `~/.codex/config.toml`:
 
@@ -61,99 +77,132 @@ command = "uv"
 args = ["run", "--directory", "/path/to/checkout", "ghark"]
 ```
 
-Codex does not receive MCP channel pushes. Ask it to call `pending_events` when
-you want to check for activity.
+Codex does not receive MCP channel pushes. Ask it to call `poll_now` followed
+by `pending_events` when you want to check for new activity immediately.
+
+## CLI commands
+
+Running `ghark` with no subcommand (or `ghark serve`) starts the stdio MCP
+server. Two additional subcommands manage setup and diagnostics:
+
+- `ghark setup` idempotently installs or updates `ghark`'s four Claude Code
+  hooks in `~/.claude/settings.json` using direct console-script paths (no
+  per-call `uv run` overhead), preserving all unrelated settings and hooks.
+  - `--project`: target `./.claude/settings.json` instead of user settings
+  - `--settings PATH`: target an explicit settings JSON file
+  - `--timeout SECONDS`: wake hook timeout in seconds (default `86400`)
+  - `--dry-run`: print resulting hook commands without writing
+- `ghark doctor` checks the configured GitHub host, token resolution source,
+  live GitHub API connectivity, `gh` CLI availability, hook wiring, and
+  state-directory permissions / active session leases.
+  - `--project` / `--settings PATH`: choose which settings file to inspect
+  - `--offline`: skip the live GitHub API check
 
 ## Tools
 
-- `subscribe` watches its `pr` argument. It accepts a GitHub PR URL or
-  `OWNER/REPO#N`.
+- `subscribe` watches its `pr` argument (a GitHub PR URL or `OWNER/REPO#N`).
+  Accepts optional per-PR overrides:
+  - `wake_on`: explicit trigger list/CSV (e.g. `"review,merged,ci_failure"` or
+    `"none"`) or `+`/`-` delta modifiers against the session default (e.g.
+    `"+approved,-conflict"`)
+  - `reviewers`: list of GitHub logins whose comments are actionable on that PR
 - `unsubscribe` takes the same `pr` argument and stops watching it.
 - `subscriptions` lists this process's active PRs. It waits up to 30 seconds
   for startup discovery to finish.
-- `pending_events` returns unread events and reports any events dropped at the
-  queue limit.
+- `pending_events` drains unread events with full bounded context (comment and
+  review bodies, inline thread file/line/diff hunk, failing check names and
+  URLs), commits watch checkpoints to disk, lowers the wake flag, and reports
+  any events dropped at the queue limit.
+- `status` inspects watched PR snapshots, effective `wake_on`/`reviewers`,
+  pending/dropped event counts, pending wake triggers, and poller backoff /
+  rate-limit state.
+- `poll_now` immediately runs a single non-coalesced poll across all watched
+  PRs and returns a summary (`polled_prs`, `new_events`, `pending_events`,
+  `next_delay_seconds`, `rate_limited`).
 
-The server reports commits, reviews, comments, check status changes, merge
-state changes, and PR closure, merge, or reopen activity. It combines events
-from a PR into a short notification. Merged and closed PRs leave the watch list.
+The server reports commits, submitted reviews, issue comments, inline review
+thread comments (and edited comments when `comment_edited` is enabled), check
+rollup state changes (with failing check details), mergeability changes, PR
+close/merge/reopen transitions, review requests, ready-for-review transitions,
+and labels. Merged and closed PRs leave the active watch list.
 
-## Review requests
+## Wake triggers and review requests
 
 An event is *actionable* when it is a review, issue comment, or review-thread
-comment by a reviewer, other than a bare approval. The reviewers are the logins
-in `GHARK_REVIEWERS` (comma-separated), or by default the token's owner.
+comment by a reviewer, other than a bare approval or dismissed review. The
+reviewers are the logins in `GHARK_REVIEWERS` (comma-separated), per-PR
+`subscribe(..., reviewers=...)`, or by default the token's owner.
 
-Claude posts with the reviewer's token, so its replies carry the reviewer's
-login. The server instructions tell it to end every comment with Claude Code's
-signature, `🤖 Generated with [Claude Code](https://claude.com/claude-code)`.
-Signed comments are never actionable, so Claude's replies do not wake it.
+Agents post with the user's token, so their replies carry the reviewer's login.
+Comments ending with Claude Code's signature,
+`🤖 Generated with [Claude Code](https://claude.com/claude-code)`, or the
+invisible multi-agent marker `<!-- ghark:agent -->` (on the last non-empty,
+non-quoted line) are never actionable, so agent replies do not wake the session
+in a loop.
 
-Actionable review events, merges, and closures without a merge wake the session
-through the [wake hook](#hooks), even where channels are disabled. While any of
-these events are unread, the server keeps a flag file,
-`<state directory>/<session ID>.pending`, naming the PRs and why Claude should
-wake. The hook wakes an idle session, and `pending_events` returns the events
-and removes the flag. A session with no activity that requires a wake takes one
-model turn a day, when the waiter re-arms.
+Configured wake triggers raise the session's wake flag file
+(`<state directory>/<session ID>.pending`) whenever matching events are unread,
+waking an idle Claude Code session even where channels are disabled. Configure
+session defaults with `GHARK_WAKE_ON` (either an explicit list, `none`, or
+`+`/`-` deltas such as `+approved,-conflict`):
 
-## Restarted sessions
+| Tier | Triggers | Default | Notes |
+|---|---|---|---|
+| **Core & autonomous action** | `review`, `merged`, `closed`, `ci_failure`, `conflict` | **ON** | `ci_failure` and `conflict` wake at most once per `head_oid` commit transition. |
+| **Workflow opt-in** | `approved`, `ci_success`, `behind`, `reopened`, `review_requested`, `ready_for_review`, `labeled`, `comment_edited` | **OFF** | Enable via `GHARK_WAKE_ON` or per-PR `subscribe(..., wake_on=...)`. |
 
-Subscriptions and unread events live in memory, and they end with the stdio
-server process. A resumed or restarted Claude Code session starts a new
-process. That process has no subscriptions.
+Comments from anyone other than a configured reviewer are never a default-on
+wake trigger and are treated as untrusted input.
 
-On startup the server rediscovers the PRs that the session most plausibly owns.
-Nothing is written to disk. In the background, it finds the git checkout of the
-project directory and reads the GitHub repositories named by its remotes. It
-then subscribes to every open PR by the token's owner in one of those
-repositories whose head branch is the checked-out branch. Other local branches
-are ignored: in a busy repository they name many PRs, some stale, and every
-session would wake on every review. A session in a worktree finds the main
-checkout's branch, since `CLAUDE_PROJECT_DIR` names the main checkout; the
-subscribe hook covers PRs it opens. Each PR gets the normal baseline, so
-old activity is not replayed. The wake hook re-arms at every session start,
-so nothing is asked of the model.
+## Persistence and restarted sessions
 
-The project directory is `CLAUDE_PROJECT_DIR`, then `PWD`, then the working
-directory. Claude Code sets `CLAUDE_PROJECT_DIR` for stdio servers. The
-working directory alone does not identify the project:
-`uv run --directory /path/to/checkout` moves it to the ghark checkout.
-Discovery is best effort. Failures are logged, and the server serves without
-the missing subscriptions. Set `GHARK_DISCOVER=0` to turn it off.
+`ghark` persists each session's committed watch checkpoints (cursors, seen
+comment IDs, reviewers, and per-PR wake settings) to
+`<state directory>/<session ID>.state.json` using commit-on-drain atomic
+writes: disk checkpoints advance on `subscribe`, `unsubscribe`, and
+`pending_events` drain—never during `poll()`.
 
-Two sessions in the same repository both discover the same PRs. Each session
-wakes on review of the other session's PRs. Set `GHARK_DISCOVER=0` for one of
-the sessions, or `unsubscribe` PRs that the session does not own.
+- When a session restarts or resumes in a new Claude Code process and its
+  `.state.json` exists, the server restores those watches, skips git discovery,
+  and polls immediately so review comments or CI failures that arrived while
+  offline wake the session right away.
+- When no saved state exists (and `GHARK_DISCOVER` is not `0`), startup
+  discovery resolves the active git checkout—including linked git worktrees
+  such as `.claude/worktrees/*` when `PWD` points into a worktree of the same
+  repository—matches remotes for the configured GitHub host, and subscribes to
+  the viewer's open PRs for the checked-out branch.
 
-Channel delivery is best effort. The pending queue holds up to 1,000 events; `pending_events` reports
-how many older events were dropped when that limit was reached.
+Set `GHARK_DISCOVER=0` to disable startup discovery. Two sessions in the same
+repository without saved state discover the same branch's PRs; use
+`unsubscribe` or `GHARK_DISCOVER=0` if you want to separate them.
+
+Channel delivery is best effort. The pending queue holds up to 1,000 events;
+`pending_events` reports how many older events were dropped when that limit was
+reached.
 
 ## Hooks
 
-Three Claude Code hooks do what the model could forget, with nothing to
-report the miss.
+Three Claude Code hooks keep the wake loop reliable without asking the model to
+remember them:
 
 - `ghark-hook-wake` (SessionStart and PostToolUse on `pending_events`, both
-  `asyncRewake`) wakes Claude for review requests, PR merges, and PR closures
-  without a merge. It starts with every session and again after every
-  `pending_events` call,
-  so the model only has to call `pending_events` when woken, as the wake
-  message says. A second waiter for the same session exits at once and
-  silently. Claude Code kills a hook at its `timeout` without telling Claude,
-  so the waiter wakes Claude a few minutes before it: about once a day, Claude
-  calls `pending_events`, which arms the next waiter. The waiter exits quietly
-  five minutes after the session's ghark server is gone.
-
+  `asyncRewake`) wakes Claude for any raised wake triggers (`review`,
+  `ci_failure`, `conflict`, `merged`, `closed`, and enabled opt-in triggers).
+  It starts with every session and again after every `pending_events` call. A
+  second waiter for the same session exits at once and silently. Before its
+  `timeout` expires (about once a day with the default `86400`s), it wakes
+  Claude to call `pending_events` and re-arm. It exits quietly five minutes
+  after the session's `ghark` server is gone.
 - `ghark-hook-signature` (PreToolUse) denies Bash commands that post an
-  unsigned PR comment or review. An unsigned reply from Claude counts as a
-  review request, so Claude could wake itself and reply to its own comment in
-  a loop. The denial tells Claude to append the signature line and retry.
+  unsigned PR comment or review, instructing the agent to append the Claude
+  Code signature or `<!-- ghark:agent -->` and retry.
 - `ghark-hook-subscribe` (PostToolUse) runs after a successful `gh pr create`
-  (or `gh pr new`). It tells Claude to call `subscribe` with the URL the
-  command printed.
+  (or `gh pr new`) and prompts the session to call `subscribe` with the new PR
+  URL.
 
-Add them to `~/.claude/settings.json` or to a project's `.claude/settings.json`:
+Run `uv run ghark setup` (or `uv run ghark setup --project`) to write these
+hooks automatically. Equivalent manual configuration in
+`~/.claude/settings.json` (using direct console-script paths):
 
 ```json
 {
@@ -165,7 +214,7 @@ Add them to `~/.claude/settings.json` or to a project's `.claude/settings.json`:
           {
             "type": "command",
             "if": "Bash(gh *)",
-            "command": "uv run --directory /path/to/checkout ghark-hook-signature",
+            "command": "/path/to/venv/bin/ghark-hook-signature",
             "timeout": 30
           }
         ]
@@ -176,7 +225,7 @@ Add them to `~/.claude/settings.json` or to a project's `.claude/settings.json`:
         "hooks": [
           {
             "type": "command",
-            "command": "uv run --quiet --directory /path/to/checkout ghark-hook-wake 86400",
+            "command": "/path/to/venv/bin/ghark-hook-wake 86400",
             "asyncRewake": true,
             "timeout": 86400
           }
@@ -189,7 +238,7 @@ Add them to `~/.claude/settings.json` or to a project's `.claude/settings.json`:
         "hooks": [
           {
             "type": "command",
-            "command": "uv run --quiet --directory /path/to/checkout ghark-hook-wake 86400",
+            "command": "/path/to/venv/bin/ghark-hook-wake 86400",
             "asyncRewake": true,
             "timeout": 86400
           }
@@ -201,7 +250,7 @@ Add them to `~/.claude/settings.json` or to a project's `.claude/settings.json`:
           {
             "type": "command",
             "if": "Bash(gh *)",
-            "command": "uv run --directory /path/to/checkout ghark-hook-subscribe",
+            "command": "/path/to/venv/bin/ghark-hook-subscribe",
             "timeout": 30
           }
         ]
@@ -214,7 +263,7 @@ Add them to `~/.claude/settings.json` or to a project's `.claude/settings.json`:
 The `if` filter starts the Bash hooks only for `gh` commands, including each
 command in a `&&` chain. The wake hook's argument must match its `timeout`.
 
-The signature hook checks these commands:
+The signature hook checks:
 
 - `gh pr comment`, `gh pr review`, and `gh issue comment` with `--body`/`-b`
   or `--body-file`/`-F`
@@ -222,14 +271,22 @@ The signature hook checks these commands:
   `…/replies` with `body` or `…[body]` fields, `-F body=@file`, or `--input`
 - `gh api graphql` comment and review mutations
 
-It reads body files relative to the session's working directory. It allows
-any body it cannot read with confidence: a shell variable, a command
-substitution, a pipe into `-F -`, a file the same command writes first, or a
-command the shell lexer cannot parse. A false block stalls work; a rare miss
-costs one extra wake-up.
+It reads body files relative to the session's working directory and fails open
+on dynamic inputs (shell variables, command substitutions, pipes into `-F -`,
+or files written earlier in the same command).
 
-The subscribe hook covers PRs created during a session, not PRs opened before
-it started.
+## Configuration
+
+| Environment variable | Default | Purpose |
+|---|---|---|
+| `GH_TOKEN` / `GITHUB_TOKEN` | `gh auth token` | GitHub API token (`GH_ENTERPRISE_TOKEN` is checked first when using a non-`github.com` host). |
+| `GHARK_HOST` / `GH_HOST` | `github.com` | GitHub or GitHub Enterprise Server hostname. |
+| `GHARK_REVIEWERS` | Token owner | Comma-separated GitHub logins whose comments/reviews are actionable. |
+| `GHARK_WAKE_ON` | `review,merged,closed,ci_failure,conflict` | Wake triggers (explicit list, `none`, or `+`/`-` deltas). |
+| `GHARK_POLL_SECONDS` | `30` | Base polling interval in seconds (minimum `5`). |
+| `GHARK_BATCH_SECONDS` | `5` | Coalescing window in seconds for bursty PR activity (`0` disables). |
+| `GHARK_DISCOVER` | `1` | Set to `0`, `false`, `no`, or `off` to disable startup discovery. |
+| `GHARK_LOG_FILE` | `$XDG_STATE_HOME/ghark/ghark.log` | Log file path (defaults to `~/.local/state/ghark/ghark.log`). |
 
 ## Development
 
@@ -240,24 +297,19 @@ uv run ghark
 Check formatting and lint with:
 
 ```sh
-uv run ruff format --check ghark
-uv run ruff check ghark
+uv run ruff format --check ghark tests
+uv run ruff check ghark tests
 ```
 
-Run the behavior and MCP stdio checks with:
+Run the offline unit and MCP stdio tests with:
 
 ```sh
-uv run python -m unittest discover -s tests -v
+uv run python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
-Set `GHARK_POLL_SECONDS` to change the polling interval. The default is 30
-seconds. Set `GHARK_BATCH_SECONDS` to change the event coalescing window. The
-default is 5 seconds. Set `GHARK_DISCOVER=0` to disable startup discovery.
-
-The server logs to stderr and to `~/.local/state/ghark/ghark.log` (or
-`$XDG_STATE_HOME/ghark/ghark.log`). Set `GHARK_LOG_FILE` to change the path.
-Each line carries the process ID. The log records why each process stopped:
+Each log line carries the process ID and records why each process stopped:
 the client closed the connection, a signal, or an uncaught exception. A log
 that ends without one of these means the process was killed with SIGKILL.
 
-See [DESIGN.md](DESIGN.md) for architecture and behavior details.
+See [DESIGN.md](DESIGN.md) for architecture and behavior details, and
+[ROADMAP.md](ROADMAP.md) for permanent design constraints (`C1`–`C9`).

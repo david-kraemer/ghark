@@ -2,10 +2,13 @@
 
 ## Goal
 
-Let a coding session address review on the pull requests it opens, without
-the reviewer prompting it. Keep setup local and small. The session reads events
-with `pending_events`. A Claude Code hook wakes it for review requests, PR
-merges, and PR closures without a merge. Channel messages are sent too, where
+Let a coding session address review, failing CI checks, and merge conflicts on
+the pull requests it opens, without the reviewer prompting it. Keep setup local
+and small. The session reads events with `pending_events` (and can trigger an
+immediate check or inspect poller health with `poll_now` and `status`). A
+Claude Code hook wakes it for review requests, CI failures, merge conflicts, PR
+merges, and PR closures without a merge (plus any opt-in triggers configured
+via `GHARK_WAKE_ON` or `subscribe`). Channel messages are sent too, where
 policy allows them.
 
 ## Process model
@@ -20,8 +23,12 @@ from the project's git checkout (including linked worktrees). See "Persistence
 and restart discovery" below.
 
 The server polls GitHub at a configurable interval. It uses the GitHub GraphQL
-and REST APIs with the token in `GH_TOKEN` or `GITHUB_TOKEN`. It does not accept
-webhooks or open a network listener.
+and REST APIs against `github.com` (or a configured GitHub Enterprise Server
+host via `GHARK_HOST` / `GH_HOST`) with a token from `GH_ENTERPRISE_TOKEN` (for
+enterprise hosts), `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`. It does not
+accept webhooks or open a network listener. The `ghark` CLI (built with `typer`)
+defaults to running the stdio MCP server (`ghark` / `ghark serve`) and also
+provides `ghark setup` and `ghark doctor`.
 
 ## State boundary
 
@@ -30,24 +37,31 @@ via declarative GraphQL builders (`gh/gql.py`) and Pydantic v2 wire schemas
 (`gh/schema.py`, using `AliasPath` and per-node fault isolation).
 `PullRequestSnapshot` computes inferred transitions directly as typed
 `ActivityDetail` payloads (`CommitDetail`, `ChecksDetail`, `MergeabilityDetail`,
-`LifecycleDetail`) with zero pre-formatted prose on creation. `WatchState`
-filters overlapping `ThreadCommentDetail` review comments, creates frozen
-`ActivityEvent` envelopes, and returns its next immutable value. Each
-`ActivityDetail` subtype owns its own bounding, actionability, summary text,
-and wire fields, while `ActivityEvent` and `ChannelMessage` format strictly at
-output boundaries.
+`LifecycleDetail`, alongside timeline details `CommentDetail`, `ReviewDetail`,
+`ReviewRequestedDetail`, `ReadyForReviewDetail`, `LabeledDetail`) with zero
+pre-formatted prose on creation. `WatchState` filters overlapping
+`ThreadCommentDetail` review comments (and opt-in `comment_edited` updates),
+evaluates `WakeTrigger` rules (including once-per-`head_oid` deduplication for
+`ci_failure` and `conflict`), creates frozen `ActivityEvent` envelopes, and
+returns its next immutable value. Each `ActivityDetail` subtype owns its own
+bounding, actionability, matching triggers, summary text, and wire fields,
+while `ActivityEvent` and `ChannelMessage` format strictly at output boundaries.
 
 `SessionState` owns the mutable subscription map, committed checkpoint map, and
 unread queue. Its verbs add or remove a watch (`subscribe(watch)` taking a
 `WatchState` directly from `GitHubClient.baseline(pr)`), record a poll, and
 drain pending events. `SessionService` (in `server.py`) is the single cohesive
-controller for MCP tool dispatch (validated with Pydantic input schemas),
+controller for MCP tool dispatch (`subscribe`, `unsubscribe`, `subscriptions`,
+`pending_events`, `status`, `poll_now`, validated with Pydantic input schemas),
 persistence, startup discovery, and wake-flag clearing. `ghark.store`
-atomically persists committed checkpoints to `<session ID>.state.json` on
-`subscribe`, `unsubscribe`, and drain—never on `poll()`—sharing
+atomically persists committed checkpoints (including per-PR `wake_on`,
+`reviewers`, and once-per-`head_oid` wake state) to `<session ID>.state.json`
+on `subscribe`, `unsubscribe`, and drain—never on `poll()`—sharing
 `wake.write_text_atomic()`. `PullRequestPoller` and `BackoffPolicy` (in
-`watcher.py`) coordinate API reads, backoff scheduling, and delivery without
-holding a second copy of session state. State transitions contain no `await`;
+`watcher.py`) coordinate API reads, backoff scheduling, observable status, and
+delivery without holding a second copy of session state. An `anyio.Lock`
+serializes `poll()` passes against explicit `poll_now()` calls without holding
+the lock across `batch_window` sleeps. State transitions contain no `await`;
 one event loop serializes their mutations. A poll result is discarded if its
 watch was removed while the API request was in flight.
 
@@ -66,7 +80,7 @@ is reported once. This is session correctness state, not a performance cache.
 invariants `C1`–`C9` in [ROADMAP.md](ROADMAP.md)):
 
 ```text
-Layer 4 (Composition / CLI):   __main__.py, server.py, cli.py (planned)
+Layer 4 (Composition / CLI):   __main__.py, server.py, cli.py
 Layer 3 (Coordination):        watcher.py
 Layer 2 (Adapters & Config):   gh/{client,schema,gql}.py, git.py,
                                channel.py, discovery.py, store.py, config.py
@@ -129,14 +143,29 @@ Core engineering principles governing all modules:
 
 ## Activity
 
-The default event set is commits, submitted reviews, issue comments, review
-thread comments, check rollup state changes, mergeability changes, and PR
-close, merge, or reopen transitions. Each new review comment is one event.
-Channel delivery combines events for the same PR into one message. Individual
-check runs are summarized by the latest commit's rollup; when the rollup enters
-`FAILURE` or `ERROR` (or fails on a new head commit), failing check runs and
-status contexts are fetched on demand and attached to the check event. Labels
-and review requests are excluded from the first version.
+The tracked event set covers commits, submitted reviews, issue comments, review
+thread comments (and edited comments when `comment_edited` is enabled), check
+rollup state changes, mergeability changes, PR close, merge, or reopen
+transitions, review requests, ready-for-review transitions, and label additions.
+Each new review comment is one event. Channel delivery combines events for the
+same PR into one message. Individual check runs are summarized by the latest
+commit's rollup; when the rollup enters `FAILURE` or `ERROR` (or fails on a new
+head commit), failing check runs and status contexts are fetched on demand and
+attached to the check event.
+
+Wake triggers are modeled by `WakeTrigger(StrEnum)` and configured via
+`GHARK_WAKE_ON` (explicit lists, `'none'`, or `+`/`-` deltas against defaults)
+and optional per-PR `wake_on` overrides on `subscribe`:
+
+- **Default triggers (ON)**: `review`, `merged`, `closed`, `ci_failure`, and
+  `conflict`. `ci_failure` and `conflict` wake at most once per `head_oid`
+  transition (`woken_ci_failure_oid` / `woken_conflict_oid` on `WatchState`), so
+  subsequent polls or additional failing jobs on the same broken commit never
+  re-wake the session. Server instructions tell the model to stop and report to
+  the user if CI looks unrelated, flaky, or fails repeatedly.
+- **Workflow opt-in triggers (OFF by default)**: `approved`, `ci_success`,
+  `behind`, `reopened`, `review_requested`, `ready_for_review`, `labeled`, and
+  `comment_edited`.
 
 The initial subscription establishes a baseline. New timeline entries advance
 the per-PR cursor. State changes compare the current PR state and check rollup
@@ -149,18 +178,22 @@ transitions and stale failures never smear onto a new commit. A merged or
 closed PR is reported and removed from the active subscription set.
 
 The server has no GitHub write tools; the session writes through `gh`. It
-reports activity by every author. Reviews and comments by a reviewer, other
-than a bare approval or a dismissed review, are marked actionable. The reviewers default to the
-token's owner. The session posts with that token, so its own comments carry
-the reviewer's login; the Claude Code signature it appends marks them, and
-signed comments are never actionable. Both the server and the signature hook
-share the same check for the signature on the last non-empty, non-quoted line,
-so quoting an earlier signed comment does not mask an unsigned reply. Without
-that rule each reply would wake the session again. A pending review is the
-viewer's unsubmitted draft and is not reported. The timeline cursor may pass it:
-GitHub orders a review by its submission time, so the submitted review appears
-after the cursor. Its inline comments are hidden from the REST comment list
-until submission, which sets their `updated_at` to the submission time.
+reports activity by every author. Reviews and comments by a configured reviewer
+(session `GHARK_REVIEWERS` or per-PR `subscribe(..., reviewers=...)`, defaulting
+to the token's owner), other than a bare approval or a dismissed review, are
+marked actionable. The session posts with that token, so its own comments carry
+the reviewer's login; either the Claude Code signature
+(`🤖 Generated with [Claude Code](https://claude.com/claude-code)`) or the
+invisible multi-agent marker (`<!-- ghark:agent -->`) marks agent-authored
+comments, and signed comments are never actionable. Both the server and the
+signature hook share the same check (`has_agent_signature` /
+`contains_agent_signature` in `models.py`) on the last non-empty, non-quoted
+line, so quoting an earlier signed comment does not mask an unsigned reply.
+Without that rule each reply would wake the session again. A pending review is
+the viewer's unsubmitted draft and is not reported. The timeline cursor may pass
+it: GitHub orders a review by its submission time, so the submitted review
+appears after the cursor. Its inline comments are hidden from the REST comment
+list until submission, which sets their `updated_at` to the submission time.
 
 ## Delivery
 
@@ -195,12 +228,14 @@ wake protocol:
   process is not matched. Legacy line-per-PID `.alive` files remain readable
   during upgrades.
 - `<session ID>.pending` is the flag. It stores versioned JSON (`version`,
-  `lease_pid`, and `triggers` mapping `"review"`, `"merged"`, and `"closed"`
-  to PR lists). After every poll the poller raises it if the queue holds any of
-  those events, so a failed write is retried. This follows the batch window, so
-  a drain during it leaves nothing to flag. `pending_events` lowers it in the
-  same event-loop step that drains the queue. The write is atomic via a staging
-  file and `os.replace()`.
+  `lease_pid`, and `triggers` mapping active `WakeTrigger` names—such as
+  `"review"`, `"ci_failure"`, `"conflict"`, `"merged"`, `"closed"`, or any
+  enabled opt-in trigger—to PR lists). After every poll (including `poll_now`)
+  the poller raises it if the queue holds any wake-triggered events, so a
+  failed write is retried. This follows the batch window, so a drain during it
+  leaves nothing to flag. `pending_events` lowers it in the same event-loop
+  step that drains the queue. The write is atomic via a staging file and
+  `os.replace()`.
 - `<session ID>.waiter` admits one waiter per session through its `flock`.
 
 The server and the hook agree on the session ID without coordinating: Claude
@@ -258,6 +293,15 @@ against the timeout. Claude's `pending_events` call then arms its successor.
 With the documented timeout of a day, an idle session takes one model turn a
 day. If the model ignores a wake, no waiter runs until the next session start.
 
+`ghark setup` idempotently writes and updates the four Claude Code hook entries
+in `~/.claude/settings.json` (or `--project` / `--settings`) using direct
+console-script paths rather than `uv run` to eliminate per-call `uv` latency
+and venv lock contention, preserving all unrelated settings and hooks via
+atomic replace. `ghark doctor` inspects the configured GitHub host, token
+source, optional live GitHub API connectivity (`--offline` to skip), `gh` CLI
+availability, Claude Code hook wiring, and state-directory permissions and
+active server leases.
+
 Lease and waiter files are never deleted while in use, because unlinking a
 lock file races with processes opening it. At startup the server deletes state
 files older than 30 days that no one has locked, including persisted
@@ -310,7 +354,8 @@ it.
    `ghark` checkout under `uv run --directory`) hijack discovery.
 2. It runs `git remote -v` and `git branch --show-current` in that
    directory, with stdin closed, because stdin carries the MCP transport. It
-   keeps the remotes on `github.com`.
+   keeps the remotes matching the configured GitHub host (`github.com` by
+   default, or `GHARK_HOST` / `GH_HOST`).
 3. It makes one paginated GraphQL query for the viewer's open PRs. It keeps the
    PRs whose repository matches a remote, ignoring case, and whose head branch
    is the checked-out branch. Matching every local branch would subscribe a
@@ -346,7 +391,9 @@ empty list while discovery is still running.
   ID, and its comments are reported when it is submitted, although they were
   created earlier.
   Overlap and edits to reported comments are filtered by the seen IDs, which
-  last for the life of the watch. Edits are not reported.
+  last for the life of the watch. Comment edits are filtered out by default and
+  reported only when `comment_edited` is enabled via `GHARK_WAKE_ON` or per-PR
+  `wake_on` (deduplicated per `(comment_id, updated_at)`).
 - Idle polls batch first-page GraphQL queries in chunks and skip REST comment
   calls while `updatedAt` is unchanged (or receive zero-quota `304 Not Modified`
   via `ETag`). Active PRs with heavy comment traffic still paginate REST
@@ -370,7 +417,10 @@ empty list while discovery is still running.
 
 ## Security
 
-The token stays in the process environment and is sent only to GitHub over
-HTTPS. Tool arguments are validated before API calls. PR URLs must use
-`github.com`; enterprise hosts are not accepted in the first version. Logs do
-not include the token or response headers.
+The token stays in the process environment (`repr=False`) and is sent only to
+the configured GitHub host over HTTPS. Tool arguments are validated before API
+calls. PR URLs and discovered git remotes must match the configured GitHub host
+(`GHARK_HOST` / `GH_HOST`, defaulting to `github.com`), and hostnames are
+validated to reject schemes, paths, IP literals, and loopback/local addresses
+before constructing API URLs. Logs, `ghark doctor` output, and error messages
+never include the token or response headers.

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import logging
 import math
 import pathlib
 import random
+import time
 from collections.abc import Sequence
-from typing import Protocol
+from typing import Any, Protocol
 
 import anyio
 
@@ -23,7 +25,7 @@ from .models import (
 from .session import SessionState
 from .wake import raise_flag
 
-__all__ = ["BackoffPolicy", "PullRequestPoller"]
+__all__ = ["BackoffPolicy", "PollSummary", "PullRequestPoller"]
 
 logger = logging.getLogger("ghark")
 
@@ -34,6 +36,26 @@ class _PollClient(Protocol):
     async def observations(
         self, watches: Sequence[WatchState]
     ) -> dict[PullRequestRef, PollResult | Exception]: ...
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PollSummary:
+    """Outcome summary returned by an explicit ``poll_now()`` pass."""
+
+    polled_prs: int
+    new_events: int
+    pending_events: int
+    next_delay_seconds: float
+    rate_limited: bool
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "polled_prs": self.polled_prs,
+            "new_events": self.new_events,
+            "pending_events": self.pending_events,
+            "next_delay_seconds": self.next_delay_seconds,
+            "rate_limited": self.rate_limited,
+        }
 
 
 @dataclasses.dataclass(slots=True)
@@ -50,6 +72,20 @@ class PullRequestPoller:
     max_backoff: float = 300.0
     state_dir: pathlib.Path | None = None
     backoff: BackoffPolicy = dataclasses.field(init=False, repr=False)
+    last_polled_at: datetime.datetime | None = dataclasses.field(
+        default=None, init=False
+    )
+    _poll_lock: anyio.Lock = dataclasses.field(
+        default_factory=anyio.Lock, init=False, repr=False
+    )
+    _send_lock: anyio.Lock = dataclasses.field(
+        default_factory=anyio.Lock, init=False, repr=False
+    )
+    _undelivered: list[ActivityEvent] = dataclasses.field(
+        default_factory=list, init=False, repr=False
+    )
+    _poll_generation: int = dataclasses.field(default=0, init=False, repr=False)
+    _backoff_until: float = dataclasses.field(default=0.0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.backoff = BackoffPolicy(self.interval, self.max_backoff)
@@ -57,7 +93,7 @@ class PullRequestPoller:
     async def run(self) -> None:
         delay = 0.0 if self.state.subscriptions() else self.interval
         while True:
-            await anyio.sleep(delay)
+            await self._wait_for_next_poll(delay)
             delay = await self.poll()
 
     async def poll(self) -> float:
@@ -65,16 +101,94 @@ class PullRequestPoller:
 
         Nothing here may raise: an exception ends the server process.
         """
-        outcome = await self._poll_once()
-        if self._should_coalesce(outcome):
+        async with self._poll_lock:
+            outcome = await self._poll_once()
+            generation = self._record_pass(outcome)
+            coalesce = self._should_coalesce(outcome)
+            if not coalesce:
+                delay = self._finish_outcome(outcome)
+        if coalesce:
             await anyio.sleep(self.batch_window)
-            outcome = await self._poll_followup(outcome)
+            delay = await self._finish_coalesced_poll(outcome, generation)
+        await self._flush_channel()
+        return delay
+
+    async def poll_now(self) -> PollSummary:
+        """Immediately run a single non-coalesced poll pass across all watches."""
+        async with self._poll_lock:
+            targets = self.state.subscriptions()
+            outcome = await self._poll_once(targets)
+            self._record_pass(outcome)
+            delay = self._finish_outcome(outcome)
+            pending = self.state.pending_count()
+        await self._flush_channel()
+        return PollSummary(
+            polled_prs=len(targets),
+            new_events=len(outcome.events),
+            pending_events=pending,
+            next_delay_seconds=delay,
+            rate_limited=outcome.had_rate_limit,
+        )
+
+    def status_dict(self) -> dict[str, Any]:
+        return {
+            "interval_seconds": self.interval,
+            "batch_window_seconds": self.batch_window,
+            "last_polled_at": (
+                self.last_polled_at.isoformat()
+                if self.last_polled_at is not None
+                else None
+            ),
+            "backoff": self.backoff.status_dict(),
+        }
+
+    async def _wait_for_next_poll(self, delay: float) -> None:
+        generation = self._poll_generation
+        await anyio.sleep(delay)
+        while self._poll_generation != generation:
+            generation = self._poll_generation
+            remaining = self._backoff_until - time.monotonic()
+            if remaining <= 0:
+                break
+            await anyio.sleep(remaining)
+
+    async def _finish_coalesced_poll(
+        self, first: _PollOutcome, generation: int
+    ) -> float:
+        async with self._poll_lock:
+            if self._poll_generation != generation:
+                self._flag_pending_activity()
+                return max(0.0, self._backoff_until - time.monotonic())
+            more = await self._poll_followup_pass(first)
+            if more is not None:
+                self._record_pass(more)
+                first = first.with_followup(more)
+            return self._finish_outcome(first)
+
+    def _record_pass(self, outcome: _PollOutcome) -> int:
+        self._poll_generation += 1
+        self.last_polled_at = _utc_now()
+        self._undelivered.extend(outcome.events)
+        return self._poll_generation
+
+    def _finish_outcome(self, outcome: _PollOutcome) -> float:
         self._flag_pending_activity()
-        deliverable = self.state.unread(outcome.events)
-        if deliverable:
-            await self.channel.send(deliverable)
         scope = f" for session {self.claude_session}" if self.claude_session else ""
-        return self.backoff.next_delay(outcome, scope=scope)
+        delay = self.backoff.next_delay(outcome, scope=scope)
+        self._backoff_until = time.monotonic() + delay
+        return delay
+
+    async def _flush_channel(self) -> None:
+        async with self._send_lock:
+            while deliverable := self._drain_undelivered():
+                await self.channel.send(deliverable)
+
+    def _drain_undelivered(self) -> tuple[ActivityEvent, ...]:
+        if not self._undelivered:
+            return ()
+        queued = tuple(self._undelivered)
+        self._undelivered.clear()
+        return self.state.unread(queued)
 
     def _should_coalesce(self, outcome: _PollOutcome) -> bool:
         return (
@@ -84,16 +198,15 @@ class PullRequestPoller:
             and outcome.retry_after is None
         )
 
-    async def _poll_followup(self, first: _PollOutcome) -> _PollOutcome:
+    async def _poll_followup_pass(self, first: _PollOutcome) -> _PollOutcome | None:
         followup = tuple(
             watch
             for pr in first.active_prs
             if (watch := self.state.watch(pr)) is not None
         )
         if not followup:
-            return first
-        more = await self._poll_once(followup)
-        return first.with_followup(more)
+            return None
+        return await self._poll_once(followup)
 
     async def _poll_once(
         self, watches: Sequence[WatchState] | None = None
@@ -179,16 +292,37 @@ class BackoffPolicy:
     interval: float
     max_backoff: float = 300.0
     consecutive_failures: int = 0
+    last_delay: float | None = None
+    last_rate_limited: bool = False
+    last_retry_after: float | None = None
 
     def next_delay(self, outcome: _PollOutcome, *, scope: str = "") -> float:
-        if outcome.retry_after is not None and math.isfinite(outcome.retry_after):
-            return self._retry_after_delay(
-                outcome.retry_after, outcome.had_rate_limit, scope
-            )
-        if outcome.needs_exponential_backoff:
-            return self._transient_delay(outcome, scope)
-        self.consecutive_failures = 0
-        return self.interval
+        retry_after = (
+            outcome.retry_after
+            if outcome.retry_after is not None and math.isfinite(outcome.retry_after)
+            else None
+        )
+        if retry_after is not None:
+            delay = self._retry_after_delay(retry_after, outcome.had_rate_limit, scope)
+        elif outcome.needs_exponential_backoff:
+            delay = self._transient_delay(outcome, scope)
+        else:
+            self.consecutive_failures = 0
+            delay = self.interval
+        self.last_delay = delay
+        self.last_rate_limited = outcome.had_rate_limit
+        self.last_retry_after = retry_after
+        return delay
+
+    def status_dict(self) -> dict[str, Any]:
+        return {
+            "interval_seconds": self.interval,
+            "max_backoff_seconds": self.max_backoff,
+            "consecutive_failures": self.consecutive_failures,
+            "last_delay_seconds": self.last_delay,
+            "last_rate_limited": self.last_rate_limited,
+            "last_retry_after_seconds": self.last_retry_after,
+        }
 
     def _retry_after_delay(
         self, retry_after: float, had_rate_limit: bool, scope: str
@@ -291,6 +425,10 @@ def _log_error_once(
         str(watch.pr) for watch in targets if results.get(watch.pr) is error
     )
     logger.error("Poll failed for %s: %s", affected, error, exc_info=error)
+
+
+def _utc_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.UTC)
 
 
 def _max_retry_after(first: float | None, second: float | None) -> float | None:

@@ -16,11 +16,17 @@ __all__ = [
     "git_common_dir",
     "git_remote_urls",
     "github_token",
+    "resolve_github_token",
 ]
 
 
 def github_token(*, host: str = DEFAULT_GITHUB_HOST) -> str:
     """Read the GitHub token from standard environment variables or ``gh``."""
+    return resolve_github_token(host=host)[0]
+
+
+def resolve_github_token(*, host: str = DEFAULT_GITHUB_HOST) -> tuple[str, str]:
+    """Return ``(token, source)`` from standard environment variables or ``gh``."""
     normalized = validate_github_host(host)
     env_vars = (
         ("GH_TOKEN", "GITHUB_TOKEN")
@@ -29,9 +35,9 @@ def github_token(*, host: str = DEFAULT_GITHUB_HOST) -> str:
     )
     for var in env_vars:
         if token := os.environ.get(var, "").strip():
-            return token
+            return token, var
     if token := gh_auth_token(host=normalized):
-        return token
+        return token, "gh auth token"
     if normalized == DEFAULT_GITHUB_HOST:
         raise RuntimeError(
             "Set GH_TOKEN or GITHUB_TOKEN, or log in with gh auth login."

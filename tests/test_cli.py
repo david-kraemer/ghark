@@ -1,0 +1,752 @@
+"""Offline tests for the ghark Typer CLI (serve, setup, doctor)."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from typer.testing import CliRunner
+
+import ghark.cli
+import ghark.wake
+
+
+class CliDispatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.runner = CliRunner()
+
+    def test_default_invocation_calls_server_main(self) -> None:
+        with mock.patch("ghark.server.main") as server_main:
+            result = self.runner.invoke(ghark.cli.app, [])
+        self.assertEqual(result.exit_code, 0, result.output)
+        server_main.assert_called_once_with()
+
+    def test_serve_subcommand_calls_server_main(self) -> None:
+        with mock.patch("ghark.server.main") as server_main:
+            result = self.runner.invoke(ghark.cli.app, ["serve"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        server_main.assert_called_once_with()
+
+    def test_help_does_not_start_server(self) -> None:
+        with mock.patch("ghark.server.main") as server_main:
+            result = self.runner.invoke(ghark.cli.app, ["--help"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("setup", result.output)
+        self.assertIn("doctor", result.output)
+        self.assertIn("serve", result.output)
+        server_main.assert_not_called()
+
+    def test_cli_import_does_not_eagerly_load_http_or_mcp_stack(self) -> None:
+        script = (
+            "import sys, ghark.cli; "
+            "forbidden = {'httpx', 'pydantic', 'graphql_query', 'mcp', "
+            "'ghark.server', 'ghark.gh', 'ghark.gh.client'}; "
+            "loaded = sorted(forbidden.intersection(sys.modules)); "
+            "assert not loaded, loaded"
+        )
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
+
+
+class SetupCommandTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+        self.runner = CliRunner()
+
+    def test_install_hooks_fresh_and_idempotent(self) -> None:
+        settings_path = self.root / ".claude" / "settings.json"
+        bin_dir = self.root / "bin"
+
+        first = ghark.cli.install_hooks(settings_path, bin_dir=bin_dir)
+        first_text = settings_path.read_text(encoding="utf-8")
+        second = ghark.cli.install_hooks(settings_path, bin_dir=bin_dir)
+        second_text = settings_path.read_text(encoding="utf-8")
+
+        self.assertEqual(first, second)
+        self.assertEqual(first_text, second_text)
+        hooks = first["hooks"]
+        self.assertEqual(
+            hooks["PreToolUse"],
+            [
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "if": "Bash(gh *)",
+                            "command": str(bin_dir / "ghark-hook-signature"),
+                            "timeout": 30,
+                        }
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(
+            hooks["SessionStart"],
+            [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"{bin_dir / 'ghark-hook-wake'} 86400",
+                            "asyncRewake": True,
+                            "timeout": 86400,
+                        }
+                    ]
+                }
+            ],
+        )
+        self.assertEqual(
+            hooks["PostToolUse"],
+            [
+                {
+                    "matcher": "mcp__ghark__pending_events",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"{bin_dir / 'ghark-hook-wake'} 86400",
+                            "asyncRewake": True,
+                            "timeout": 86400,
+                        }
+                    ],
+                },
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "if": "Bash(gh *)",
+                            "command": str(bin_dir / "ghark-hook-subscribe"),
+                            "timeout": 30,
+                        }
+                    ],
+                },
+            ],
+        )
+
+    def test_install_hooks_upgrades_legacy_uv_and_preserves_unrelated_entries(
+        self,
+    ) -> None:
+        settings_path = self.root / "settings.json"
+        existing = {
+            "theme": "dark",
+            "permissions": {"allow": ["Bash(git status)"]},
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "Bash",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "if": "Bash(gh *)",
+                                "command": (
+                                    "uv run --directory /old ghark-hook-signature"
+                                ),
+                                "timeout": 30,
+                            },
+                            {
+                                "type": "command",
+                                "command": "/usr/local/bin/custom-bash-guard",
+                                "timeout": 10,
+                            },
+                        ],
+                    }
+                ],
+                "SessionStart": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": (
+                                    "uv run --quiet --directory /old "
+                                    "ghark-hook-wake 86400"
+                                ),
+                                "asyncRewake": True,
+                                "timeout": 86400,
+                            }
+                        ]
+                    }
+                ],
+                "PostToolUse": [
+                    {
+                        "matcher": "mcp__ghark__pending_events",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": (
+                                    "uv run --quiet --directory /old "
+                                    "ghark-hook-wake 86400"
+                                ),
+                                "asyncRewake": True,
+                                "timeout": 86400,
+                            }
+                        ],
+                    },
+                    {
+                        "matcher": "Bash",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "if": "Bash(gh *)",
+                                "command": (
+                                    "uv run --directory /old ghark-hook-subscribe"
+                                ),
+                                "timeout": 30,
+                            }
+                        ],
+                    },
+                    {
+                        "matcher": "Edit",
+                        "hooks": [
+                            {"type": "command", "command": "ruff check", "timeout": 15}
+                        ],
+                    },
+                ],
+                "Stop": [
+                    {"hooks": [{"type": "command", "command": "notify-done"}]},
+                ],
+            },
+        }
+        settings_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+        updated = ghark.cli.install_hooks(
+            settings_path, bin_dir=self.root / "venv/bin", timeout=3600
+        )
+
+        self.assertEqual(updated["theme"], "dark")
+        self.assertEqual(updated["permissions"], {"allow": ["Bash(git status)"]})
+        self.assertEqual(updated["hooks"]["Stop"], existing["hooks"]["Stop"])
+        # Custom Bash hook preserved; legacy uv ghark hook replaced.
+        pre = updated["hooks"]["PreToolUse"]
+        self.assertEqual(len(pre), 2)
+        self.assertEqual(
+            pre[0]["hooks"][0]["command"], "/usr/local/bin/custom-bash-guard"
+        )
+        self.assertNotIn("uv run", pre[1]["hooks"][0]["command"])
+        # Custom Edit hook preserved; both legacy PostToolUse ghark hooks replaced.
+        post = updated["hooks"]["PostToolUse"]
+        self.assertEqual(len(post), 3)
+        self.assertEqual(post[0]["matcher"], "Edit")
+        self.assertTrue(post[1]["hooks"][0]["command"].endswith("ghark-hook-wake 3600"))
+        self.assertEqual(post[1]["hooks"][0]["timeout"], 3600)
+        # SessionStart legacy uv hook replaced, not duplicated.
+        self.assertEqual(len(updated["hooks"]["SessionStart"]), 1)
+        self.assertNotIn(
+            "uv run", updated["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        )
+
+    def test_install_hooks_quotes_paths_with_spaces(self) -> None:
+        settings_path = self.root / "settings.json"
+        spaced_bin = self.root / "my project dir" / "bin"
+
+        updated = ghark.cli.install_hooks(settings_path, bin_dir=spaced_bin)
+        sig_cmd = updated["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        wake_cmd = updated["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+
+        self.assertEqual(
+            shlex.split(sig_cmd), [str(spaced_bin / "ghark-hook-signature")]
+        )
+        self.assertEqual(
+            shlex.split(wake_cmd),
+            [str(spaced_bin / "ghark-hook-wake"), "86400"],
+        )
+
+    def test_install_hooks_dry_run_does_not_write(self) -> None:
+        settings_path = self.root / "settings.json"
+        result = self.runner.invoke(
+            ghark.cli.app,
+            ["setup", "--settings", str(settings_path), "--dry-run"],
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("Dry run", result.output)
+        self.assertIn("ghark-hook-signature", result.output)
+        self.assertFalse(settings_path.exists())
+
+    def test_setup_project_flag_targets_cwd_claude_settings(self) -> None:
+        old_cwd = pathlib.Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, old_cwd)
+
+        result = self.runner.invoke(ghark.cli.app, ["setup", "--project"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        target = self.root / ".claude" / "settings.json"
+        self.assertTrue(target.exists())
+        data = json.loads(target.read_text(encoding="utf-8"))
+        self.assertIn("PreToolUse", data["hooks"])
+
+    def test_setup_rejects_corrupt_json_without_overwriting(self) -> None:
+        settings_path = self.root / "settings.json"
+        corrupt = "{not valid json"
+        settings_path.write_text(corrupt, encoding="utf-8")
+
+        result = self.runner.invoke(
+            ghark.cli.app, ["setup", "--settings", str(settings_path)]
+        )
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(settings_path.read_text(encoding="utf-8"), corrupt)
+
+    def test_setup_rejects_non_object_root_and_conflicting_flags(self) -> None:
+        settings_path = self.root / "settings.json"
+        settings_path.write_text("[]", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            ghark.cli.install_hooks(settings_path)
+        self.assertEqual(settings_path.read_text(encoding="utf-8"), "[]")
+
+        conflict = self.runner.invoke(
+            ghark.cli.app,
+            ["setup", "--project", "--settings", str(settings_path)],
+        )
+        self.assertEqual(conflict.exit_code, 2)
+
+    def test_setup_handles_empty_whitespace_settings_and_rejects_malformed_hooks(
+        self,
+    ) -> None:
+        settings_path = self.root / "empty.json"
+        settings_path.write_text("   \n\t ", encoding="utf-8")
+        updated = ghark.cli.install_hooks(settings_path, bin_dir=self.root / "bin")
+        self.assertIn("PreToolUse", updated["hooks"])
+
+        for bad_payload in ({"hooks": []}, {"hooks": {"PreToolUse": "bad"}}):
+            raw = json.dumps(bad_payload)
+            bad_path = self.root / "bad.json"
+            bad_path.write_text(raw, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                ghark.cli.install_hooks(bad_path, bin_dir=self.root / "bin")
+            self.assertEqual(bad_path.read_text(encoding="utf-8"), raw)
+
+    def test_setup_rejects_invalid_timeout(self) -> None:
+        settings_path = self.root / "settings.json"
+        for bad in (0, -5, True):
+            with self.assertRaises(ValueError):
+                ghark.cli.install_hooks(settings_path, timeout=bad)  # type: ignore[arg-type]
+        result = self.runner.invoke(
+            ghark.cli.app,
+            ["setup", "--settings", str(settings_path), "--timeout", "0"],
+        )
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertFalse(settings_path.exists())
+
+    def test_hook_executable_prefers_executable_sibling_over_path(self) -> None:
+        venv_bin = self.root / "venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        fake_python = venv_bin / "python"
+        fake_python.write_text("", encoding="utf-8")
+        sibling = venv_bin / "ghark-hook-signature"
+        sibling.write_text("#!/bin/sh\n", encoding="utf-8")
+        sibling.chmod(0o755)
+
+        with (
+            mock.patch.object(sys, "executable", str(fake_python)),
+            mock.patch(
+                "shutil.which", return_value="/usr/local/bin/ghark-hook-signature"
+            ),
+        ):
+            resolved = ghark.cli._hook_executable("ghark-hook-signature", None)
+        self.assertEqual(resolved, str(sibling))
+
+        # Non-executable sibling falls back to PATH.
+        sibling.chmod(0o644)
+        with (
+            mock.patch.object(sys, "executable", str(fake_python)),
+            mock.patch(
+                "shutil.which", return_value="/usr/local/bin/ghark-hook-signature"
+            ),
+        ):
+            fallback = ghark.cli._hook_executable("ghark-hook-signature", None)
+        self.assertEqual(fallback, "/usr/local/bin/ghark-hook-signature")
+
+
+class DoctorCommandTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+        self.settings_path = self.root / "settings.json"
+        self.state_dir = self.root / "state"
+        self.runner = CliRunner()
+
+    def test_doctor_all_ok_with_live_probe_and_active_lease(self) -> None:
+        ghark.cli.install_hooks(self.settings_path, bin_dir=self.root / "bin")
+        self.state_dir.mkdir()
+        env = {"GH_TOKEN": "ghp_super_secret_value_123"}
+
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch("shutil.which", return_value="/usr/local/bin/gh"),
+            ghark.wake.server_lease(
+                "s-active", (101,), pid=202, state_dir=self.state_dir
+            ),
+        ):
+            checks = ghark.cli.run_doctor(
+                settings_path=self.settings_path,
+                state_dir=self.state_dir,
+                api_probe=lambda token, host: "octocat",
+            )
+
+        by_name = {check.name: check for check in checks}
+        self.assertEqual([c.status for c in checks], ["ok"] * 6)
+        self.assertIn("GH_TOKEN", by_name["github_token"].detail)
+        self.assertNotIn("ghp_super_secret_value_123", by_name["github_token"].detail)
+        self.assertIn("@octocat", by_name["github_api"].detail)
+        self.assertIn("1 active lease: s-active (pid 202)", by_name["state_dir"].detail)
+
+    def test_doctor_cli_offline_exits_zero_and_never_leaks_token(self) -> None:
+        ghark.cli.install_hooks(self.settings_path, bin_dir=self.root / "bin")
+        secret = "ghp_never_print_this_token"
+        env = {
+            "GH_TOKEN": secret,
+            "XDG_STATE_HOME": str(self.root / "xdg"),
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+        ):
+            result = self.runner.invoke(
+                ghark.cli.app,
+                ["doctor", "--settings", str(self.settings_path), "--offline"],
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("[OK]", result.output)
+        self.assertIn("Skipped (--offline)", result.output)
+        self.assertNotIn(secret, result.output)
+
+    def test_doctor_redacts_token_even_on_api_probe_exception(self) -> None:
+        ghark.cli.install_hooks(self.settings_path, bin_dir=self.root / "bin")
+        secret = "ghp_secret_in_exc_999"
+
+        def failing_probe(token: str, host: str) -> str:
+            raise RuntimeError(f"Unauthorized with Bearer {token}")
+
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+        ):
+            checks = ghark.cli.run_doctor(
+                settings_path=self.settings_path,
+                state_dir=self.state_dir,
+                api_probe=failing_probe,
+            )
+
+        api_check = next(c for c in checks if c.name == "github_api")
+        self.assertEqual(api_check.status, "fail")
+        self.assertNotIn(secret, api_check.detail)
+        self.assertIn("<redacted>", api_check.detail)
+
+    def test_doctor_reports_failures_for_missing_token_invalid_host_and_corrupt_hooks(
+        self,
+    ) -> None:
+        self.settings_path.write_text("{corrupt", encoding="utf-8")
+        with (
+            mock.patch.dict(os.environ, {"GHARK_HOST": "127.0.0.1"}, clear=True),
+            mock.patch("ghark.git.gh_auth_token", return_value=""),
+            mock.patch("shutil.which", return_value=None),
+        ):
+            checks = ghark.cli.run_doctor(
+                settings_path=self.settings_path,
+                state_dir=self.state_dir,
+            )
+        by_name = {c.name: c for c in checks}
+        self.assertEqual(by_name["github_host"].status, "fail")
+        self.assertEqual(by_name["github_token"].status, "fail")
+        self.assertEqual(by_name["github_api"].status, "warn")
+        self.assertEqual(by_name["gh_cli"].status, "warn")
+        self.assertEqual(by_name["hooks"].status, "fail")
+
+    def test_doctor_warns_on_missing_and_legacy_uv_hooks_and_exits_one_on_fail(
+        self,
+    ) -> None:
+        legacy = {
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "Bash",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": (
+                                    "uv run --directory /repo ghark-hook-signature"
+                                ),
+                            }
+                        ],
+                    }
+                ],
+                "SessionStart": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": (
+                                    "uv run --directory /repo ghark-hook-wake 86400"
+                                ),
+                            }
+                        ]
+                    }
+                ],
+                "PostToolUse": [
+                    {
+                        "matcher": "mcp__ghark__pending_events",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": (
+                                    "uv run --directory /repo ghark-hook-wake 86400"
+                                ),
+                            }
+                        ],
+                    },
+                    {
+                        "matcher": "Bash",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": (
+                                    "uv run --directory /repo ghark-hook-subscribe"
+                                ),
+                            }
+                        ],
+                    },
+                ],
+            }
+        }
+        self.settings_path.write_text(json.dumps(legacy), encoding="utf-8")
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "tok"}, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+        ):
+            checks = ghark.cli.run_doctor(
+                settings_path=self.settings_path,
+                offline=True,
+                state_dir=self.state_dir,
+            )
+        hooks_check = next(c for c in checks if c.name == "hooks")
+        self.assertEqual(hooks_check.status, "warn")
+        self.assertIn("uv run", hooks_check.detail)
+
+        # Missing settings file produces warn (not fail), while missing token exits 1.
+        missing_settings = self.root / "missing.json"
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"XDG_STATE_HOME": str(self.root / "xdg")},
+                clear=True,
+            ),
+            mock.patch("ghark.git.gh_auth_token", return_value=""),
+            mock.patch("shutil.which", return_value=None),
+        ):
+            result = self.runner.invoke(
+                ghark.cli.app,
+                ["doctor", "--settings", str(missing_settings), "--offline"],
+            )
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("[FAIL] github_token:", result.output)
+        self.assertIn("[WARN] hooks:", result.output)
+
+    def test_doctor_fails_when_state_dir_is_a_regular_file(self) -> None:
+        ghark.cli.install_hooks(self.settings_path, bin_dir=self.root / "bin")
+        file_as_dir = self.root / "not-a-dir"
+        file_as_dir.write_text("oops", encoding="utf-8")
+
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "tok"}, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+        ):
+            checks = ghark.cli.run_doctor(
+                settings_path=self.settings_path,
+                offline=True,
+                state_dir=file_as_dir,
+            )
+        state_check = next(c for c in checks if c.name == "state_dir")
+        self.assertEqual(state_check.status, "fail")
+        self.assertIn("not a directory", state_check.detail)
+
+    def test_doctor_empty_settings_warns_and_malformed_hooks_fail_consistently(
+        self,
+    ) -> None:
+        empty_path = self.root / "empty.json"
+        empty_path.write_text("  \n", encoding="utf-8")
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"GH_TOKEN": "tok", "XDG_STATE_HOME": str(self.root / "xdg")},
+                clear=True,
+            ),
+            mock.patch("shutil.which", return_value=None),
+        ):
+            checks = ghark.cli.run_doctor(
+                settings_path=empty_path, offline=True, state_dir=self.state_dir
+            )
+            cli_result = self.runner.invoke(
+                ghark.cli.app,
+                ["doctor", "--settings", str(empty_path), "--offline"],
+            )
+        by_name = {c.name: c for c in checks}
+        self.assertEqual(by_name["hooks"].status, "warn")
+        self.assertEqual(by_name["gh_cli"].status, "warn")
+        # Warnings without failures must exit 0.
+        self.assertEqual(cli_result.exit_code, 0, cli_result.output)
+
+        for bad_payload in ({"hooks": []}, {"hooks": {"PreToolUse": "bad"}}):
+            bad_path = self.root / "bad_hooks.json"
+            bad_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {"GH_TOKEN": "tok"}, clear=True),
+                mock.patch("shutil.which", return_value="/usr/bin/gh"),
+            ):
+                checks = ghark.cli.run_doctor(
+                    settings_path=bad_path, offline=True, state_dir=self.state_dir
+                )
+            hooks_check = next(c for c in checks if c.name == "hooks")
+            self.assertEqual(hooks_check.status, "fail")
+
+    def test_doctor_whitespace_token_enterprise_host_and_project_flag(self) -> None:
+        # Whitespace-only GH_TOKEN falls back to failure when gh has no token.
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "   \t  "}, clear=True),
+            mock.patch("ghark.git.gh_auth_token", return_value=""),
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+        ):
+            checks = ghark.cli.run_doctor(
+                settings_path=self.settings_path, offline=True, state_dir=self.state_dir
+            )
+        token_check = next(c for c in checks if c.name == "github_token")
+        self.assertEqual(token_check.status, "fail")
+
+        # Enterprise host resolves GH_ENTERPRISE_TOKEN and --project inspects cwd.
+        old_cwd = pathlib.Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, old_cwd)
+        project_settings = self.root / ".claude" / "settings.json"
+        ghark.cli.install_hooks(project_settings, bin_dir=self.root / "bin")
+        env = {
+            "GHARK_HOST": "git.corp.example",
+            "GH_ENTERPRISE_TOKEN": "ghe_secret_token_xyz",
+            "XDG_STATE_HOME": str(self.root / "xdg"),
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+        ):
+            result = self.runner.invoke(
+                ghark.cli.app, ["doctor", "--project", "--offline"]
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("git.corp.example", result.output)
+        self.assertIn("GH_ENTERPRISE_TOKEN", result.output)
+        self.assertIn("[OK]   hooks:", result.output)
+        self.assertNotIn("ghe_secret_token_xyz", result.output)
+
+    def test_doctor_probe_viewer_login_redacts_token_on_client_error(self) -> None:
+        ghark.cli.install_hooks(self.settings_path, bin_dir=self.root / "bin")
+        secret = "ghp_live_probe_secret_456"
+
+        async def boom(self_client: object) -> str:
+            raise RuntimeError(f"401 for token {secret}")
+
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+            mock.patch("ghark.gh.GitHubClient.viewer_login", new=boom),
+        ):
+            checks = ghark.cli.run_doctor(
+                settings_path=self.settings_path, state_dir=self.state_dir
+            )
+        api_check = next(c for c in checks if c.name == "github_api")
+        self.assertEqual(api_check.status, "fail")
+        self.assertNotIn(secret, api_check.detail)
+        self.assertIn("<redacted>", api_check.detail)
+
+    def test_doctor_handles_dangling_symlink_and_unwritable_state_dirs(self) -> None:
+        ghark.cli.install_hooks(self.settings_path, bin_dir=self.root / "bin")
+        dangling = self.root / "dangling-state"
+        dangling.symlink_to(self.root / "does-not-exist")
+
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "tok"}, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+        ):
+            checks = ghark.cli.run_doctor(
+                settings_path=self.settings_path, offline=True, state_dir=dangling
+            )
+        state_check = next(c for c in checks if c.name == "state_dir")
+        self.assertEqual(state_check.status, "fail")
+        self.assertIn("dangling symlink", state_check.detail)
+
+        if os.geteuid() == 0:
+            return
+
+        readonly_dir = self.root / "readonly-state"
+        readonly_dir.mkdir()
+        readonly_dir.chmod(0o555)
+        self.addCleanup(readonly_dir.chmod, 0o755)
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "tok"}, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+        ):
+            ro_checks = ghark.cli.run_doctor(
+                settings_path=self.settings_path, offline=True, state_dir=readonly_dir
+            )
+        ro_state = next(c for c in ro_checks if c.name == "state_dir")
+        self.assertEqual(ro_state.status, "fail")
+        self.assertIn("not writable", ro_state.detail)
+
+        locked_parent = self.root / "locked-parent"
+        locked_parent.mkdir()
+        nested_state = locked_parent / "ghark"
+        locked_settings = locked_parent / "settings.json"
+        locked_parent.chmod(0o000)
+        self.addCleanup(locked_parent.chmod, 0o755)
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "tok"}, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+        ):
+            locked_checks = ghark.cli.run_doctor(
+                settings_path=locked_settings, offline=True, state_dir=nested_state
+            )
+        by_name = {c.name: c for c in locked_checks}
+        self.assertEqual(by_name["state_dir"].status, "fail")
+        self.assertEqual(by_name["hooks"].status, "fail")
+
+
+class ActiveLeasesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state_dir = pathlib.Path(directory.name)
+
+    def test_active_leases_filters_invalid_and_unlocked_and_handles_missing_dir(
+        self,
+    ) -> None:
+        missing = self.state_dir / "missing"
+        self.assertEqual(ghark.wake.active_leases(state_dir=missing), ())
+
+        # Invalid session filename and stale unlocked lease are ignored.
+        (self.state_dir / "bad name.alive").write_text("{}", encoding="utf-8")
+        (self.state_dir / "stale-session.alive").write_text(
+            '{"version": 1, "pid": 999, "ancestors": []}\n', encoding="utf-8"
+        )
+        self.assertEqual(ghark.wake.active_leases(state_dir=self.state_dir), ())
+
+        with ghark.wake.server_lease(
+            "live-session", (10,), pid=20, state_dir=self.state_dir
+        ):
+            leases = ghark.wake.active_leases(state_dir=self.state_dir)
+        self.assertEqual(len(leases), 1)
+        self.assertEqual(leases[0].session, "live-session")
+        self.assertEqual(leases[0].pid, 20)
+        self.assertEqual(leases[0].ancestors, (10,))
+
+        # OSError during directory scan degrades cleanly to empty tuple.
+        with mock.patch.object(pathlib.Path, "glob", side_effect=OSError("denied")):
+            self.assertEqual(ghark.wake.active_leases(state_dir=self.state_dir), ())
+
+
+if __name__ == "__main__":
+    unittest.main()

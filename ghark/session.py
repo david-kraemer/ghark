@@ -119,6 +119,12 @@ class SessionState:
             self._enqueue(events)
         return events
 
+    def pending_count(self) -> int:
+        return len(self._pending)
+
+    def dropped_count(self) -> int:
+        return self._dropped
+
     def pending_triggers(self) -> dict[WakeTrigger, tuple[PullRequestRef, ...]]:
         """PRs with unread wake triggers, grouped by trigger in queue order."""
         grouped: dict[WakeTrigger, list[PullRequestRef]] = {}

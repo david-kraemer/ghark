@@ -1,5 +1,7 @@
 """MCP stdio server entry point."""
 
+from __future__ import annotations
+
 import contextlib
 import dataclasses
 import enum
@@ -28,6 +30,7 @@ from .models import (
     DEFAULT_GITHUB_HOST,
     PullRequestRef,
     WakeTrigger,
+    WatchState,
     is_valid_session_id,
     parse_wake_triggers,
     validate_github_host,
@@ -108,8 +111,6 @@ def create_server(
     state_dir: pathlib.Path | None = None,
 ) -> Server:
     session = _validated_session(claude_session)
-    service = SessionService(state, github, session, state_dir, host=settings.host)
-    restored = service.restore()
     poller = PullRequestPoller(
         github=github,
         state=state,
@@ -119,6 +120,10 @@ def create_server(
         batch_window=settings.batch_window,
         state_dir=state_dir,
     )
+    service = SessionService(
+        state, github, session, state_dir, host=settings.host, poller=poller
+    )
+    restored = service.restore()
 
     async def startup_discover() -> None:
         try:
@@ -173,6 +178,7 @@ class SessionService:
     claude_session: str | None = None
     state_dir: pathlib.Path | None = None
     host: str = DEFAULT_GITHUB_HOST
+    poller: PullRequestPoller | None = None
     discovered: anyio.Event = dataclasses.field(default_factory=anyio.Event)
     _dirty: bool = False
 
@@ -289,31 +295,84 @@ class SessionService:
                 )
         return batch.as_dict()
 
+    def status(self) -> dict[str, Any]:
+        """Inspect active watches, pending queue counts, and poller backoff state."""
+        return {
+            "host": self.host,
+            "claude_session": self.claude_session,
+            "default_reviewers": sorted(self.state.reviewers),
+            "default_wake_on": sorted(self.state.wake_on),
+            "pending_events": self.state.pending_count(),
+            "dropped_events": self.state.dropped_count(),
+            "pending_triggers": {
+                str(trigger): [str(pr) for pr in prs]
+                for trigger, prs in self.state.pending_triggers().items()
+            },
+            "watches": [
+                self._watch_status(watch) for watch in self.state.subscriptions()
+            ],
+            "poller": self.poller.status_dict() if self.poller is not None else None,
+        }
+
+    async def poll_now(self) -> dict[str, Any] | CallToolResult:
+        """Immediately poll all watched pull requests without waiting."""
+        if self.poller is None:
+            return _tool_error("Poller is not attached.")
+        return (await self.poller.poll_now()).as_dict()
+
     async def dispatch(
         self, name: str, arguments: dict[str, Any] | None
     ) -> dict[str, Any] | CallToolResult:
         args = {} if arguments is None else arguments
         try:
-            match _ToolName(name):
-                case _ToolName.SUBSCRIBE:
-                    parsed = _SubscribeArgs.model_validate(args)
-                    return await self.subscribe(
-                        parsed.pr, wake_on=parsed.wake_on, reviewers=parsed.reviewers
-                    )
-                case _ToolName.UNSUBSCRIBE:
-                    return self.unsubscribe(_PrArgs.model_validate(args).pr)
-                case _ToolName.SUBSCRIPTIONS:
-                    _EmptyArgs.model_validate(args)
-                    with anyio.move_on_after(DISCOVERY_WAIT_SECONDS):
-                        await self.discovered.wait()
-                    return self.subscriptions()
-                case _ToolName.PENDING_EVENTS:
-                    _EmptyArgs.model_validate(args)
-                    return self.pending_events()
+            return await self._call_tool(_ToolName(name), args)
         except ValidationError as exc:
             return _tool_error(format_validation_error(exc))
         except (ValueError, GitHubError) as exc:
             return _tool_error(str(exc))
+
+    async def _call_tool(
+        self, tool: _ToolName, args: dict[str, Any]
+    ) -> dict[str, Any] | CallToolResult:
+        match tool:
+            case _ToolName.SUBSCRIBE:
+                parsed = _SubscribeArgs.model_validate(args)
+                return await self.subscribe(
+                    parsed.pr, wake_on=parsed.wake_on, reviewers=parsed.reviewers
+                )
+            case _ToolName.UNSUBSCRIBE:
+                return self.unsubscribe(_PrArgs.model_validate(args).pr)
+            case _ToolName.SUBSCRIPTIONS:
+                _EmptyArgs.model_validate(args)
+                with anyio.move_on_after(DISCOVERY_WAIT_SECONDS):
+                    await self.discovered.wait()
+                return self.subscriptions()
+            case _ToolName.PENDING_EVENTS:
+                _EmptyArgs.model_validate(args)
+                return self.pending_events()
+            case _ToolName.STATUS:
+                _EmptyArgs.model_validate(args)
+                return self.status()
+            case _ToolName.POLL_NOW:
+                _EmptyArgs.model_validate(args)
+                return await self.poll_now()
+
+    def _watch_status(self, watch: WatchState) -> dict[str, Any]:
+        reviewers = (
+            watch.reviewers if watch.reviewers is not None else self.state.reviewers
+        )
+        wake_on = watch.wake_on if watch.wake_on is not None else self.state.wake_on
+        snapshot = watch.snapshot
+        return {
+            **watch.as_dict(),
+            "status": str(snapshot.status),
+            "head_oid": snapshot.head_oid,
+            "checks": str(snapshot.checks),
+            "mergeable": str(snapshot.mergeable),
+            "merge_state": str(snapshot.merge_state),
+            "wake_on": sorted(wake_on),
+            "reviewers": sorted(reviewers),
+        }
 
     async def _discover_one(
         self, pr: PullRequestRef, subscribed: list[PullRequestRef]
@@ -365,6 +424,8 @@ class _ToolName(enum.StrEnum):
     UNSUBSCRIBE = "unsubscribe"
     SUBSCRIPTIONS = "subscriptions"
     PENDING_EVENTS = "pending_events"
+    STATUS = "status"
+    POLL_NOW = "poll_now"
 
 
 class _ToolArgs(BaseModel):
@@ -418,6 +479,16 @@ _TOOLS = [
     _tool(
         _ToolName.PENDING_EVENTS,
         "Read pending events and report any events dropped at the queue limit.",
+        _EmptyArgs,
+    ),
+    _tool(
+        _ToolName.STATUS,
+        "Inspect active watches, pending queue counts, and poller backoff state.",
+        _EmptyArgs,
+    ),
+    _tool(
+        _ToolName.POLL_NOW,
+        "Immediately poll all watched pull requests without waiting.",
         _EmptyArgs,
     ),
 ]

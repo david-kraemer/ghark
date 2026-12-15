@@ -22,7 +22,7 @@ downward (higher layer → lower layer); sibling cycles and upward imports are
 forbidden.
 
 ```text
-Layer 4 (Composition / CLI):   __main__.py, server.py, cli.py (Track 4)
+Layer 4 (Composition / CLI):   __main__.py, server.py, cli.py
                                       │
 Layer 3 (Coordination):        watcher.py
                                       │
@@ -85,7 +85,7 @@ Specific module rules:
 - **`server.py` / `cli.py` (Layer 4)**: The only layer that wires dependencies
   and reads startup environment configuration. `server.py` owns
   `SessionService` and Pydantic-backed MCP tool schemas over low-level
-  `Server`; `cli.py` (Track 4) uses `typer` for `setup`, `doctor`, and `serve`.
+  `Server`; `cli.py` uses `typer` for `setup`, `doctor`, and `serve`.
 
 ### C2. State Containment and Single Source of Truth
 
@@ -145,7 +145,7 @@ Every operation has an explicit idempotency contract:
 | `raise_flag(...)` / `clear_flag(...)` | **Idempotent** | Level-triggered atomic replace / `missing_ok=True` unlink; safe to retry on every poll or drain. |
 | `store.save(...)` / `store.load(...)` | **Idempotent** | Atomic temp-file + `os.replace()`; missing or corrupt files return empty state without raising. |
 | `sweep_state(now)` | **Idempotent & concurrency-safe** | Safe to run from multiple starting servers concurrently; never unlinks a locked `.alive` or `.waiter` file. |
-| `ghark setup` (Track 4) | **Idempotent** | Repeated runs update only `ghark`'s own hook entries in settings without duplicating them or altering unrelated hooks. |
+| `ghark setup` | **Idempotent** | Repeated runs update only `ghark`'s own hook entries in settings without duplicating them or altering unrelated hooks. |
 | `pending_events` (`flush_pending`) | **Intentionally destructive** | The **only** operation that drains the unread queue, lowers `.pending`, and commits advanced watch checkpoints to disk. |
 
 Keeping `pending_events` as the sole destructive read guarantees that failed
@@ -207,7 +207,7 @@ silently drop events.
   untrusted data.
 - **Single signature predicate**: Agent-signature detection (`has_agent_signature`
   for trailing non-empty, non-quoted lines and `contains_agent_signature` for
-  fail-open inline-query checks, covering `CLAUDE_SIGNATURE` and Track 4's
+  fail-open inline-query checks, covering `CLAUDE_SIGNATURE` and the
   `<!-- ghark:agent -->` marker) is implemented once in `models.py` and shared
   by both `ActivityEvent` and `hooks.py`. No other module may hardcode
   signature matching.
@@ -513,7 +513,7 @@ deep nesting, and inverted module layouts.
 
 ---
 
-### Track 4: Expanded Wake Triggers and Setup Ergonomics
+### Track 4: Expanded Wake Triggers and Setup Ergonomics *(Completed)*
 
 **Goal**: Turn `ghark` into a configurable PR autopilot (waking on CI failures
 and merge conflicts by default, with opt-in triggers for other workflows) and
@@ -550,8 +550,8 @@ remove manual JSON setup friction.
        `write_text_atomic()` using direct console-script paths rather than
        `uv run` to eliminate per-call `uv` overhead and venv lock contention.
      - `ghark doctor`: Uses `git.py` and state inspection to check GitHub
-       auth/token scopes, `gh` availability, hook wiring, state dir permissions,
-       and active leases.
+       host, token resolution, and API connectivity, `gh` availability, hook
+       wiring, state dir permissions, and active leases.
    - Optional `poll_now` / `status` MCP tools on `SessionService` (trigger an
      immediate poll and inspect `BackoffPolicy` / rate-limit / watch state;
      useful for Codex and debugging).
