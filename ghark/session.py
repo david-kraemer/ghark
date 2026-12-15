@@ -5,11 +5,12 @@ import dataclasses
 from collections.abc import Iterable
 
 from .models import (
+    DEFAULT_WAKE_TRIGGERS,
     ActivityEvent,
-    ActivityKind,
     PendingBatch,
     PollResult,
     PullRequestRef,
+    WakeTrigger,
     WatchState,
     normalize_reviewers,
 )
@@ -28,6 +29,8 @@ class SessionState:
     max_pending: int = 1_000
     #: Lowercase logins whose review activity Claude addresses unprompted.
     reviewers: frozenset[str] = frozenset()
+    #: Session-default wake triggers (PR watches may override per watch).
+    wake_on: frozenset[WakeTrigger] = DEFAULT_WAKE_TRIGGERS
     _watches: dict[PullRequestRef, WatchState] = dataclasses.field(default_factory=dict)
     _committed: dict[PullRequestRef, WatchState] = dataclasses.field(
         init=False, repr=False
@@ -107,24 +110,24 @@ class SessionState:
         if self._watches.get(pr) is not previous:
             return ()
 
-        events = tuple(previous.events_from(result, self.reviewers))
+        next_watch, events = previous.apply_poll(result, self.reviewers, self.wake_on)
         if result.snapshot.is_terminal:
             del self._watches[pr]
         else:
-            self._watches[pr] = previous.after_poll(result)
+            self._watches[pr] = next_watch
         if events:
             self._enqueue(events)
         return events
 
-    def review_requests(self) -> tuple[PullRequestRef, ...]:
-        """The PRs with unread actionable events, in queue order."""
-        prs = (event.pr for event in self._pending if event.actionable)
-        return tuple(dict.fromkeys(prs))
-
-    def pending_prs(self, kind: ActivityKind) -> tuple[PullRequestRef, ...]:
-        """The PRs with unread events of this kind, in queue order."""
-        prs = (event.pr for event in self._pending if event.kind is kind)
-        return tuple(dict.fromkeys(prs))
+    def pending_triggers(self) -> dict[WakeTrigger, tuple[PullRequestRef, ...]]:
+        """PRs with unread wake triggers, grouped by trigger in queue order."""
+        grouped: dict[WakeTrigger, list[PullRequestRef]] = {}
+        for event in self._pending:
+            for trigger in sorted(event.wake_triggers):
+                prs = grouped.setdefault(trigger, [])
+                if event.pr not in prs:
+                    prs.append(event.pr)
+        return {trigger: tuple(prs) for trigger, prs in grouped.items()}
 
     def unread(self, events: Iterable[ActivityEvent]) -> tuple[ActivityEvent, ...]:
         """Return the events from ``events`` that remain in the unread queue."""

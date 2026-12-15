@@ -2,12 +2,18 @@
 
 import dataclasses
 import importlib.metadata
+import logging
 import math
 import os
 import pathlib
 
 from .git import github_token
-from .models import normalize_reviewers
+from .models import (
+    DEFAULT_WAKE_TRIGGERS,
+    WakeTrigger,
+    normalize_reviewers,
+    parse_wake_triggers,
+)
 from .wake import ghark_state_dir
 
 __all__ = [
@@ -18,10 +24,13 @@ __all__ = [
     "ghark_poll_seconds",
     "ghark_project_dir",
     "ghark_reviewers",
+    "ghark_wake_on",
     "ghark_working_dir",
     "package_version",
     "settings_from_env",
 ]
+
+logger = logging.getLogger("ghark")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -31,6 +40,7 @@ class Settings:
     batch_window: float = 5
     max_pending_events: int = 1_000
     reviewers: frozenset[str] = frozenset()
+    wake_on: frozenset[WakeTrigger] = DEFAULT_WAKE_TRIGGERS
     discover: bool = True
     project_dir: pathlib.Path = pathlib.Path()
     working_dir: pathlib.Path | None = None
@@ -42,6 +52,7 @@ def settings_from_env() -> Settings:
         poll_interval=ghark_poll_seconds(),
         batch_window=ghark_batch_seconds(),
         reviewers=ghark_reviewers(),
+        wake_on=ghark_wake_on(),
         discover=ghark_discover(),
         project_dir=ghark_project_dir(),
         working_dir=ghark_working_dir(),
@@ -59,6 +70,18 @@ def ghark_batch_seconds(default: float = 5, minimum: float = 0) -> float:
 def ghark_reviewers() -> frozenset[str]:
     """Logins in ``GHARK_REVIEWERS``; empty means the token's owner."""
     return normalize_reviewers(os.environ.get("GHARK_REVIEWERS", "").split(","))
+
+
+def ghark_wake_on() -> frozenset[WakeTrigger]:
+    """Wake triggers in ``GHARK_WAKE_ON``; empty uses ``DEFAULT_WAKE_TRIGGERS``."""
+    raw = os.environ.get("GHARK_WAKE_ON", "")
+    try:
+        return parse_wake_triggers(raw, base=DEFAULT_WAKE_TRIGGERS)
+    except ValueError as exc:
+        logger.warning(
+            "Ignoring invalid GHARK_WAKE_ON=%r (%s); using defaults.", raw, exc
+        )
+        return DEFAULT_WAKE_TRIGGERS
 
 
 def ghark_discover() -> bool:

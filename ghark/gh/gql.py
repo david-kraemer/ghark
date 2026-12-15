@@ -204,7 +204,39 @@ def gql_timeline_specs() -> tuple[tuple[str, InlineFragment], ...]:
     closed = ("CLOSED_EVENT", _on("ClosedEvent", _field("actor", "login")))
     reopened = ("REOPENED_EVENT", _on("ReopenedEvent", _field("actor", "login")))
     merged = ("MERGED_EVENT", _on("MergedEvent", _field("actor", "login")))
-    return (commit, review, issue_comment, closed, reopened, merged)
+    review_requested = (
+        "REVIEW_REQUESTED_EVENT",
+        _on(
+            "ReviewRequestedEvent",
+            _field("actor", "login"),
+            _field(
+                "requestedReviewer",
+                _on("User", "login"),
+                _on("Team", "name"),
+                _on("Bot", "login"),
+                _on("Mannequin", "login"),
+            ),
+        ),
+    )
+    ready_for_review = (
+        "READY_FOR_REVIEW_EVENT",
+        _on("ReadyForReviewEvent", _field("actor", "login")),
+    )
+    labeled = (
+        "LABELED_EVENT",
+        _on("LabeledEvent", _field("actor", "login"), _field("label", "name")),
+    )
+    return (
+        commit,
+        review,
+        issue_comment,
+        closed,
+        reopened,
+        merged,
+        review_requested,
+        ready_for_review,
+        labeled,
+    )
 
 
 def _pr_snapshot() -> Fragment:

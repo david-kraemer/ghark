@@ -37,7 +37,12 @@ import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, TextIO
 
-from .models import PullRequestRef, is_valid_session_id, validate_session_id
+from .models import (
+    PullRequestRef,
+    WakeTrigger,
+    is_valid_session_id,
+    validate_session_id,
+)
 
 __all__ = [
     "FLAG_VERSION",
@@ -141,29 +146,8 @@ def wait(
 
 def wake_message(flag: WakeFlag | None, overdue: bool) -> str | None:
     """What to tell Claude, or ``None`` to keep waiting."""
-    requests = flag.prs("review") if flag is not None else ()
-    merged = flag.prs("merged") if flag is not None else ()
-    closed = flag.prs("closed") if flag is not None else ()
-
-    outcomes: list[str] = []
-    if merged:
-        outcomes.append(f"Merged PRs: {', '.join(merged)}.")
-    if closed:
-        outcomes.append(f"PRs closed without merging: {', '.join(closed)}.")
-
-    if outcomes:
-        message = (
-            f"ghark: {' '.join(outcomes)} "
-            "Call pending_events and report the PR outcomes."
-        )
-        if requests:
-            message += f" Address the review requests on {', '.join(requests)}."
+    if flag is not None and (message := _format_wake_flag(flag)) is not None:
         return message
-    if requests:
-        return (
-            f"ghark: the reviewer left review requests on {', '.join(requests)}. "
-            "Call pending_events and address them."
-        )
     if overdue:
         return (
             "ghark: the review watch is about to time out. Call pending_events "
@@ -234,29 +218,27 @@ def server_ancestors() -> tuple[int, ...]:
 
 def raise_flag(
     session: str,
-    prs: Iterable[PullRequestRef] = (),
+    triggers: Mapping[str, Iterable[PullRequestRef]],
     *,
-    merged: Iterable[PullRequestRef] = (),
-    closed: Iterable[PullRequestRef] = (),
     lease_pid: int | None = None,
     state_dir: pathlib.Path | None = None,
 ) -> None:
-    """Flag unread review requests and PR outcomes for this session's waiter."""
+    """Flag unread PR wake triggers for this session's waiter."""
     validate_session_id(session)
     resolved_pid = _resolve_pid(lease_pid, "lease")
 
-    triggers = {
-        name: pr_list
-        for name, refs in (("review", prs), ("merged", merged), ("closed", closed))
-        if (pr_list := [str(pr) for pr in refs])
+    serialized = {
+        str(name): pr_list
+        for name, refs in triggers.items()
+        if (pr_list := list(dict.fromkeys(str(pr) for pr in refs)))
     }
-    if not triggers:
+    if not serialized:
         raise ValueError("At least one PR trigger is required to raise a wake flag.")
 
     payload = {
         "version": FLAG_VERSION,
         "lease_pid": resolved_pid,
-        "triggers": triggers,
+        "triggers": serialized,
     }
     write_text_atomic(
         pending_flag(session, state_dir=state_dir), json.dumps(payload) + "\n"
@@ -337,6 +319,52 @@ class _LiveLease:
     session: str
     pid: int | None
     ancestors: tuple[int, ...]
+
+
+def _format_wake_flag(flag: WakeFlag) -> str | None:
+    by_name = dict(flag.triggers)
+    requests = by_name.get(WakeTrigger.REVIEW, ())
+    parts = _describe_non_review_triggers(flag, by_name)
+    if not parts:
+        if not requests:
+            return None
+        return (
+            f"ghark: the reviewer left review requests on {', '.join(requests)}. "
+            "Call pending_events and address them."
+        )
+    action = _wake_action_prompt(by_name)
+    message = f"ghark: {' '.join(parts)} {action}"
+    if requests:
+        message += f" Address the review requests on {', '.join(requests)}."
+    return message
+
+
+def _describe_non_review_triggers(
+    flag: WakeFlag, by_name: Mapping[str, tuple[str, ...]]
+) -> list[str]:
+    parts: list[str] = []
+    for trigger, template in _TRIGGER_SPECS:
+        if refs := by_name.get(trigger):
+            parts.append(template.format(prs=", ".join(refs)))
+    for name, refs in flag.triggers:
+        if name not in _KNOWN_TRIGGERS and refs:
+            parts.append(f"PR activity ({name}): {', '.join(refs)}.")
+    return parts
+
+
+def _wake_action_prompt(by_name: Mapping[str, tuple[str, ...]]) -> str:
+    has_outcomes = any(by_name.get(trigger) for trigger in _OUTCOME_TRIGGERS)
+    has_actions = any(by_name.get(trigger) for trigger in _ACTION_TRIGGERS)
+    if has_outcomes and has_actions:
+        return (
+            "Call pending_events to report the PR outcomes "
+            "and address the active issues."
+        )
+    if has_outcomes:
+        return "Call pending_events and report the PR outcomes."
+    if has_actions:
+        return "Call pending_events to inspect and address them."
+    return "Call pending_events for details."
 
 
 def _resolve_state_dir(state_dir: pathlib.Path | None) -> pathlib.Path:
@@ -618,3 +646,26 @@ WAKE = 2
 QUIET = 0
 ANCESTOR_DEPTH = 2
 _SWEEP_SUFFIXES = frozenset({".alive", ".waiter", ".pending", ".tmp", ".wake"})
+_TRIGGER_SPECS: tuple[tuple[WakeTrigger, str], ...] = (
+    (WakeTrigger.MERGED, "Merged PRs: {prs}."),
+    (WakeTrigger.CLOSED, "PRs closed without merging: {prs}."),
+    (WakeTrigger.CI_FAILURE, "CI checks failed on {prs}."),
+    (WakeTrigger.CONFLICT, "Merge conflicts detected on {prs}."),
+    (WakeTrigger.COMMENT_EDITED, "Reviewer edited comments on {prs}."),
+    (WakeTrigger.APPROVED, "Approved PRs: {prs}."),
+    (WakeTrigger.CI_SUCCESS, "CI checks passed on {prs}."),
+    (WakeTrigger.BEHIND, "PRs behind base branch: {prs}."),
+    (WakeTrigger.REOPENED, "Reopened PRs: {prs}."),
+    (WakeTrigger.REVIEW_REQUESTED, "Review requested on {prs}."),
+    (WakeTrigger.READY_FOR_REVIEW, "Marked ready for review: {prs}."),
+    (WakeTrigger.LABELED, "Labeled PRs: {prs}."),
+)
+_KNOWN_TRIGGERS = frozenset(
+    {WakeTrigger.REVIEW, *(trigger for trigger, _ in _TRIGGER_SPECS)}
+)
+_OUTCOME_TRIGGERS = (WakeTrigger.MERGED, WakeTrigger.CLOSED)
+_ACTION_TRIGGERS = (
+    WakeTrigger.CI_FAILURE,
+    WakeTrigger.CONFLICT,
+    WakeTrigger.COMMENT_EDITED,
+)

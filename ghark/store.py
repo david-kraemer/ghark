@@ -25,6 +25,7 @@ from .models import (
     PullRequestRef,
     PullRequestSnapshot,
     PullRequestStatus,
+    WakeTrigger,
     WatchState,
     coerce_enum,
     normalize_reviewers,
@@ -113,6 +114,7 @@ def _enum_field(enum_type: Any, default: Any) -> Any:
 
 
 _PositiveInt = Annotated[StrictInt, Field(ge=1)]
+_NonEmptyStr = Annotated[StrictStr, Field(min_length=1)]
 _UtcIso = Annotated[datetime.datetime, BeforeValidator(parse_utc_iso)]
 
 
@@ -145,6 +147,13 @@ class _WatchSchema(_Schema):
     seen_comment_ids: list[_PositiveInt] = Field(default_factory=list)
     pending_review_ids: list[_PositiveInt] = Field(default_factory=list)
     updated_at: StrictStr = ""
+    wake_on: list[StrictStr] | None = None
+    reviewers: list[StrictStr] | None = None
+    woken_ci_failure_oid: StrictStr = ""
+    woken_conflict_oid: StrictStr = ""
+    seen_comment_edits: list[tuple[_PositiveInt, _NonEmptyStr]] = Field(
+        default_factory=list
+    )
 
     def to_watch(self) -> WatchState:
         return WatchState(
@@ -156,7 +165,24 @@ class _WatchSchema(_Schema):
             seen_comment_ids=frozenset(self.seen_comment_ids),
             pending_review_ids=frozenset(self.pending_review_ids),
             updated_at=self.updated_at,
+            wake_on=_parse_saved_wake_on(self.wake_on),
+            reviewers=frozenset(self.reviewers) if self.reviewers is not None else None,
+            woken_ci_failure_oid=self.woken_ci_failure_oid,
+            woken_conflict_oid=self.woken_conflict_oid,
+            seen_comment_edits=frozenset(self.seen_comment_edits),
         )
+
+
+def _parse_saved_wake_on(raw: list[str] | None) -> frozenset[WakeTrigger] | None:
+    if raw is None:
+        return None
+    triggers: list[WakeTrigger] = []
+    for item in raw:
+        try:
+            triggers.append(WakeTrigger(item))
+        except ValueError:
+            logger.warning("Ignoring unknown saved wake trigger %r.", item)
+    return frozenset(triggers)
 
 
 class _SessionEnvelope(_Schema):

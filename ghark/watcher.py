@@ -16,7 +16,6 @@ from .channel import ClaudeChannel
 from .gh import GitHubError
 from .models import (
     ActivityEvent,
-    ActivityKind,
     PollResult,
     PullRequestRef,
     WatchState,
@@ -151,24 +150,20 @@ class PullRequestPoller:
         return _PollOutcome(events=events, active_prs=active, succeeded=1)
 
     def _flag_pending_activity(self) -> None:
-        """Flag unread review requests, merges, and closes for the waiter.
+        """Flag unread wake triggers for the waiter.
 
         Runs after every poll so a failed write is retried, and runs after the
         batch window so a drain during it leaves nothing to flag.
         """
         if self.claude_session is None:
             return
-        requests = self.state.review_requests()
-        merged = self.state.pending_prs(ActivityKind.MERGED)
-        closed = self.state.pending_prs(ActivityKind.CLOSED)
-        if not (requests or merged or closed):
+        triggers = self.state.pending_triggers()
+        if not triggers:
             return
         try:
             raise_flag(
                 self.claude_session,
-                requests,
-                merged=merged,
-                closed=closed,
+                triggers,
                 state_dir=self.state_dir,
             )
         except OSError:

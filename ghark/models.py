@@ -7,11 +7,12 @@ import dataclasses
 import datetime
 import enum
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, ClassVar, Self, TypeAlias, TypeVar
 
 __all__ = [
     "CLAUDE_SIGNATURE",
+    "DEFAULT_WAKE_TRIGGERS",
     "MAX_BODY_CHARS",
     "ActivityDetail",
     "ActivityEvent",
@@ -23,6 +24,7 @@ __all__ = [
     "ChecksDetail",
     "CommentDetail",
     "CommitDetail",
+    "LabeledDetail",
     "LifecycleDetail",
     "MergeState",
     "Mergeability",
@@ -32,10 +34,13 @@ __all__ = [
     "PullRequestRef",
     "PullRequestSnapshot",
     "PullRequestStatus",
+    "ReadyForReviewDetail",
     "ReviewDetail",
+    "ReviewRequestedDetail",
     "ReviewState",
     "ThreadCommentDetail",
     "TimelineDetail",
+    "WakeTrigger",
     "WatchState",
     "bound_body",
     "bound_diff_hunk",
@@ -45,6 +50,7 @@ __all__ = [
     "is_valid_session_id",
     "normalize_reviewers",
     "parse_utc_iso",
+    "parse_wake_triggers",
     "validate_session_id",
 ]
 
@@ -113,19 +119,35 @@ class PullRequestSnapshot:
     def is_terminal(self) -> bool:
         return self.status in {PullRequestStatus.CLOSED, PullRequestStatus.MERGED}
 
+    @property
+    def is_failing_checks(self) -> bool:
+        return self.checks in {CheckState.FAILURE, CheckState.ERROR}
+
+    @property
+    def is_conflicting(self) -> bool:
+        return (
+            self.mergeable is Mergeability.CONFLICTING
+            or self.merge_state is MergeState.DIRTY
+        )
+
     def reconcile_with(self, previous: Self) -> Self:
         """Carry forward known check and mergeability states across UNKNOWN."""
-        same_head = self.head_oid == previous.head_oid
+        same_head = not self.head_oid or self.head_oid == previous.head_oid
         checks = (
             _keep_known(self.checks, previous.checks, CheckState.UNKNOWN)
             if same_head
             else self.checks
         )
-        mergeable = _keep_known(
-            self.mergeable, previous.mergeable, Mergeability.UNKNOWN
+        keep_merge = same_head or not previous.is_conflicting
+        mergeable = (
+            _keep_known(self.mergeable, previous.mergeable, Mergeability.UNKNOWN)
+            if keep_merge
+            else self.mergeable
         )
-        merge_state = _keep_known(
-            self.merge_state, previous.merge_state, MergeState.UNKNOWN
+        merge_state = (
+            _keep_known(self.merge_state, previous.merge_state, MergeState.UNKNOWN)
+            if keep_merge
+            else self.merge_state
         )
         unchanged = (
             checks is self.checks
@@ -151,10 +173,7 @@ class PullRequestSnapshot:
         if head_changed and not has_commit:
             changes.append(CommitDetail(details_available=False))
 
-        failed_on_new_head = head_changed and self.checks in {
-            CheckState.FAILURE,
-            CheckState.ERROR,
-        }
+        failed_on_new_head = head_changed and self.is_failing_checks
         if self.checks is not CheckState.UNKNOWN and (
             previous.checks != self.checks or failed_on_new_head
         ):
@@ -162,15 +181,16 @@ class PullRequestSnapshot:
                 ChecksDetail(previous.checks, self.checks, failed_checks=failed_checks)
             )
 
-        merge_changed = (previous.mergeable, previous.merge_state) != (
-            self.mergeable,
-            self.merge_state,
+        mergeable_changed = (
+            self.mergeable is not Mergeability.UNKNOWN
+            and self.mergeable != previous.mergeable
         )
-        both_unknown = (
-            self.mergeable is Mergeability.UNKNOWN
-            and self.merge_state is MergeState.UNKNOWN
+        merge_state_changed = (
+            self.merge_state is not MergeState.UNKNOWN
+            and self.merge_state != previous.merge_state
         )
-        if merge_changed and not both_unknown:
+        conflicting_on_new_head = head_changed and self.is_conflicting
+        if mergeable_changed or merge_state_changed or conflicting_on_new_head:
             changes.append(MergeabilityDetail(self.mergeable, self.merge_state))
 
         lifecycle = _lifecycle_transition(previous.status, self.status)
@@ -191,12 +211,24 @@ class WatchState:
     #: subscription but are new to the session once the review is submitted.
     pending_review_ids: frozenset[int] = frozenset()
     updated_at: str = ""
+    #: Per-PR wake trigger override; ``None`` inherits the session default.
+    wake_on: frozenset[WakeTrigger] | None = None
+    #: Per-PR reviewer override; ``None`` inherits the session default.
+    reviewers: frozenset[str] | None = None
+    #: Last ``head_oid`` that emitted a ``ci_failure`` wake for this watch.
+    woken_ci_failure_oid: str = ""
+    #: Last ``head_oid`` that emitted a ``conflict`` wake for this watch.
+    woken_conflict_oid: str = ""
+    #: ``(comment_id, updated_at_iso)`` pairs already reported as comment edits.
+    seen_comment_edits: frozenset[tuple[int, str]] = frozenset()
 
     def __post_init__(self) -> None:
         if any(t.utcoffset() is None for t in (self.review_cursor, self.subscribed_at)):
             raise ValueError("Watch times must include a timezone.")
         if self.review_cursor < self.subscribed_at:
             raise ValueError("Review cursor cannot predate the subscription.")
+        if self.reviewers is not None:
+            object.__setattr__(self, "reviewers", normalize_reviewers(self.reviewers))
 
     @classmethod
     def initial(
@@ -208,6 +240,8 @@ class WatchState:
         *,
         pending_review_ids: frozenset[int] = frozenset(),
         updated_at: str = "",
+        wake_on: frozenset[WakeTrigger] | None = None,
+        reviewers: frozenset[str] | None = None,
     ) -> Self:
         return cls(
             pr=pr,
@@ -217,12 +251,53 @@ class WatchState:
             subscribed_at=review_cursor,
             pending_review_ids=pending_review_ids,
             updated_at=updated_at,
+            wake_on=wake_on,
+            reviewers=reviewers,
         )
 
-    def events_from(
-        self, result: PollResult, reviewers: frozenset[str]
-    ) -> Iterator[ActivityEvent]:
+    def apply_poll(
+        self,
+        result: PollResult,
+        reviewers: frozenset[str],
+        wake_on: frozenset[WakeTrigger] | None = None,
+    ) -> tuple[Self, tuple[ActivityEvent, ...]]:
+        """Compute events and the next watch state in a single pass."""
         reconciled = result.snapshot.reconcile_with(self.snapshot)
+        effective_reviewers = (
+            self.reviewers if self.reviewers is not None else reviewers
+        )
+        effective_wake = self._effective_wake_on(wake_on)
+        events = self._build_events(
+            reconciled, result, effective_reviewers, effective_wake
+        )
+        next_watch = self._advance(reconciled, result, events, effective_wake)
+        return next_watch, events
+
+    def events_from(
+        self,
+        result: PollResult,
+        reviewers: frozenset[str],
+        wake_on: frozenset[WakeTrigger] | None = None,
+    ) -> Iterator[ActivityEvent]:
+        _, events = self.apply_poll(result, reviewers, wake_on)
+        return iter(events)
+
+    def after_poll(
+        self,
+        result: PollResult,
+        wake_on: frozenset[WakeTrigger] | None = None,
+    ) -> Self:
+        next_watch, _ = self.apply_poll(result, frozenset(), wake_on)
+        return next_watch
+
+    def _build_events(
+        self,
+        reconciled: PullRequestSnapshot,
+        result: PollResult,
+        reviewers: frozenset[str],
+        wake_on: frozenset[WakeTrigger],
+    ) -> tuple[ActivityEvent, ...]:
+        suppressed = self._suppressed_triggers(reconciled)
         timeline = result.timeline_entries
         if reconciled.status is PullRequestStatus.MERGED:
             timeline = tuple(e for e in timeline if e.kind is not ActivityKind.CLOSED)
@@ -230,15 +305,53 @@ class WatchState:
         changes = reconciled.changes_from(
             self.snapshot, timeline, failed_checks=result.failed_checks
         )
-        new_comments = [
-            c for c in result.review_comments if self._is_new_review_comment(c)
-        ]
+        comments = self._comment_details(result.review_comments, wake_on)
         events = [
             *(ActivityEvent.from_timeline(self.pr, reconciled, e) for e in timeline),
             *(ActivityEvent(self.pr, reconciled, change) for change in changes),
-            *(ActivityEvent(self.pr, reconciled, c.bounded()) for c in new_comments),
+            *(ActivityEvent(self.pr, reconciled, comment) for comment in comments),
         ]
-        return (event.for_reviewers(reviewers) for event in events)
+        return tuple(
+            event.for_reviewers(reviewers, wake_on, suppressed=suppressed)
+            for event in events
+        )
+
+    def _effective_wake_on(
+        self, wake_on: frozenset[WakeTrigger] | None
+    ) -> frozenset[WakeTrigger]:
+        if self.wake_on is not None:
+            return self.wake_on
+        return DEFAULT_WAKE_TRIGGERS if wake_on is None else wake_on
+
+    def _suppressed_triggers(
+        self, reconciled: PullRequestSnapshot
+    ) -> frozenset[WakeTrigger]:
+        head = reconciled.head_oid
+        if not head:
+            return frozenset()
+        suppressed: set[WakeTrigger] = set()
+        if head == self.woken_ci_failure_oid:
+            suppressed.add(WakeTrigger.CI_FAILURE)
+        if head == self.woken_conflict_oid:
+            suppressed.add(WakeTrigger.CONFLICT)
+        return frozenset(suppressed)
+
+    def _comment_details(
+        self,
+        comments: tuple[ThreadCommentDetail, ...],
+        wake_on: frozenset[WakeTrigger],
+    ) -> list[ThreadCommentDetail]:
+        details: list[ThreadCommentDetail] = []
+        track_edits = WakeTrigger.COMMENT_EDITED in wake_on
+        latest_edits = (
+            _latest_edits_by_id(self.seen_comment_edits) if track_edits else {}
+        )
+        for comment in comments:
+            if self._is_new_review_comment(comment):
+                details.append(comment.bounded())
+            elif track_edits and self._is_new_comment_edit(comment, latest_edits):
+                details.append(dataclasses.replace(comment, edited=True).bounded())
+        return details
 
     def _is_new_review_comment(self, comment: ThreadCommentDetail) -> bool:
         if comment.comment_id in self.seen_comment_ids:
@@ -247,16 +360,66 @@ class WatchState:
             comment.created_at is not None and comment.created_at >= self.subscribed_at
         ) or comment.review_id in self.pending_review_ids
 
-    def after_poll(self, result: PollResult) -> Self:
+    def _is_new_comment_edit(
+        self, comment: ThreadCommentDetail, latest_edits: Mapping[int, str]
+    ) -> bool:
+        if comment.updated_at is None or comment.updated_at < self.subscribed_at:
+            return False
+        if (key := _comment_edit_key(comment)) is None:
+            return False
+        comment_id, edit_iso = key
+        return _is_newer_edit_iso(edit_iso, latest_edits.get(comment_id))
+
+    def _advance(
+        self,
+        reconciled: PullRequestSnapshot,
+        result: PollResult,
+        events: tuple[ActivityEvent, ...],
+        wake_on: frozenset[WakeTrigger],
+    ) -> Self:
         seen = self.seen_comment_ids.union(c.comment_id for c in result.review_comments)
+        seen_edits = self._next_seen_edits(result.review_comments, wake_on)
+        head = reconciled.head_oid
+        triggered = frozenset().union(*(event.wake_triggers for event in events))
+        woken_ci = (
+            head
+            if head and WakeTrigger.CI_FAILURE in triggered
+            else self.woken_ci_failure_oid
+        )
+        woken_conflict = (
+            head
+            if head and WakeTrigger.CONFLICT in triggered
+            else self.woken_conflict_oid
+        )
         return dataclasses.replace(
             self,
-            snapshot=result.snapshot.reconcile_with(self.snapshot),
+            snapshot=reconciled,
             timeline_cursor=result.timeline_cursor,
             review_cursor=result.review_cursor,
             seen_comment_ids=seen,
+            seen_comment_edits=seen_edits,
+            woken_ci_failure_oid=woken_ci,
+            woken_conflict_oid=woken_conflict,
             updated_at=result.updated_at or self.updated_at,
         )
+
+    def _next_seen_edits(
+        self,
+        comments: tuple[ThreadCommentDetail, ...],
+        wake_on: frozenset[WakeTrigger],
+    ) -> frozenset[tuple[int, str]]:
+        if WakeTrigger.COMMENT_EDITED not in wake_on:
+            return self.seen_comment_edits
+        latest = _latest_edits_by_id(self.seen_comment_edits)
+        for comment in comments:
+            if comment.updated_at is None or comment.updated_at < self.subscribed_at:
+                continue
+            if (key := _comment_edit_key(comment)) is None:
+                continue
+            comment_id, edit_iso = key
+            if _is_newer_edit_iso(edit_iso, latest.get(comment_id)):
+                latest[comment_id] = edit_iso
+        return frozenset(latest.items())
 
     def as_dict(self) -> dict[str, str]:
         return {
@@ -283,6 +446,7 @@ class ActivityEvent:
     snapshot: PullRequestSnapshot
     detail: ActivityDetail
     actionable: bool = False
+    wake_triggers: frozenset[WakeTrigger] = frozenset()
 
     def __post_init__(self) -> None:
         if not isinstance(self.detail, ActivityDetail):
@@ -296,11 +460,20 @@ class ActivityEvent:
             raise TypeError("Timeline entry must be a TimelineDetail.")
         return cls(pr, snapshot, entry.bounded())
 
-    def for_reviewers(self, reviewers: frozenset[str]) -> Self:
-        """Mark the event actionable when it is an unsigned reviewer request."""
-        return dataclasses.replace(
-            self, actionable=self.detail.is_actionable(reviewers)
-        )
+    def for_reviewers(
+        self,
+        reviewers: frozenset[str],
+        wake_on: frozenset[WakeTrigger] | None = None,
+        *,
+        suppressed: frozenset[WakeTrigger] = frozenset(),
+    ) -> Self:
+        """Mark the event actionable and attach enabled wake triggers."""
+        effective_wake = DEFAULT_WAKE_TRIGGERS if wake_on is None else wake_on
+        actionable = self.detail.is_actionable(reviewers)
+        triggers = (
+            self.detail.matching_triggers(actionable=actionable) & effective_wake
+        ) - suppressed
+        return dataclasses.replace(self, actionable=actionable, wake_triggers=triggers)
 
     @property
     def kind(self) -> ActivityKind:
@@ -420,16 +593,47 @@ class CheckFailure:
 # --- Enums --------------------------------------------------------------------
 
 
+class WakeTrigger(enum.StrEnum):
+    REVIEW = "review"
+    MERGED = "merged"
+    CLOSED = "closed"
+    CI_FAILURE = "ci_failure"
+    CONFLICT = "conflict"
+    APPROVED = "approved"
+    CI_SUCCESS = "ci_success"
+    BEHIND = "behind"
+    REOPENED = "reopened"
+    REVIEW_REQUESTED = "review_requested"
+    READY_FOR_REVIEW = "ready_for_review"
+    LABELED = "labeled"
+    COMMENT_EDITED = "comment_edited"
+
+
+DEFAULT_WAKE_TRIGGERS: frozenset[WakeTrigger] = frozenset(
+    {
+        WakeTrigger.REVIEW,
+        WakeTrigger.MERGED,
+        WakeTrigger.CLOSED,
+        WakeTrigger.CI_FAILURE,
+        WakeTrigger.CONFLICT,
+    }
+)
+
+
 class ActivityKind(enum.StrEnum):
     COMMIT = "commit"
     REVIEW = "review"
     COMMENT = "comment"
     THREAD_COMMENT = "thread_comment"
+    COMMENT_EDITED = "comment_edited"
     CHECKS = "checks"
     MERGEABILITY = "mergeability"
     CLOSED = "closed"
     MERGED = "merged"
     REOPENED = "reopened"
+    REVIEW_REQUESTED = "review_requested"
+    READY_FOR_REVIEW = "ready_for_review"
+    LABELED = "labeled"
 
 
 class ReviewState(enum.StrEnum):
@@ -488,6 +692,9 @@ class _Detail:
     def is_actionable(self, _reviewers: frozenset[str]) -> bool:
         return False
 
+    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+        return frozenset()
+
     def wire_fields(self) -> dict[str, Any]:
         return {}
 
@@ -534,6 +741,9 @@ class CommentDetail(_BodyDetail):
     def is_actionable(self, reviewers: frozenset[str]) -> bool:
         return _is_reviewer_request(self.actor, self.body, self.signed, reviewers)
 
+    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+        return frozenset({WakeTrigger.REVIEW}) if actionable else frozenset()
+
     def summary_text(self) -> str:
         return self.body
 
@@ -567,6 +777,16 @@ class ReviewDetail(_BodyDetail):
             self.actor, self.body, self.signed, reviewers
         )
 
+    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+        triggers: set[WakeTrigger] = set()
+        if actionable:
+            triggers.add(WakeTrigger.REVIEW)
+        if self.state is ReviewState.APPROVED and not (
+            self.signed or has_agent_signature(self.body)
+        ):
+            triggers.add(WakeTrigger.APPROVED)
+        return frozenset(triggers)
+
     def summary_text(self) -> str:
         return f"{self.state}: {self.body}" if self.body.strip() else str(self.state)
 
@@ -581,7 +801,6 @@ class ReviewDetail(_BodyDetail):
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class ThreadCommentDetail(_BodyDetail):
-    kind: ClassVar[ActivityKind] = ActivityKind.THREAD_COMMENT
     comment_id: int
     body: str = ""
     actor: str = ""
@@ -593,12 +812,22 @@ class ThreadCommentDetail(_BodyDetail):
     diff_hunk: str = ""
     url: str = ""
     created_at: datetime.datetime | None = None
+    updated_at: datetime.datetime | None = None
+    edited: bool = False
 
     def __post_init__(self) -> None:
         if type(self.comment_id) is not int or self.comment_id < 1:
             raise ValueError("Thread comment ID must be positive.")
         if self.created_at is not None and self.created_at.utcoffset() is None:
             raise ValueError("Review comment time must include a timezone.")
+        if self.updated_at is not None and self.updated_at.utcoffset() is None:
+            raise ValueError("Review comment update time must include a timezone.")
+
+    @property
+    def kind(self) -> ActivityKind:
+        return (
+            ActivityKind.COMMENT_EDITED if self.edited else ActivityKind.THREAD_COMMENT
+        )
 
     def bounded(self) -> Self:
         return dataclasses.replace(
@@ -610,6 +839,12 @@ class ThreadCommentDetail(_BodyDetail):
 
     def is_actionable(self, reviewers: frozenset[str]) -> bool:
         return _is_reviewer_request(self.actor, self.body, self.signed, reviewers)
+
+    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+        if not actionable:
+            return frozenset()
+        trigger = WakeTrigger.COMMENT_EDITED if self.edited else WakeTrigger.REVIEW
+        return frozenset({trigger})
 
     def summary_text(self) -> str:
         return self.body
@@ -640,6 +875,13 @@ class ChecksDetail(_Detail):
         ):
             raise TypeError("ChecksDetail states must use CheckState.")
 
+    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+        if self.current in {CheckState.FAILURE, CheckState.ERROR}:
+            return frozenset({WakeTrigger.CI_FAILURE})
+        if self.current is CheckState.SUCCESS:
+            return frozenset({WakeTrigger.CI_SUCCESS})
+        return frozenset()
+
     def summary_text(self) -> str:
         return f"Checks: {self.previous} → {self.current}"
 
@@ -663,6 +905,16 @@ class MergeabilityDetail(_Detail):
                 "MergeabilityDetail fields must use Mergeability and MergeState."
             )
 
+    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+        if (
+            self.mergeable is Mergeability.CONFLICTING
+            or self.merge_state is MergeState.DIRTY
+        ):
+            return frozenset({WakeTrigger.CONFLICT})
+        if self.merge_state is MergeState.BEHIND:
+            return frozenset({WakeTrigger.BEHIND})
+        return frozenset()
+
     def summary_text(self) -> str:
         return f"Merge state: {self.mergeable}, {self.merge_state}"
 
@@ -678,12 +930,69 @@ class LifecycleDetail(_Detail):
                 "LifecycleDetail.kind must be CLOSED, MERGED, or REOPENED."
             )
 
+    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+        return frozenset({_LIFECYCLE_TRIGGERS[self.kind]})
+
     def summary_text(self) -> str:
         return f"Pull request {_LIFECYCLE_VERBS[self.kind]}"
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class ReviewRequestedDetail(_Detail):
+    kind: ClassVar[ActivityKind] = ActivityKind.REVIEW_REQUESTED
+    actor: str = ""
+    requested_reviewer: str = ""
+
+    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+        return frozenset({WakeTrigger.REVIEW_REQUESTED})
+
+    def summary_text(self) -> str:
+        if self.requested_reviewer:
+            return f"Review requested from {self.requested_reviewer}"
+        return "Review requested"
+
+    def wire_fields(self) -> dict[str, Any]:
+        return {"requested_reviewer": self.requested_reviewer or None}
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ReadyForReviewDetail(_Detail):
+    kind: ClassVar[ActivityKind] = ActivityKind.READY_FOR_REVIEW
+    actor: str = ""
+
+    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+        return frozenset({WakeTrigger.READY_FOR_REVIEW})
+
+    def summary_text(self) -> str:
+        return "Pull request marked ready for review"
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class LabeledDetail(_Detail):
+    kind: ClassVar[ActivityKind] = ActivityKind.LABELED
+    label: str = ""
+    actor: str = ""
+
+    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+        return frozenset({WakeTrigger.LABELED})
+
+    def summary_text(self) -> str:
+        return (
+            f"Labeled: {self.label}" if self.label.strip() else "Pull request labeled"
+        )
+
+    def wire_fields(self) -> dict[str, Any]:
+        return {"label": self.label or None}
+
+
 TimelineDetail: TypeAlias = (
-    CommitDetail | CommentDetail | ReviewDetail | LifecycleDetail
+    CommitDetail
+    | CommentDetail
+    | ReviewDetail
+    | LifecycleDetail
+    | ReviewRequestedDetail
+    | ReadyForReviewDetail
+    | LabeledDetail
 )
 ActivityDetail: TypeAlias = (
     CommitDetail
@@ -693,6 +1002,9 @@ ActivityDetail: TypeAlias = (
     | ChecksDetail
     | MergeabilityDetail
     | LifecycleDetail
+    | ReviewRequestedDetail
+    | ReadyForReviewDetail
+    | LabeledDetail
 )
 
 
@@ -723,6 +1035,29 @@ def normalize_reviewers(values: Iterable[str]) -> frozenset[str]:
     return frozenset(
         stripped.lower() for value in values if (stripped := value.strip())
     )
+
+
+def parse_wake_triggers(
+    raw: str | Sequence[str],
+    *,
+    base: frozenset[WakeTrigger] = DEFAULT_WAKE_TRIGGERS,
+) -> frozenset[WakeTrigger]:
+    """Parse explicit wake triggers or ``+``/``-`` deltas against ``base``."""
+    tokens = _tokenize_wake_triggers(raw)
+    if not tokens:
+        return base
+    deltas = [tok[0] in {"+", "-"} for tok in tokens]
+    if any(deltas):
+        if not all(deltas):
+            raise ValueError(
+                "Cannot mix explicit wake triggers with '+'/'-' modifiers."
+            )
+        return _apply_wake_deltas(tokens, base)
+    if "none" in tokens:
+        if set(tokens) != {"none"}:
+            raise ValueError("'none' cannot be combined with other wake triggers.")
+        return frozenset()
+    return frozenset(_parse_wake_trigger(tok) for tok in tokens)
 
 
 def coerce_enum(
@@ -802,6 +1137,70 @@ def validate_session_id(session: str) -> str:
 # --- Internal helpers & constants ---------------------------------------------
 
 
+def _tokenize_wake_triggers(raw: str | Sequence[str]) -> list[str]:
+    parts = raw.split(",") if isinstance(raw, str) else raw
+    tokens: list[str] = []
+    for item in parts:
+        if not isinstance(item, str):
+            raise ValueError("Wake trigger entries must be strings.")
+        if stripped := item.strip().lower():
+            tokens.append(stripped)
+    return tokens
+
+
+def _apply_wake_deltas(
+    tokens: Sequence[str], base: frozenset[WakeTrigger]
+) -> frozenset[WakeTrigger]:
+    selected = set(base)
+    for tok in tokens:
+        trigger = _parse_wake_trigger(tok[1:].strip())
+        if tok[0] == "+":
+            selected.add(trigger)
+        else:
+            selected.discard(trigger)
+    return frozenset(selected)
+
+
+def _parse_wake_trigger(name: str) -> WakeTrigger:
+    try:
+        return WakeTrigger(name)
+    except ValueError as exc:
+        valid = ", ".join(t.value for t in WakeTrigger)
+        raise ValueError(
+            f"Unknown wake trigger {name!r}; expected one of: {valid}, or 'none'."
+        ) from exc
+
+
+def _comment_edit_key(comment: ThreadCommentDetail) -> tuple[int, str] | None:
+    if (
+        comment.updated_at is None
+        or comment.created_at is None
+        or comment.updated_at <= comment.created_at
+    ):
+        return None
+    iso = comment.updated_at.astimezone(datetime.UTC).isoformat().replace("+00:00", "Z")
+    return (comment.comment_id, iso)
+
+
+def _latest_edits_by_id(edits: Iterable[tuple[int, str]]) -> dict[int, str]:
+    latest: dict[int, str] = {}
+    for comment_id, edit_iso in edits:
+        if _is_newer_edit_iso(edit_iso, latest.get(comment_id)):
+            latest[comment_id] = edit_iso
+    return latest
+
+
+def _is_newer_edit_iso(edit_iso: str, prev_iso: str | None) -> bool:
+    if prev_iso is None:
+        return True
+    if edit_iso == prev_iso:
+        return False
+    try:
+        return parse_utc_iso(edit_iso) > parse_utc_iso(prev_iso)
+    except ValueError:
+        return edit_iso > prev_iso
+
+
 def _keep_known(current: _EnumT, previous: _EnumT, unknown: _EnumT) -> _EnumT:
     return previous if current is unknown and previous is not unknown else current
 
@@ -830,6 +1229,11 @@ _LIFECYCLE_VERBS: dict[ActivityKind, str] = {
     ActivityKind.CLOSED: "closed",
     ActivityKind.MERGED: "merged",
     ActivityKind.REOPENED: "reopened",
+}
+_LIFECYCLE_TRIGGERS: dict[ActivityKind, WakeTrigger] = {
+    ActivityKind.CLOSED: WakeTrigger.CLOSED,
+    ActivityKind.MERGED: WakeTrigger.MERGED,
+    ActivityKind.REOPENED: WakeTrigger.REOPENED,
 }
 _BODY_TRUNCATED = "\n… [truncated]"
 _SESSION_ID = re.compile(r"[\w-]{1,128}", re.ASCII)

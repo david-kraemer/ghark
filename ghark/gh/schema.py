@@ -27,13 +27,16 @@ from ..models import (
     CheckState,
     CommentDetail,
     CommitDetail,
+    LabeledDetail,
     LifecycleDetail,
     Mergeability,
     MergeState,
     PullRequestRef,
     PullRequestSnapshot,
     PullRequestStatus,
+    ReadyForReviewDetail,
     ReviewDetail,
+    ReviewRequestedDetail,
     ReviewState,
     ThreadCommentDetail,
     TimelineDetail,
@@ -196,6 +199,24 @@ def _pending_review_ids(reviews: Any) -> frozenset[int]:
     )
 
 
+def _parse_optional_utc_iso(value: Any) -> datetime.datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    with contextlib.suppress(ValueError):
+        return parse_utc_iso(value)
+    return None
+
+
+def _requested_reviewer_name(value: Any) -> str:
+    if not isinstance(value, Mapping):
+        return ""
+    for key in ("login", "name"):
+        name = value.get(key)
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    return ""
+
+
 _Str = Annotated[str, BeforeValidator(lambda v: v if isinstance(v, str) else "")]
 _OptInt = Annotated[
     int | None, BeforeValidator(lambda v: v if type(v) is int else None)
@@ -203,6 +224,9 @@ _OptInt = Annotated[
 _BigInt = Annotated[int | None, BeforeValidator(_parse_bigint)]
 _Bool = Annotated[bool, BeforeValidator(bool)]
 _IsoUtc = Annotated[datetime.datetime, BeforeValidator(parse_utc_iso)]
+_OptIsoUtc = Annotated[
+    datetime.datetime | None, BeforeValidator(_parse_optional_utc_iso)
+]
 _RawList = Annotated[
     list[Any], BeforeValidator(lambda v: list(v) if isinstance(v, list) else [])
 ]
@@ -384,6 +408,36 @@ class _LifecycleEventNode(_WireModel):
         return LifecycleDetail(_LIFECYCLE_EVENTS[self.typename], self.actor)
 
 
+class _ReviewRequestedEventNode(_WireModel):
+    typename: Literal["ReviewRequestedEvent"] = Field(alias="__typename")
+    actor: _Str = Field(default="", validation_alias=AliasPath("actor", "login"))
+    requested_reviewer: Annotated[str, BeforeValidator(_requested_reviewer_name)] = (
+        Field(default="", alias="requestedReviewer")
+    )
+
+    def to_detail(self) -> ReviewRequestedDetail:
+        return ReviewRequestedDetail(
+            actor=self.actor, requested_reviewer=self.requested_reviewer
+        )
+
+
+class _ReadyForReviewEventNode(_WireModel):
+    typename: Literal["ReadyForReviewEvent"] = Field(alias="__typename")
+    actor: _Str = Field(default="", validation_alias=AliasPath("actor", "login"))
+
+    def to_detail(self) -> ReadyForReviewDetail:
+        return ReadyForReviewDetail(actor=self.actor)
+
+
+class _LabeledEventNode(_WireModel):
+    typename: Literal["LabeledEvent"] = Field(alias="__typename")
+    actor: _Str = Field(default="", validation_alias=AliasPath("actor", "login"))
+    label: _Str = Field(default="", validation_alias=AliasPath("label", "name"))
+
+    def to_detail(self) -> LabeledDetail:
+        return LabeledDetail(label=self.label, actor=self.actor)
+
+
 class _CheckRunNode(_WireModel):
     typename: Literal["CheckRun"] = Field(alias="__typename")
     name: _Str = ""
@@ -415,6 +469,7 @@ class _StatusContextNode(_WireModel):
 class _ReviewCommentNode(_WireModel):
     id: _PositiveInt
     created_at: _IsoUtc
+    updated_at: _OptIsoUtc = None
     body: _Str = ""
     actor: _Str = Field(default="", validation_alias=AliasPath("user", "login"))
     pull_request_review_id: _OptInt = None
@@ -437,6 +492,7 @@ class _ReviewCommentNode(_WireModel):
             diff_hunk=self.diff_hunk,
             url=self.html_url,
             created_at=self.created_at,
+            updated_at=self.updated_at,
         )
 
 
@@ -497,7 +553,10 @@ _TimelineNode: TypeAlias = Annotated[
     _PullRequestCommitNode
     | _PullRequestReviewNode
     | _IssueCommentNode
-    | _LifecycleEventNode,
+    | _LifecycleEventNode
+    | _ReviewRequestedEventNode
+    | _ReadyForReviewEventNode
+    | _LabeledEventNode,
     Field(discriminator="typename"),
 ]
 _CheckContextNode: TypeAlias = Annotated[
