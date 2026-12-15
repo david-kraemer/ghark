@@ -37,8 +37,9 @@ Layer 0 (Pure Domain):         models.py
 Specific module rules:
 
 - **`models.py` (Layer 0)**: Zero internal imports, stdlib only. Contains only
-  frozen `slots=True` data records, enums, parsers, and pure functions
-  (including shared `normalize_reviewers`, `PullRequestRef.sort_key`, and
+  frozen `slots=True` data records (with polymorphic `_Detail` payloads),
+  enums, parsers, and pure functions (including shared `normalize_reviewers`,
+  `coerce_enum`, `parse_utc_iso`, `PullRequestRef.sort_key`, and
   agent-signature predicates). Must never perform I/O, read `os.environ`, or
   read wall-clock time (`datetime.now`).
 - **`session.py` (Layer 1)**: Imports only `models.py` and stdlib. No
@@ -63,9 +64,10 @@ Specific module rules:
 - **`gh/schema.py` (Layer 2)**: Pydantic v2 wire-response models for GitHub
   GraphQL and REST payloads (the inbound mirror of `gh/gql.py`), reusing
   `models.coerce_enum`. Imports only `pydantic`, `models.py`, and stdlib.
-- **`store.py` (Layer 2)**: Uses `pydantic` and `models.coerce_enum` for
-  versioned `.state.json` schema validation, imports only `models.py` and
-  `wake.write_text_atomic` internally (never `gh.*`), and takes
+- **`store.py` (Layer 2)**: Uses `pydantic`, `models.coerce_enum`, and
+  `models.parse_utc_iso` for versioned `.state.json` schema validation (and
+  exports `format_validation_error` for `server.py`), imports only `models.py`
+  and `wake.write_text_atomic` internally (never `gh.*`), and takes
   `state_dir: pathlib.Path` explicitly rather than reading `os.environ`
   directly.
 - **`gh/client.py` / `channel.py` / `discovery.py` (Layer 2)**: Own external
@@ -254,17 +256,51 @@ silently drop events.
 ### C9. Code Craft, Module Layout, and Library Boundaries
 
 `ghark/gh/gql.py` is the reference exemplar for module structure and Python style
-across the codebase:
+across the codebase. Every contributor and coding agent should read both
+[DESIGN.md](DESIGN.md) and this document before designing or editing code:
 
-- **Top-down ("newspaper") organization**: Every module opens with its public
-  API, primary domain types, and high-level entry points. Private helpers,
-  internal wire/disk schemas, low-level constants, and regexes live at the
-  bottom.
-- **Composable domain vocabulary over procedural soup**: Express concepts in
-  small, parameterized functions and named frozen dataclasses—never positional
-  multi-tuples, sparse 15+ field optional bags, deeply nested LISP-style
-  constructor trees, or 5-argument helper chains when a cohesive object owns the
-  context.
+- **True newspaper (top-down) organization**: Open any module and understand
+  its public API, core domain types, and high-level story within the first
+  screenful; wire/disk schemas, private helpers, internal constants, and
+  regexes live below. Do **not** fake top-down layout by stacking thin
+  pass-through wrappers above the real types so a reader has to scroll hundreds
+  of lines to see the data shapes.
+- **Flat control flow & explicit temporaries**: Treat indentation ≥ 4 levels
+  (16 spaces) as a readability smell and separate its two causes:
+  - *Control-flow depth* ("how many branches can a function conceivably
+    enter?"): flatten via early returns, polymorphic methods on domain types,
+    or a missing cohesive abstraction (`SessionService`, `BackoffPolicy`,
+    `_PollOutcome.merge()`).
+  - *Expression wrapping* ("making the reader's life harder by refusing
+    temporary variables"): bind crisp local variables instead of deeply nested
+    comprehensions, generator chains, or multi-line boolean expressions.
+  - **Never game McCabe (`max-complexity = 10`)** by slicing one stateful loop
+    into private micro-helpers that shuttle raw 4-tuples or mutable
+    accumulators. Hitting complexity 8–10 is a signal to simplify the control
+    flow or introduce a real abstraction.
+- **Zero double-modeling & polymorphism over switchboards**:
+  - Do not maintain parallel mirror types that only copy fields across layers
+    (no duplicate DTO dataclasses beside frozen Pydantic wire models, no
+    single-field GraphQL path wrappers when Pydantic `AliasPath` handles
+    nesting directly, no `ReviewComment` beside `ThreadCommentDetail` or
+    `Baseline` beside `WatchState`).
+  - Put event-specific behavior (`bounded`, `is_actionable`, `summary_text`,
+    `wire_fields`) directly on `_Detail` subclasses rather than repeating
+    external `match self.detail:` switchboards—adding a new event variant
+    should touch one self-contained dataclass.
+  - Never add trivial pass-through coercers (`def _coerce_bool(v): return bool(v)`);
+    pass stdlib callables (`bool`) directly to `BeforeValidator`.
+  - Refactoring/simplification passes must actually shrink or flatten the code;
+    never stack a new abstraction layer without deleting the old one beneath.
+- **Clean package re-exports & consistent boundary naming**:
+  - Subpackage `__init__.py` files (`ghark/gh/__init__.py`) consist solely of
+    `from .<mod> import *` re-exports while each submodule controls its own
+    public surface via `__all__`. Never define classes or logic in `__init__.py`,
+    and keep `ghark/__init__.py` strictly empty (`C1`).
+  - Name wire-boundary parsers consistently by source (`gql_parse_*`,
+    `rest_parse_*` mirroring `gh/gql.py`'s `gql_*` builders) and export only
+    symbols with real callers (plus explicit parity constants like
+    `TIMELINE_TYPENAMES`).
 - **Proven libraries over handrolling (within C1's layer boundary)**:
   - In **Layers 2–4**, use `graphql-query` for outbound GraphQL, `pydantic` for
     GitHub response models, `.state.json` persistence, and MCP tool
@@ -277,15 +313,17 @@ across the codebase:
     hacks).
 - **Single source of truth for shared primitives**: Atomic file writes
   (`write_text_atomic`), reviewer normalization (`normalize_reviewers`),
-  tolerant enum coercion, canonical `PullRequestRef.sort_key`, and package
-  version metadata (`importlib.metadata`) each live in one place—no duplicated
-  variants across modules.
+  tolerant enum coercion (`coerce_enum`), ISO UTC parsing (`parse_utc_iso`),
+  Pydantic validation error formatting (`format_validation_error`), canonical
+  `PullRequestRef.sort_key`, agent-signature predicates, and package version
+  metadata (`package_version`) each live in one place—no duplicated variants
+  across modules.
 
 ---
 
 ## Implementation Roadmap (`1 → 2 → 3 → 3.5 → 4`)
 
-### Track 1: Rich `pending_events` and Domain Cleanups
+### Track 1: Rich `pending_events` and Domain Cleanups *(Completed)*
 
 **Goal**: Make every wake immediately actionable in a single `pending_events`
 call—eliminating the extra `gh api` / `gh pr view` / `gh pr checks` round-trips
@@ -333,7 +371,7 @@ recent bug-fix pass.
 
 ---
 
-### Track 2: Zero-Waste Polling and Rate-Limit Resilience
+### Track 2: Zero-Waste Polling and Rate-Limit Resilience *(Completed)*
 
 **Goal**: Slash idle GitHub API consumption across single- and multi-session
 workloads, eliminate rate-limit hammering, and tighten waiter efficiency.
@@ -373,7 +411,7 @@ batch-window follow-ups poll only active PRs; all tests pass.
 
 ---
 
-### Track 3: Commit-on-Drain Persistence, Worktrees, and JSON Wake Flag
+### Track 3: Commit-on-Drain Persistence, Worktrees, and JSON Wake Flag *(Completed)*
 
 **Goal**: Eliminate offline review loss across sleep/restarts, make git
 worktrees work out of the box, and move `.pending` to a versioned JSON protocol.
@@ -414,86 +452,64 @@ files degrade cleanly without crashing.
 
 ---
 
-### Track 3.5: Typed Boundaries, Module Splits, and Craft Alignment
+### Track 3.5: Typed Boundaries, Module Splits, and Craft Alignment *(Completed)*
 
-**Goal**: Take the principles established in `gql.py` and `C9` to their logical
-conclusion across the entire codebase *before* Track 4 expands the event model,
-GraphQL queries, MCP tools, and CLI surface—eliminating handrolled wire
-scraping, sparse event bags, parameter-threading soup, and inverted module
-layouts.
+**Goal**: Take the principles established in `gh/gql.py` and `C9` to their
+logical conclusion across the entire codebase *before* Track 4 expands the
+event model, GraphQL queries, MCP tools, and CLI surface—eliminating handrolled
+wire scraping, sparse event bags, double-modeling, parameter-threading soup,
+deep nesting, and inverted module layouts.
 
-**Changes** (each an atomic commit):
+**Shipped changes**:
 
-1. **Typed event payloads & shared domain primitives (`models.py`, `session.py`, `config.py`, `discovery.py`, `store.py`)**:
-   - Replace `ActivityEvent`'s 17-field sparse bag and `TimelineEntry` /
-     `SnapshotChange` pre-formatted prose with a closed stdlib frozen-dataclass
-     `ActivityDetail` union (`CommitDetail`, `CommentDetail`, `ReviewDetail`,
+1. **Polymorphic typed event payloads & shared domain primitives (`models.py`, `session.py`, `config.py`, `discovery.py`, `store.py`)**:
+   - Replaced `ActivityEvent`'s 17-field sparse bag, `TimelineEntry`, and
+     `SnapshotChange` pre-formatted prose with closed frozen `_Detail`
+     subclasses (`CommitDetail`, `CommentDetail`, `ReviewDetail`,
      `ThreadCommentDetail`, `ChecksDetail`, `MergeabilityDetail`,
-     `LifecycleDetail`) and `ReviewState(StrEnum)`.
-   - Keep `ActivityEvent` as a thin frozen envelope (`pr`, `snapshot`, `detail`,
-     `actionable`) so `for_reviewers()`, Track 4's trigger evaluator, and
-     boundary formatting (`summary`, `as_dict()`) use exhaustive structural
-     `match` over real enums and fields—never pre-formatted strings or string
-     comparisons like `review_state == "DISMISSED"`.
-   - Centralize `normalize_reviewers()` and canonical `PullRequestRef.sort_key`
-     (case-insensitive, numeric PR order) in `models.py`, removing copies in
-     `config.py`, `session.py`, `discovery.py`, and `store.py`.
+     `LifecycleDetail`) and `ReviewState(StrEnum)`, with polymorphic
+     `bounded()`, `is_actionable()`, `summary_text()`, and `wire_fields()`
+     methods directly on the detail types (eliminating external `match`
+     switchboards).
+   - Collapsed redundant mirror concepts: `ReviewComment` into
+     `ThreadCommentDetail` and `Baseline` into `WatchState` (`WatchState.initial`).
+   - Centralized `normalize_reviewers()`, `coerce_enum()`, `parse_utc_iso()`,
+     and canonical `PullRequestRef.sort_key` in `models.py`.
 
-2. **Restructure GitHub & git adapters into `ghark/gh/` (`gh/{__init__,git,gql,schema,client}.py`, `config.py`, `discovery.py`, `store.py`, `watcher.py`, `server.py`)**:
-   - Create `ghark/gh/` with a zero-import `gh/__init__.py` (defining only
-     package-level `GitHubError`, so `gh.git` stays lightweight and decoupled
-     from `gh.client`).
-   - Move `ghark/gql.py` → `ghark/gh/gql.py`.
-   - Extract `ghark/gh/git.py` (`git*`, `gh*`, `github_token`), breaking the
-     `config.py → gh.client` and `discovery.py → gh.client` subprocess coupling.
-   - Add `ghark/gh/schema.py` with Pydantic v2 wire-response models (inbound
-     mirror of `gh/gql.py`), replacing ~230 lines of handrolled `_str` /
-     `_dict` / `_dict_nodes` dict-scraping. Validate list nodes individually
-     via `TypeAdapter` to preserve `C4` cursor-advancing fault isolation, share
-     one tolerant-enum validator with `store.py`, and add a unit test asserting
-     every `__typename` requested in `gh/gql.py` has a matching response schema.
-   - Replace `ghark/github.py` with lean `ghark/gh/client.py`: replace raw 3-
-     and 4-tuples (`_post_graphql`, `_graphql_batch`, `_review_comment_records`)
-     with frozen `_GraphqlResponse` and `_CommentPage` records, decompose
-     `_finish_observation()` into focused steps, follow top-down layout, and
-     source version metadata from `importlib.metadata`.
+2. **Clean `ghark/gh/` package & top-level `ghark/git.py` (`git.py`, `gh/{__init__,gql,schema,client}.py`, `config.py`, `discovery.py`, `store.py`, `watcher.py`, `server.py`)**:
+   - Extracted local `git` / `gh` subprocess helpers and `github_token()` into
+     top-level `ghark/git.py` (stdlib + `anyio` only), decoupling `config.py`
+     and `discovery.py` from `gh.*`.
+   - Made `ghark/gh/__init__.py` pure `from .client import *`, `from .gql import *`,
+     `from .schema import *` re-exports controlled by each submodule's `__all__`.
+   - Built `ghark/gh/schema.py` with frozen Pydantic v2 wire models using
+     `AliasPath` and per-node fault isolation (`_parse_items`), named
+     consistently (`gql_parse_*`, `rest_parse_*`) and parity-tested against
+     `gh/gql.py` (`TIMELINE_TYPENAMES`, `CHECK_CONTEXT_TYPENAMES`).
+   - Flattened `ghark/gh/client.py` with `_GraphqlResponse`, `_CommentPage`,
+     unified `_run_chunk`, decomposed `_finish_observation()`, and
+     `package_version()` sourced from `importlib.metadata`.
 
 3. **`SessionService` + Pydantic MCP tool schemas + top-down layout (`server.py`)**:
-   - Extract a cohesive `SessionService` owning `(state, github, settings,
-     claude_session, state_dir, persister, discovered)` with methods
-     `restore()`, `discover()`, `subscribe()`, `unsubscribe()`,
-     `subscriptions()`, and `pending_events()`—deleting the 6-argument helper
-     threading and dual `if persister is not None:` branches.
-   - Replace handrolled `TOOLS` JSON-Schema dicts and raw `arguments["pr"]`
-     indexing with Pydantic input/output models over low-level `Server`
-     (preserving public `experimental_capabilities={"claude/channel": {}}`
-     without touching `FastMCP._mcp_server`), turning invalid tool arguments
-     into clean MCP tool errors.
-   - Reorder `server.py` top-down (`main` → `serve` → `create_server` →
-     `SessionService` → tool schemas & helpers).
+   - Extracted cohesive `SessionService` owning session subscriptions,
+     persistence, discovery, wake-flag clearing, and tool dispatch—eliminating
+     6-arg helper threading and dual `persister` branches.
+   - Replaced handrolled `TOOLS` JSON-Schema dicts with Pydantic input models
+     over low-level `Server` (preserving public
+     `experimental_capabilities={"claude/channel": {}}`) and reordered
+     `server.py` top-down (`main` → `serve` → `create_server` → `SessionService`).
 
 4. **Craft & top-down alignment across remaining modules (`watcher.py`, `store.py`, `wake.py`, `hooks.py`, `discovery.py`)**:
-   - `watcher.py`: Top-down layout (`PullRequestPoller` and extracted pure
-     `BackoffPolicy` first); make `_PollOutcome` a monoid (`.merge()`) to
-     eliminate the 8-accumulator loop in `_record_batch_results()`; replace
-     `hasattr(self.github, "viewer_login")` with a typed `Protocol`.
-   - `store.py` & `wake.py`: Top-down layout in `store.py` (`SavedSession`,
-     `state_file`, `save_session`, `load_session` first), consolidate
-     `_SessionEnvelope` / `_SavedSessionSchema` using `Literal[1]` for
-     `version`, and share one Layer 1 stdlib `write_text_atomic()` across
-     `wake.py`, `store.py`, and Track 4's `cli.py`.
-   - `hooks.py` & `discovery.py`: Replace positional 2-/4-tuples in `hooks.py`
-     with frozen `_Heredoc`, `_HeredocSpec`, `_ApiField`, and `_ApiRequest`
-     dataclasses; enforce top-down ordering in both modules.
+   - `watcher.py`: Top-down layout (`PullRequestPoller` + extracted pure
+     `BackoffPolicy`), monoidal `_PollOutcome.merge()`, and typed `_PollClient(Protocol)`.
+   - `store.py` & `wake.py`: Top-down layouts, single Layer 1
+     `write_text_atomic()`, shared `format_validation_error()`, and flattened
+     lease/sweep helpers.
+   - `hooks.py` & `discovery.py`: Top-down layouts and frozen `_Heredoc`,
+     `_HeredocSpec`, `_ApiField`, and `_ApiRequest` dataclasses replacing raw
+     2-/4-tuples.
 
 **Constraints exercised**: C1, C2, C4, C7, C8, C9.
-
-**Done when**: Every module follows top-down layout (`gh/gql.py` exemplar);
-`gh/client.py` has zero manual dict-scraping or raw multi-tuples and no longer
-owns `git`/`gh` subprocesses; `ActivityEvent` carries typed `ActivityDetail`
-payloads with zero pre-formatted prose on creation; `server.py` has zero
-handrolled JSON-Schema dicts or dual `persister` branches; strict `ruff` and
-all tests pass cleanly.
 
 ---
 
@@ -526,14 +542,14 @@ remove manual JSON setup friction.
    - Recognize an optional invisible HTML marker (`<!-- ghark:agent -->`)
      alongside `CLAUDE_SIGNATURE` in the shared `has_agent_signature()` helper
      so Codex and other agents can reply without self-wake loops.
-3. **Setup, diagnostics, and inspection (`cli.py`, `server.py`, `gh/git.py`)**:
+3. **Setup, diagnostics, and inspection (`cli.py`, `server.py`, `git.py`)**:
    - Build `cli.py` with `typer` (defaulting to `serve` for backwards
      compatibility):
      - `ghark setup`: Idempotently installs/updates `ghark`'s Claude Code hooks
        in `~/.claude/settings.json` (or `--project`) via shared
        `write_text_atomic()` using direct console-script paths rather than
        `uv run` to eliminate per-call `uv` overhead and venv lock contention.
-     - `ghark doctor`: Uses `gh/git.py` and state inspection to check GitHub
+     - `ghark doctor`: Uses `git.py` and state inspection to check GitHub
        auth/token scopes, `gh` availability, hook wiring, state dir permissions,
        and active leases.
    - Optional `poll_now` / `status` MCP tools on `SessionService` (trigger an

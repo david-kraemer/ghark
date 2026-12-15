@@ -25,26 +25,87 @@ webhooks or open a network listener.
 
 ## State boundary
 
-The GitHub adapter translates responses into frozen domain records. A snapshot
-computes inferred changes in a distinct `SnapshotChange` type. `WatchState`
-filters overlapping comments, creates activity events, and returns its next
-immutable value. `ActivityEvent` and `ChannelMessage` own event formatting and
-serialization. `SessionState` owns the mutable subscription map, committed checkpoint map, and
-unread queue. Its verbs add or remove a watch, record a poll, and drain pending
-events. `ghark.store` atomically persists committed checkpoints to
-`<session ID>.state.json` on `subscribe`, `unsubscribe`, and drain—never on
-`poll()`. The poller coordinates API reads and delivery; it does not own a
-second copy of session state. State transitions contain no `await`; one event
-loop serializes their mutations. A poll result is discarded if its watch was
-removed while the API request was in flight.
+The GitHub package (`ghark.gh`) translates responses into frozen domain records
+via declarative GraphQL builders (`gh/gql.py`) and Pydantic v2 wire schemas
+(`gh/schema.py`, using `AliasPath` and per-node fault isolation).
+`PullRequestSnapshot` computes inferred transitions directly as typed
+`ActivityDetail` payloads (`CommitDetail`, `ChecksDetail`, `MergeabilityDetail`,
+`LifecycleDetail`) with zero pre-formatted prose on creation. `WatchState`
+filters overlapping `ThreadCommentDetail` review comments, creates frozen
+`ActivityEvent` envelopes, and returns its next immutable value. Each
+`ActivityDetail` subtype owns its own bounding, actionability, summary text,
+and wire fields, while `ActivityEvent` and `ChannelMessage` format strictly at
+output boundaries.
+
+`SessionState` owns the mutable subscription map, committed checkpoint map, and
+unread queue. Its verbs add or remove a watch (`subscribe(watch)` taking a
+`WatchState` directly from `GitHubClient.baseline(pr)`), record a poll, and
+drain pending events. `SessionService` (in `server.py`) is the single cohesive
+controller for MCP tool dispatch (validated with Pydantic input schemas),
+persistence, startup discovery, and wake-flag clearing. `ghark.store`
+atomically persists committed checkpoints to `<session ID>.state.json` on
+`subscribe`, `unsubscribe`, and drain—never on `poll()`—sharing
+`wake.write_text_atomic()`. `PullRequestPoller` and `BackoffPolicy` (in
+`watcher.py`) coordinate API reads, backoff scheduling, and delivery without
+holding a second copy of session state. State transitions contain no `await`;
+one event loop serializes their mutations. A poll result is discarded if its
+watch was removed while the API request was in flight.
 
 `GitHubClient` owns the HTTP connection and a bounded transport cache of REST
-review-comment ETags. `ClaudeChannel` owns the active MCP transport. These
-resource lifecycles are mutable by nature and stay separate from PR state. No
-domain memoization cache is needed. Seen review comment IDs last for the life
-of the watch. They cover the REST cursor overlap and edits to reported
-comments, so each comment is reported once. This is session correctness state,
-not a performance cache.
+review-comment ETags. `ClaudeChannel` owns the active MCP transport. Local
+`git` and `gh` subprocess helpers live in top-level `ghark/git.py` (stdlib +
+`anyio` only) so configuration and discovery never depend on the HTTP client.
+These resource lifecycles stay separate from PR state. No domain memoization
+cache is needed. Seen review comment IDs last for the life of the watch. They
+cover the REST cursor overlap and edits to reported comments, so each comment
+is reported once. This is session correctness state, not a performance cache.
+
+## Module architecture and code principles
+
+`ghark` enforces an acyclic five-layer dependency hierarchy (detailed with full
+invariants `C1`–`C9` in [ROADMAP.md](ROADMAP.md)):
+
+```text
+Layer 4 (Composition / CLI):   __main__.py, server.py, cli.py (planned)
+Layer 3 (Coordination):        watcher.py
+Layer 2 (Adapters & Config):   gh/{client,schema,gql}.py, git.py,
+                               channel.py, discovery.py, store.py, config.py
+Layer 1 (Core State & Stdlib): session.py, wake.py, hooks.py
+Layer 0 (Pure Domain):         models.py
+```
+
+Core engineering principles governing all modules:
+
+- **Zero-dependency hook hot path**: `ghark/__init__.py` stays empty and
+  `models.py`, `session.py`, `wake.py`, and `hooks.py` stay strictly
+  stdlib-only so short-lived Claude Code hooks never pay third-party import
+  latency.
+- **Clean package re-exports**: Subpackage `__init__.py` files (such as
+  `ghark/gh/__init__.py`) contain only `from .<mod> import *` re-exports; each
+  submodule controls its own public API via `__all__`.
+- **True newspaper (top-down) layout**: Open any module and understand its
+  public story, domain concepts, and entry points in the first screenful; wire
+  schemas, private helpers, constants, and regexes live below. `ghark/gh/gql.py`
+  is the style exemplar. Never fake top-down layout by putting a wall of thin
+  forwarding wrappers above the real types.
+- **Flat control flow and explicit temporaries**: Keep indentation shallow
+  (treat ≥ 4 levels / 16 spaces as a smell). Separate *control-flow branching
+  depth* (flatten with early returns, polymorphism, or cohesive abstractions
+  like `SessionService` and `BackoffPolicy`) from *expression wrapping* (bind
+  crisp temporary variables instead of deeply nested comprehensions or boolean
+  chains). Never game `ruff`'s McCabe cap (`max-complexity = 10`) by slicing a
+  stateful loop into private helpers that shuttle raw tuples or accumulators.
+- **Zero double-modeling and canonical internal data**: Do not maintain
+  parallel mirror types that only copy fields across layers—use frozen Pydantic
+  wire models with `AliasPath` in `gh/schema.py`, pass stdlib callables like
+  `bool` directly instead of trivial coercer wrappers, put event-specific
+  behavior on `_Detail` subclasses instead of external `match` switchboards,
+  and render/format strings strictly at output and wire edges.
+- **Single source of truth for shared primitives**: `write_text_atomic`,
+  `normalize_reviewers`, `coerce_enum`, `parse_utc_iso`,
+  `format_validation_error`, `PullRequestRef.sort_key`,
+  `has_agent_signature`/`contains_agent_signature`, and `package_version` each
+  live in one module.
 
 ## Data flow
 
