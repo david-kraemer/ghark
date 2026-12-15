@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import enum
+import functools
+import inspect
 import logging
 import logging.handlers
 import os
@@ -13,8 +14,8 @@ import signal
 import sys
 import time
 import types
-from collections.abc import AsyncIterator, Iterator, Sequence
-from typing import Any
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from typing import Any, TypeAlias
 
 import anyio
 from mcp.server.lowlevel import Server
@@ -129,54 +130,29 @@ def create_server(
     if should_discover:
         service.discovered = anyio.Event()
 
-    async def startup_discover() -> None:
-        try:
-            candidates = _working_dir_candidates(settings.working_dir)
-            await service.discover(settings.project_dir, working_dir=candidates)
-        finally:
-            service.discovered.set()
-
-    @contextlib.asynccontextmanager
-    async def lifespan(_: Server) -> AsyncIterator[None]:
-        async with anyio.create_task_group() as tasks:
-            tasks.start_soon(poller.run)
-            if should_discover:
-                tasks.start_soon(startup_discover)
-            try:
-                yield
-            finally:
-                tasks.cancel_scope.cancel()
-
+    lifespan = functools.partial(
+        _server_lifespan,
+        poller=poller,
+        service=service,
+        settings=settings,
+        discover=should_discover,
+    )
     server = Server(
         "ghark",
         version=__version__,
         instructions=SERVER_INSTRUCTIONS,
         lifespan=lifespan,
     )
-
-    def attach_channel() -> None:
-        with contextlib.suppress(LookupError):
-            channel.attach(server.request_context.session)
-
-    default_ping = server.request_handlers.get(PingRequest)
-    if default_ping is not None:
-
-        async def handle_ping(request: PingRequest) -> ServerResult:
-            attach_channel()
-            return await default_ping(request)
-
-        server.request_handlers[PingRequest] = handle_ping
+    _wrap_ping_handler(server, channel)
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
-        attach_channel()
-        return _TOOLS
+        _attach_channel(server, channel)
+        return _MCP_TOOLS
 
     @server.call_tool()
-    async def call_tool(
-        name: str, arguments: dict[str, Any] | None
-    ) -> dict[str, Any] | CallToolResult:
-        attach_channel()
+    async def call_tool(name: str, arguments: dict[str, Any] | None) -> _ToolResult:
+        _attach_channel(server, channel)
         return await service.dispatch(name, arguments)
 
     return server
@@ -218,6 +194,18 @@ class SessionService:
             self.state_dir,
         )
         return True
+
+    async def startup_discover(
+        self,
+        project_dir: pathlib.Path,
+        working_dir: pathlib.Path | None = None,
+    ) -> None:
+        """Run startup discovery and signal completion regardless of outcome."""
+        try:
+            candidates = _working_dir_candidates(working_dir)
+            await self.discover(project_dir, working_dir=candidates)
+        finally:
+            self.discovered.set()
 
     async def discover(
         self,
@@ -312,17 +300,23 @@ class SessionService:
         if uncommitted:
             self._dirty = True
         self._flush_state()
-        if self.claude_session is not None:
-            try:
-                clear_flag(self.claude_session, state_dir=self.state_dir)
-            except OSError:
-                logger.exception(
-                    "Could not clear the wake flag for %s", self.claude_session
-                )
+        if self.claude_session is None:
+            return batch.as_dict()
+        try:
+            clear_flag(self.claude_session, state_dir=self.state_dir)
+        except OSError:
+            logger.exception(
+                "Could not clear the wake flag for %s", self.claude_session
+            )
         return batch.as_dict()
 
     def status(self) -> dict[str, Any]:
         """Inspect active watches, pending queue counts, and poller backoff state."""
+        pending_triggers = {
+            str(trigger): [str(pr) for pr in prs]
+            for trigger, prs in self.state.pending_triggers().items()
+        }
+        watches = [self._watch_status(watch) for watch in self.state.subscriptions()]
         return {
             "host": self.host,
             "claude_session": self.claude_session,
@@ -330,17 +324,12 @@ class SessionService:
             "default_wake_on": sorted(self.state.wake_on),
             "pending_events": self.state.pending_count(),
             "dropped_events": self.state.dropped_count(),
-            "pending_triggers": {
-                str(trigger): [str(pr) for pr in prs]
-                for trigger, prs in self.state.pending_triggers().items()
-            },
-            "watches": [
-                self._watch_status(watch) for watch in self.state.subscriptions()
-            ],
+            "pending_triggers": pending_triggers,
+            "watches": watches,
             "poller": self.poller.status_dict() if self.poller is not None else None,
         }
 
-    async def poll_now(self) -> dict[str, Any] | CallToolResult:
+    async def poll_now(self) -> _ToolResult:
         """Immediately poll all watched pull requests without waiting."""
         if self.poller is None:
             return _tool_error("Poller is not attached.")
@@ -348,40 +337,24 @@ class SessionService:
 
     async def dispatch(
         self, name: str, arguments: dict[str, Any] | None
-    ) -> dict[str, Any] | CallToolResult:
-        args = {} if arguments is None else arguments
+    ) -> _ToolResult:
+        spec = _TOOL_REGISTRY.get(name)
+        if spec is None:
+            return _tool_error(f"Unknown tool: {name!r}")
+        raw_args = {} if arguments is None else arguments
         try:
-            return await self._call_tool(_ToolName(name), args)
+            parsed = spec.args_model.model_validate(raw_args)
+            result = spec.handler(self, parsed)
+            return await result if inspect.isawaitable(result) else result
         except ValidationError as exc:
             return _tool_error(_format_validation_error(exc))
         except (ValueError, GitHubError) as exc:
             return _tool_error(str(exc))
 
-    async def _call_tool(
-        self, tool: _ToolName, args: dict[str, Any]
-    ) -> dict[str, Any] | CallToolResult:
-        match tool:
-            case _ToolName.SUBSCRIBE:
-                parsed = _SubscribeArgs.model_validate(args)
-                return await self.subscribe(
-                    parsed.pr, wake_on=parsed.wake_on, reviewers=parsed.reviewers
-                )
-            case _ToolName.UNSUBSCRIBE:
-                return self.unsubscribe(_PrArgs.model_validate(args).pr)
-            case _ToolName.SUBSCRIPTIONS:
-                _EmptyArgs.model_validate(args)
-                with anyio.move_on_after(DISCOVERY_WAIT_SECONDS):
-                    await self.discovered.wait()
-                return self.subscriptions()
-            case _ToolName.PENDING_EVENTS:
-                _EmptyArgs.model_validate(args)
-                return self.pending_events()
-            case _ToolName.STATUS:
-                _EmptyArgs.model_validate(args)
-                return self.status()
-            case _ToolName.POLL_NOW:
-                _EmptyArgs.model_validate(args)
-                return await self.poll_now()
+    async def _subscriptions_when_ready(self) -> dict[str, Any]:
+        with anyio.move_on_after(DISCOVERY_WAIT_SECONDS):
+            await self.discovered.wait()
+        return self.subscriptions()
 
     def _watch_status(self, watch: WatchState) -> dict[str, Any]:
         reviewers = watch.policy.effective_reviewers(self.state.reviewers)
@@ -448,11 +421,12 @@ class SessionService:
                 )
                 return False
             logger.exception("Discovery could not subscribe to %s", pr)
+            return True
         except Exception:
             logger.exception("Discovery could not subscribe to %s", pr)
-        else:
-            if result["status"] == "subscribed":
-                subscribed.append(pr)
+            return True
+        if result["status"] == "subscribed":
+            subscribed.append(pr)
         return True
 
     def _save_change(self) -> None:
@@ -479,16 +453,12 @@ class SessionService:
         self._dirty = False
 
 
-# --- MCP tool schemas & process helpers ---------------------------------------
+# --- MCP tool registry & server wiring helpers --------------------------------
 
-
-class _ToolName(enum.StrEnum):
-    SUBSCRIBE = "subscribe"
-    UNSUBSCRIBE = "unsubscribe"
-    SUBSCRIPTIONS = "subscriptions"
-    PENDING_EVENTS = "pending_events"
-    STATUS = "status"
-    POLL_NOW = "poll_now"
+_ToolResult: TypeAlias = dict[str, Any] | CallToolResult
+_ToolHandler: TypeAlias = Callable[
+    [SessionService, Any], _ToolResult | Awaitable[_ToolResult]
+]
 
 
 class _ToolArgs(BaseModel):
@@ -521,40 +491,107 @@ class _EmptyArgs(_ToolArgs):
     pass
 
 
-def _tool(name: _ToolName, description: str, args: type[_ToolArgs]) -> Tool:
-    return Tool(
-        name=name, description=description, inputSchema=args.model_json_schema()
-    )
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ToolSpec:
+    name: str
+    description: str
+    args_model: type[_ToolArgs]
+    handler: _ToolHandler
+
+    def to_mcp_tool(self) -> Tool:
+        return Tool(
+            name=self.name,
+            description=self.description,
+            inputSchema=self.args_model.model_json_schema(),
+        )
 
 
-_TOOLS = [
-    _tool(
-        _ToolName.SUBSCRIBE,
-        "Watch a GitHub pull request for new activity.",
-        _SubscribeArgs,
+_TOOL_SPECS: tuple[_ToolSpec, ...] = (
+    _ToolSpec(
+        name="subscribe",
+        description="Watch a GitHub pull request for new activity.",
+        args_model=_SubscribeArgs,
+        handler=lambda svc, args: svc.subscribe(
+            args.pr, wake_on=args.wake_on, reviewers=args.reviewers
+        ),
     ),
-    _tool(_ToolName.UNSUBSCRIBE, "Stop watching a pull request.", _PrArgs),
-    _tool(
-        _ToolName.SUBSCRIPTIONS,
-        "List pull requests watched by this session.",
-        _EmptyArgs,
+    _ToolSpec(
+        name="unsubscribe",
+        description="Stop watching a pull request.",
+        args_model=_PrArgs,
+        handler=lambda svc, args: svc.unsubscribe(args.pr),
     ),
-    _tool(
-        _ToolName.PENDING_EVENTS,
-        "Read pending events and report any events dropped at the queue limit.",
-        _EmptyArgs,
+    _ToolSpec(
+        name="subscriptions",
+        description="List pull requests watched by this session.",
+        args_model=_EmptyArgs,
+        handler=lambda svc, _args: svc._subscriptions_when_ready(),
     ),
-    _tool(
-        _ToolName.STATUS,
-        "Inspect active watches, pending queue counts, and poller backoff state.",
-        _EmptyArgs,
+    _ToolSpec(
+        name="pending_events",
+        description=(
+            "Read pending events and report any events dropped at the queue limit."
+        ),
+        args_model=_EmptyArgs,
+        handler=lambda svc, _args: svc.pending_events(),
     ),
-    _tool(
-        _ToolName.POLL_NOW,
-        "Immediately poll all watched pull requests without waiting.",
-        _EmptyArgs,
+    _ToolSpec(
+        name="status",
+        description=(
+            "Inspect active watches, pending queue counts, and poller backoff state."
+        ),
+        args_model=_EmptyArgs,
+        handler=lambda svc, _args: svc.status(),
     ),
-]
+    _ToolSpec(
+        name="poll_now",
+        description="Immediately poll all watched pull requests without waiting.",
+        args_model=_EmptyArgs,
+        handler=lambda svc, _args: svc.poll_now(),
+    ),
+)
+_TOOL_REGISTRY: dict[str, _ToolSpec] = {spec.name: spec for spec in _TOOL_SPECS}
+_MCP_TOOLS: list[Tool] = [spec.to_mcp_tool() for spec in _TOOL_SPECS]
+
+
+@contextlib.asynccontextmanager
+async def _server_lifespan(
+    _server: Server,
+    *,
+    poller: PullRequestPoller,
+    service: SessionService,
+    settings: Settings,
+    discover: bool,
+) -> AsyncIterator[None]:
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(poller.run)
+        if discover:
+            tasks.start_soon(
+                service.startup_discover,
+                settings.project_dir,
+                settings.working_dir,
+            )
+        try:
+            yield
+        finally:
+            tasks.cancel_scope.cancel()
+
+
+def _attach_channel(server: Server, channel: ClaudeChannel) -> None:
+    with contextlib.suppress(LookupError):
+        channel.attach(server.request_context.session)
+
+
+def _wrap_ping_handler(server: Server, channel: ClaudeChannel) -> None:
+    default_ping = server.request_handlers.get(PingRequest)
+    if default_ping is None:
+        return
+
+    async def handle_ping(request: PingRequest) -> ServerResult:
+        _attach_channel(server, channel)
+        return await default_ping(request)
+
+    server.request_handlers[PingRequest] = handle_ping
 
 
 def _ready_event() -> anyio.Event:

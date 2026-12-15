@@ -79,6 +79,9 @@ class SignatureHookCliTests(unittest.TestCase):
             "gh --repo owner/repo",
             "gh --repo=owner/repo",
             "gh -Rowner/repo",
+            "gh --hostname ghe.example.com",
+            "gh --hostname=ghe.example.com",
+            "gh --hostname ghe.example.com -R owner/repo",
         ):
             for subcommand in (
                 "pr comment 12",
@@ -90,6 +93,26 @@ class SignatureHookCliTests(unittest.TestCase):
                     self.assertEqual(
                         decision(f"{prefix} {subcommand} -b '{SIGNED}'"), "allow"
                     )
+
+    def test_global_hostname_flags_with_double_quoted_body(self) -> None:
+        self.assertEqual(
+            decision('gh --hostname ghe.example.com pr comment 1 --body "hello"'),
+            "deny",
+        )
+        self.assertEqual(
+            decision(f'gh --hostname ghe.example.com pr comment 1 --body "{SIGNED}"'),
+            "allow",
+        )
+        self.assertEqual(
+            decision('gh --hostname=ghe.example.com pr review 1 --comment -b "hello"'),
+            "deny",
+        )
+        self.assertEqual(
+            decision(
+                f'gh --hostname=ghe.example.com pr review 1 --comment -b "{SIGNED}"'
+            ),
+            "allow",
+        )
 
     def test_compound_command_checks_each_gh_call(self) -> None:
         command = f"cd repo && git push && gh pr comment 1 -b '{SIGNED}'\n"
@@ -489,6 +512,103 @@ class SignatureHookFailOpenTests(unittest.TestCase):
 
     def test_single_quoted_dollar_is_literal(self) -> None:
         self.assertEqual(decision("gh pr comment 1 --body 'costs $5'"), "deny")
+        self.assertEqual(decision("gh pr comment 1 --body '$BODY'"), "deny")
+        self.assertEqual(
+            decision(f"gh pr comment 1 --body '$BODY\n\n{SIGNED}'"), "allow"
+        )
+
+    def test_quote_aware_literal_text_not_tricked_by_other_single_quotes(self) -> None:
+        # Single-quoted '$BODY' elsewhere in the command must not make a
+        # double-quoted "$BODY" look single-quoted.
+        for command in (
+            "gh pr comment 1 --body \"$BODY\" --repo 'x' # '$BODY'",
+            "gh pr comment 1 --body \"$BODY\" --title '$BODY'",
+            "gh api repos/o/r/issues/1/comments -f body=\"$BODY\" -f extra='$BODY'",
+            'gh pr comment 1 --body "\\\\$BODY"',
+            'gh pr comment 1 --body "$(cat <<EOF\nhello $USER\nEOF\n)"',
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(ghark.hooks.unsigned_comment(command, "."))
+                self.assertEqual(decision(command), "allow")
+
+        # Escaped dollar signs and literal unquoted heredocs remain literal.
+        for command in (
+            'gh pr comment 1 --body "costs \\$5"',
+            "gh pr comment 1 --body costs\\ \\$5",
+            'gh pr comment 1 --body "$(cat <<EOF\nhello world\nEOF\n)"',
+            "gh pr comment 1 --body 'costs $5' # \"$5\"",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(decision(command), "deny")
+
+    def test_shell_comments_and_midword_hashes(self) -> None:
+        self.assertIsNone(
+            ghark.hooks.unsigned_comment(
+                f"gh pr comment 1 --body '{SIGNED}' # --body 'unsigned'", "."
+            )
+        )
+        self.assertIsNone(
+            ghark.hooks.unsigned_comment(
+                "echo ok # && gh pr comment 1 --body 'unsigned'", "."
+            )
+        )
+        self.assertEqual(
+            ghark.hooks.unsigned_comment(
+                'gh pr comment 1 --body "hello" # don\'t forget', "."
+            ),
+            "--body",
+        )
+        self.assertEqual(
+            ghark.hooks.unsigned_comment(
+                "echo ok # <<EOF\ngh pr comment 1 -b 'unsigned'", "."
+            ),
+            "--body",
+        )
+        self.assertEqual(
+            ghark.hooks.unsigned_comment("gh pr comment 1 --body foo#bar", "."),
+            "--body",
+        )
+
+    def test_cmd_subst_nested_quotes_heredocs_ansi_c_and_pid_var(self) -> None:
+        signed_quoted_heredoc = (
+            "gh pr comment 1 --body \"$(cat <<'EOF'\n"
+            'Fixed "the --body bug"\n\n'
+            f'{SIGNED}\nEOF\n)"'
+        )
+        unsigned_quoted_heredoc = (
+            'gh pr comment 1 --body "$(cat <<\'EOF\'\nFixed "the bug"\nEOF\n)"'
+        )
+        double_quoted_tag_heredoc = (
+            'gh pr comment 1 --body "$(cat <<"EOF"\nhello $USER\nEOF\n)"'
+        )
+        two_heredocs = (
+            "gh pr comment 1 --body \"$(cat <<'EOF'\n"
+            f'{SIGNED}\nEOF\n)" && '
+            "gh pr comment 2 --body \"$(cat <<'EOF'\n"
+            'Fixed "bug 2"\nEOF\n)"'
+        )
+        self.assertIsNone(ghark.hooks.unsigned_comment(signed_quoted_heredoc, "."))
+        self.assertEqual(
+            ghark.hooks.unsigned_comment(unsigned_quoted_heredoc, "."), "--body"
+        )
+        self.assertEqual(
+            ghark.hooks.unsigned_comment(double_quoted_tag_heredoc, "."), "--body"
+        )
+        self.assertEqual(ghark.hooks.unsigned_comment(two_heredocs, "."), "--body")
+        self.assertIsNone(
+            ghark.hooks.unsigned_comment(
+                'gh pr comment 1 --body "$(echo "foo -b bar")"', "."
+            )
+        )
+        self.assertEqual(
+            ghark.hooks.unsigned_comment(
+                "echo $'it\\'s ok' && gh pr comment 1 -b 'unsigned'", "."
+            ),
+            "--body",
+        )
+        self.assertIsNone(
+            ghark.hooks.unsigned_comment('gh pr comment 1 --body "$$"', ".")
+        )
 
     def test_unrelated_input_is_allowed(self) -> None:
         self.assertEqual(decision("git commit -m 'gh pr comment -b x'"), "allow")
@@ -552,6 +672,8 @@ class SubscribeContextTests(unittest.TestCase):
             "gh -R owner/repo pr create --fill",
             "gh -Rowner/repo pr create --fill",
             "gh --repo=owner/repo pr create --fill",
+            "gh --hostname  ghe.example.com pr create",
+            "gh --hostname=ghe.example.com -R owner/repo pr create --fill",
             "gh pr new --fill",
         ):
             with self.subTest(command=command):
@@ -890,6 +1012,16 @@ class WakeDecisionTests(unittest.TestCase):
         assert rearm is not None
         self.assertIn("re-arm", rearm)
 
+    def test_trigger_specs_cover_every_wake_trigger(self) -> None:
+        self.assertEqual(set(ghark.wake._TRIGGER_SPECS), set(ghark.models.WakeTrigger))
+        for trigger in ghark.models.WakeTrigger:
+            with self.subTest(trigger=trigger):
+                flag = ghark.wake.WakeFlag(triggers=((trigger, ("owner/repo#7",)),))
+                message = ghark.wake.wake_message(flag, overdue=False)
+                assert message is not None
+                self.assertIn("owner/repo#7", message)
+                self.assertIn("pending_events", message)
+
     def test_parse_lease_handles_json_extra_keys_and_legacy_lines(self) -> None:
         self.assertEqual(
             ghark.wake._parse_lease(
@@ -964,8 +1096,8 @@ class WakeDecisionTests(unittest.TestCase):
 
     def test_unicode_digits_do_not_crash_pid_parsers(self) -> None:
         self.assertEqual(
-            ghark.wake._parse_ancestors("²\n4242\n\u0661\u0662\u0663\n999\n"),
-            (4242, 999),
+            ghark.wake._parse_lease("²\n4242\n\u0661\u0662\u0663\n999\n"),
+            (None, (4242, 999)),
         )
         self.assertEqual(ghark.wake._parse_lease("²\n999\n"), (None, (999,)))
         completed = subprocess.CompletedProcess(["ps"], 0, stdout="²\n", stderr="")
@@ -1058,7 +1190,7 @@ class WaiterTests(unittest.TestCase):
     def test_second_waiter_for_a_session_returns_at_once(self) -> None:
         with (
             ghark.wake.server_lease("s1"),
-            ghark.wake._exclusive(ghark.wake._waiter_file("s1")),
+            ghark.wake._exclusive(ghark.wake._session_file("s1", ".waiter")),
         ):
             ghark.wake.raise_flag("s1", {"review": [_pr(12)]})
 
@@ -1259,7 +1391,6 @@ class WaiterTests(unittest.TestCase):
         state_dir = ghark.wake.ghark_state_dir()
         (state_dir / "bad.alive").mkdir(parents=True, exist_ok=True)
 
-        self.assertFalse(ghark.wake._leased("bad"))
         self.assertIsNone(ghark.wake._live_lease("bad"))
         self.assertIsNone(ghark.wake._served_session("bad", 999))
         with ghark.wake.server_lease("started-as", ancestors=(999,)):
@@ -1309,7 +1440,7 @@ class WaiterTests(unittest.TestCase):
         self.assertIsNone(ghark.wake.wait("resumed-as", _never(), claude=999))
 
     def test_lease_records_ancestors_only_when_held(self) -> None:
-        lease = ghark.wake._lease_file("s1")
+        lease = ghark.wake._session_file("s1", ".alive")
         with (
             mock.patch.object(ghark.wake, "LEASE_WAIT", 0),
             ghark.wake.server_lease("s1", ancestors=(10, 20)),
@@ -1555,7 +1686,7 @@ class WaiterTests(unittest.TestCase):
     def test_legacy_alive_lease_parses_ancestors_without_trusting_unverified_flag(
         self,
     ) -> None:
-        lease_path = ghark.wake._lease_file("legacy")
+        lease_path = ghark.wake._session_file("legacy", ".alive")
         with ghark.wake._exclusive(lease_path) as lock:
             assert lock is not None
             lock.seek(0)
@@ -1588,7 +1719,7 @@ class WaiterTests(unittest.TestCase):
             ("v2", json.dumps({"version": 2, "pid": 555, "ancestors": []}) + "\n"),
         ):
             with self.subTest(lease=label):
-                lease_path = ghark.wake._lease_file("s1")
+                lease_path = ghark.wake._session_file("s1", ".alive")
                 with ghark.wake._exclusive(lease_path) as lock:
                     assert lock is not None
                     lock.seek(0)
@@ -1642,8 +1773,8 @@ class WaiterTests(unittest.TestCase):
                 custom_dir / "s1.pending",
             )
             with ghark.wake.server_lease("s1", ancestors=(999,), state_dir=custom_dir):
-                self.assertTrue(ghark.wake._leased("s1", state_dir=custom_dir))
-                self.assertFalse(ghark.wake._leased("s1"))
+                self.assertIsNotNone(ghark.wake._live_lease("s1", state_dir=custom_dir))
+                self.assertIsNone(ghark.wake._live_lease("s1"))
                 ghark.wake.raise_flag("s1", {"review": [_pr(12)]}, state_dir=custom_dir)
                 message = ghark.wake.wait(
                     "resumed", _never(), claude=999, state_dir=custom_dir

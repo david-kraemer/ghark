@@ -7461,6 +7461,53 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Client closed the connection; shutting down.", log)
         self.assertTrue(log.rstrip().endswith("ghark stopped."))
 
+    async def test_tool_spec_registry_listing_and_dispatch_parity(self) -> None:
+        specs = ghark.server._TOOL_SPECS
+        registry = ghark.server._TOOL_REGISTRY
+        mcp_tools = ghark.server._MCP_TOOLS
+
+        self.assertEqual([spec.name for spec in specs], list(registry))
+        self.assertEqual(
+            [tool.name for tool in mcp_tools],
+            [spec.name for spec in specs],
+        )
+        for tool, spec in zip(mcp_tools, specs, strict=True):
+            self.assertEqual(tool.description, spec.description)
+            self.assertEqual(tool.inputSchema, spec.args_model.model_json_schema())
+
+        state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
+        github = await _mock_client(_discovery_responder([]))
+        self.addAsyncCleanup(github.close)
+        poller = ghark.watcher.PullRequestPoller(
+            github=github,
+            state=state,
+            channel=ghark.channel.ClaudeChannel(),
+            claude_session=None,
+            interval=3600,
+            batch_window=0,
+        )
+        service = ghark.server.SessionService(state, github, poller=poller)
+
+        unknown = await service.dispatch("no_such_tool", {})
+        self.assertIsInstance(unknown, CallToolResult)
+        assert isinstance(unknown, CallToolResult)
+        self.assertTrue(unknown.isError)
+        self.assertIn("no_such_tool", unknown.content[0].text)
+
+        sample_args: dict[str, dict[str, Any]] = {
+            "subscribe": {"pr": "owner/repo#1"},
+            "subscriptions": {},
+            "pending_events": {},
+            "status": {},
+            "poll_now": {},
+            "unsubscribe": {"pr": "owner/repo#1"},
+        }
+        self.assertEqual(set(sample_args), set(registry))
+        for name, args in sample_args.items():
+            with self.subTest(tool=name):
+                res = await service.dispatch(name, args)
+                self.assertIsInstance(res, dict)
+
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 

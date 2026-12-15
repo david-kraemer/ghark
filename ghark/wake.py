@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import enum
 import fcntl
 import json
 import logging
@@ -131,8 +132,8 @@ def wait(
     Return ``None`` at once when another waiter holds this session, and
     ``None`` once no server has held the lease for ``SERVER_GRACE`` seconds.
     """
-    directory = _resolve_state_dir(state_dir)
-    with _exclusive(_waiter_file(session, state_dir=directory)) as held:
+    directory = state_dir or ghark_state_dir()
+    with _exclusive(_session_file(session, ".waiter", directory)) as held:
         if not held:
             return None
         last_served = time.monotonic()
@@ -204,18 +205,34 @@ def server_lease(
     """Hold this session's lease while serving, after lowering a stale flag."""
     validate_session_id(session)
     lease_pid = _resolve_pid(pid, "server")
-    directory = _resolve_state_dir(state_dir)
-    with _exclusive(_lease_file(session, state_dir=directory), wait=LEASE_WAIT) as lock:
-        if lock is not None:
-            clear_flag(session, state_dir=directory)
-            _write_lease(lock, lease_pid, ancestors)
-        else:
+    directory = state_dir or ghark_state_dir()
+    lease_path = _session_file(session, ".alive", directory)
+    with _exclusive(lease_path, wait=LEASE_WAIT) as lock:
+        if lock is None:
             logger.warning("Another ghark server holds session %s.", session)
+            yield False
+            return
+        clear_flag(session, state_dir=directory)
+        payload = {
+            "version": LEASE_VERSION,
+            "pid": lease_pid,
+            "ancestors": list(ancestors),
+        }
+        lock.seek(0)
+        lock.truncate(0)
+        lock.write(json.dumps(payload) + "\n")
+        lock.flush()
         try:
-            yield lock is not None
+            yield True
         finally:
-            if lock is not None:
-                _clear_flag_quietly(session, directory)
+            try:
+                clear_flag(session, state_dir=directory)
+            except OSError:
+                logger.warning(
+                    "Could not clear wake flag for session %s on exit.",
+                    session,
+                    exc_info=True,
+                )
 
 
 def server_ancestors() -> tuple[int, ...]:
@@ -264,7 +281,7 @@ def clear_flag(session: str, *, state_dir: pathlib.Path | None = None) -> None:
 
 def active_leases(*, state_dir: pathlib.Path | None = None) -> tuple[LiveLease, ...]:
     """Return currently held live server leases in ``state_dir``."""
-    directory = _resolve_state_dir(state_dir)
+    directory = state_dir or ghark_state_dir()
     try:
         paths = sorted(directory.glob("*.alive"))
     except OSError:
@@ -280,7 +297,7 @@ def active_leases(*, state_dir: pathlib.Path | None = None) -> tuple[LiveLease, 
 
 def sweep_state(now: float, *, state_dir: pathlib.Path | None = None) -> None:
     """Delete state files abandoned by sessions that ended long ago."""
-    directory = _resolve_state_dir(state_dir)
+    directory = state_dir or ghark_state_dir()
     try:
         entries = list(directory.iterdir())
     except OSError:
@@ -344,91 +361,37 @@ def write_text_atomic(path: pathlib.Path, content: str) -> None:
 
 def _format_wake_flag(flag: WakeFlag) -> str | None:
     by_name = dict(flag.triggers)
-    requests = by_name.get(WakeTrigger.REVIEW, ())
-    parts = _describe_non_review_triggers(flag, by_name)
+    requests = by_name.get(WakeTrigger.REVIEW)
+    parts: list[str] = []
+    kinds: set[_TriggerKind] = set()
+    for trigger, spec in _TRIGGER_SPECS.items():
+        if spec.kind is _TriggerKind.REVIEW or not (refs := by_name.get(trigger)):
+            continue
+        parts.append(spec.template.format(prs=", ".join(refs)))
+        kinds.add(spec.kind)
+    parts.extend(
+        f"PR activity ({name}): {', '.join(refs)}."
+        for name, refs in flag.triggers
+        if refs and name not in _TRIGGER_SPECS
+    )
     if not parts:
         if not requests:
             return None
-        return (
-            f"ghark: the reviewer left review requests on {', '.join(requests)}. "
-            "Call pending_events and address them."
+        intro = _TRIGGER_SPECS[WakeTrigger.REVIEW].template.format(
+            prs=", ".join(requests)
         )
-    action = _wake_action_prompt(by_name)
-    message = f"ghark: {' '.join(parts)} {action}"
-    if requests:
-        message += f" Address the review requests on {', '.join(requests)}."
-    return message
-
-
-def _describe_non_review_triggers(
-    flag: WakeFlag, by_name: Mapping[str, tuple[str, ...]]
-) -> list[str]:
-    parts: list[str] = []
-    for trigger, template in _TRIGGER_SPECS:
-        if refs := by_name.get(trigger):
-            parts.append(template.format(prs=", ".join(refs)))
-    for name, refs in flag.triggers:
-        if name not in _KNOWN_TRIGGERS and refs:
-            parts.append(f"PR activity ({name}): {', '.join(refs)}.")
-    return parts
-
-
-def _wake_action_prompt(by_name: Mapping[str, tuple[str, ...]]) -> str:
-    has_outcomes = any(by_name.get(trigger) for trigger in _OUTCOME_TRIGGERS)
-    has_actions = any(by_name.get(trigger) for trigger in _ACTION_TRIGGERS)
-    if has_outcomes and has_actions:
-        return (
-            "Call pending_events to report the PR outcomes "
-            "and address the active issues."
-        )
-    if has_outcomes:
-        return "Call pending_events and report the PR outcomes."
-    if has_actions:
-        return "Call pending_events to inspect and address them."
-    return "Call pending_events for details."
-
-
-def _resolve_state_dir(state_dir: pathlib.Path | None) -> pathlib.Path:
-    return ghark_state_dir() if state_dir is None else state_dir
+        return f"ghark: {intro} Call pending_events and address them."
+    cta = _ACTION_PROMPTS[(_TriggerKind.OUTCOME in kinds, _TriggerKind.ACTION in kinds)]
+    suffix = (
+        f" Address the review requests on {', '.join(requests)}." if requests else ""
+    )
+    return f"ghark: {' '.join(parts)} {cta}{suffix}"
 
 
 def _session_file(
     session: str, suffix: str, state_dir: pathlib.Path | None = None
 ) -> pathlib.Path:
-    return _resolve_state_dir(state_dir) / f"{validate_session_id(session)}{suffix}"
-
-
-def _lease_file(session: str, *, state_dir: pathlib.Path | None = None) -> pathlib.Path:
-    return _session_file(session, ".alive", state_dir)
-
-
-def _waiter_file(
-    session: str, *, state_dir: pathlib.Path | None = None
-) -> pathlib.Path:
-    return _session_file(session, ".waiter", state_dir)
-
-
-def _write_lease(lock: TextIO, lease_pid: int, ancestors: Sequence[int]) -> None:
-    payload = {
-        "version": LEASE_VERSION,
-        "pid": lease_pid,
-        "ancestors": list(ancestors),
-    }
-    lock.seek(0)
-    lock.truncate(0)
-    lock.write(json.dumps(payload) + "\n")
-    lock.flush()
-
-
-def _clear_flag_quietly(session: str, directory: pathlib.Path) -> None:
-    try:
-        clear_flag(session, state_dir=directory)
-    except OSError:
-        logger.warning(
-            "Could not clear wake flag for session %s on exit.",
-            session,
-            exc_info=True,
-        )
+    return (state_dir or ghark_state_dir()) / f"{validate_session_id(session)}{suffix}"
 
 
 def _sweep_entry(path: pathlib.Path, now: float, directory: pathlib.Path) -> None:
@@ -471,10 +434,10 @@ def _parse_ascii_pid(token: str, *, min_pid: int = 2) -> int | None:
 
 
 def _session_is_active(session: str, now: float, *, state_dir: pathlib.Path) -> bool:
-    if _leased(session, state_dir=state_dir):
+    if _live_lease(session, state_dir=state_dir) is not None:
         return True
     try:
-        alive_stat = _lease_file(session, state_dir=state_dir).stat()
+        alive_stat = _session_file(session, ".alive", state_dir).stat()
     except OSError:
         return False
     return now - alive_stat.st_mtime < ABANDONED_AGE
@@ -529,7 +492,7 @@ def _served_session(
     state_dir: pathlib.Path | None = None,
 ) -> LiveLease | None:
     """The live server lease serving this session, if any."""
-    directory = _resolve_state_dir(state_dir)
+    directory = state_dir or ghark_state_dir()
     if (own := _live_lease(session, state_dir=directory)) is not None:
         return own
     if claude is None:
@@ -538,26 +501,14 @@ def _served_session(
         fallback = _live_lease(cached, state_dir=directory)
         if fallback is not None and claude in fallback.ancestors:
             return fallback
-    return _scan_leases_for_ancestor(directory, claude)
-
-
-def _scan_leases_for_ancestor(directory: pathlib.Path, claude: int) -> LiveLease | None:
-    try:
-        leases = sorted(directory.glob("*.alive"))
-    except OSError:
-        return None
-    for lease_path in leases:
-        if not is_valid_session_id(lease_path.stem):
-            continue
-        candidate = _live_lease(lease_path.stem, state_dir=directory)
-        if candidate is not None and claude in candidate.ancestors:
-            return candidate
-    return None
-
-
-def _parse_ancestors(text: str) -> tuple[int, ...]:
-    pids = (_parse_ascii_pid(tok) for tok in text.split())
-    return tuple(pid for pid in pids if pid is not None)
+    return next(
+        (
+            lease
+            for lease in active_leases(state_dir=directory)
+            if claude in lease.ancestors
+        ),
+        None,
+    )
 
 
 def _parse_lease(text: str) -> tuple[int | None, tuple[int, ...]]:
@@ -568,9 +519,10 @@ def _parse_lease(text: str) -> tuple[int | None, tuple[int, ...]]:
     try:
         payload = json.loads(stripped)
     except json.JSONDecodeError:
-        return None, _parse_ancestors(text)
+        payload = None
     if not isinstance(payload, dict):
-        return None, _parse_ancestors(text)
+        pids = (_parse_ascii_pid(tok) for tok in text.split())
+        return None, tuple(pid for pid in pids if pid is not None)
     version = payload.get("version")
     if type(version) is not int or version != LEASE_VERSION:
         return None, ()
@@ -589,27 +541,21 @@ def _live_lease(
 ) -> LiveLease | None:
     """Live server lease metadata for ``session``, or ``None`` if not held."""
     try:
-        with _lease_file(session, state_dir=state_dir).open(encoding="utf-8") as lease:
-            if _is_unlocked(lease):
-                return None
-            return _decode_live_lease(session, lease)
+        lease = _session_file(session, ".alive", state_dir).open(encoding="utf-8")
     except OSError:
         return None
-
-
-def _is_unlocked(lease: TextIO) -> bool:
-    try:
-        fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return False
-    return True
-
-
-def _decode_live_lease(session: str, lease: TextIO) -> LiveLease:
-    try:
-        text = lease.read()
-    except (OSError, UnicodeDecodeError):
-        return LiveLease(session=session, pid=None, ancestors=())
+    with lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return None
+        except BlockingIOError:
+            pass
+        except OSError:
+            return None
+        try:
+            text = lease.read()
+        except (OSError, UnicodeDecodeError):
+            return LiveLease(session=session, pid=None, ancestors=())
     pid, ancestors = _parse_lease(text)
     return LiveLease(session=session, pid=pid, ancestors=ancestors)
 
@@ -628,11 +574,6 @@ def _parent_pid(pid: int) -> int:
     except (OSError, subprocess.SubprocessError):
         return 0
     return _parse_ascii_pid(result.stdout.strip(), min_pid=1) or 0
-
-
-def _leased(session: str, *, state_dir: pathlib.Path | None = None) -> bool:
-    """Whether a server holds this session's lease."""
-    return _live_lease(session, state_dir=state_dir) is not None
 
 
 @contextlib.contextmanager
@@ -655,6 +596,19 @@ def _lock(lock: TextIO, deadline: float) -> bool:
             return True
 
 
+class _TriggerKind(enum.StrEnum):
+    REVIEW = "review"
+    OUTCOME = "outcome"
+    ACTION = "action"
+    INFO = "info"
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _TriggerSpec:
+    template: str
+    kind: _TriggerKind = _TriggerKind.INFO
+
+
 DEFAULT_TIMEOUT = 86_400
 MAX_MARGIN = 300
 POLL_SECONDS = 2
@@ -665,26 +619,36 @@ WAKE = 2
 QUIET = 0
 ANCESTOR_DEPTH = 2
 _SWEEP_SUFFIXES = frozenset({".alive", ".waiter", ".pending", ".tmp", ".wake"})
-_TRIGGER_SPECS: tuple[tuple[WakeTrigger, str], ...] = (
-    (WakeTrigger.MERGED, "Merged PRs: {prs}."),
-    (WakeTrigger.CLOSED, "PRs closed without merging: {prs}."),
-    (WakeTrigger.CI_FAILURE, "CI checks failed on {prs}."),
-    (WakeTrigger.CONFLICT, "Merge conflicts detected on {prs}."),
-    (WakeTrigger.COMMENT_EDITED, "Reviewer edited comments on {prs}."),
-    (WakeTrigger.APPROVED, "Approved PRs: {prs}."),
-    (WakeTrigger.CI_SUCCESS, "CI checks passed on {prs}."),
-    (WakeTrigger.BEHIND, "PRs behind base branch: {prs}."),
-    (WakeTrigger.REOPENED, "Reopened PRs: {prs}."),
-    (WakeTrigger.REVIEW_REQUESTED, "Review requested on {prs}."),
-    (WakeTrigger.READY_FOR_REVIEW, "Marked ready for review: {prs}."),
-    (WakeTrigger.LABELED, "Labeled PRs: {prs}."),
-)
-_KNOWN_TRIGGERS = frozenset(
-    {WakeTrigger.REVIEW, *(trigger for trigger, _ in _TRIGGER_SPECS)}
-)
-_OUTCOME_TRIGGERS = (WakeTrigger.MERGED, WakeTrigger.CLOSED)
-_ACTION_TRIGGERS = (
-    WakeTrigger.CI_FAILURE,
-    WakeTrigger.CONFLICT,
-    WakeTrigger.COMMENT_EDITED,
-)
+_TRIGGER_SPECS: dict[WakeTrigger, _TriggerSpec] = {
+    WakeTrigger.REVIEW: _TriggerSpec(
+        "the reviewer left review requests on {prs}.", _TriggerKind.REVIEW
+    ),
+    WakeTrigger.MERGED: _TriggerSpec("Merged PRs: {prs}.", _TriggerKind.OUTCOME),
+    WakeTrigger.CLOSED: _TriggerSpec(
+        "PRs closed without merging: {prs}.", _TriggerKind.OUTCOME
+    ),
+    WakeTrigger.CI_FAILURE: _TriggerSpec(
+        "CI checks failed on {prs}.", _TriggerKind.ACTION
+    ),
+    WakeTrigger.CONFLICT: _TriggerSpec(
+        "Merge conflicts detected on {prs}.", _TriggerKind.ACTION
+    ),
+    WakeTrigger.COMMENT_EDITED: _TriggerSpec(
+        "Reviewer edited comments on {prs}.", _TriggerKind.ACTION
+    ),
+    WakeTrigger.APPROVED: _TriggerSpec("Approved PRs: {prs}."),
+    WakeTrigger.CI_SUCCESS: _TriggerSpec("CI checks passed on {prs}."),
+    WakeTrigger.BEHIND: _TriggerSpec("PRs behind base branch: {prs}."),
+    WakeTrigger.REOPENED: _TriggerSpec("Reopened PRs: {prs}."),
+    WakeTrigger.REVIEW_REQUESTED: _TriggerSpec("Review requested on {prs}."),
+    WakeTrigger.READY_FOR_REVIEW: _TriggerSpec("Marked ready for review: {prs}."),
+    WakeTrigger.LABELED: _TriggerSpec("Labeled PRs: {prs}."),
+}
+_ACTION_PROMPTS: dict[tuple[bool, bool], str] = {
+    (True, True): (
+        "Call pending_events to report the PR outcomes and address the active issues."
+    ),
+    (True, False): "Call pending_events and report the PR outcomes.",
+    (False, True): "Call pending_events to inspect and address them.",
+    (False, False): "Call pending_events for details.",
+}
