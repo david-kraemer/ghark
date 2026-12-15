@@ -25,6 +25,7 @@ from mcp.server.models import InitializationOptions
 from mcp.server.session import ServerSession
 from mcp.shared.message import SessionMessage
 from mcp.types import (
+    CallToolResult,
     JSONRPCMessage,
     JSONRPCNotification,
     JSONRPCRequest,
@@ -3511,7 +3512,10 @@ class RecordedGitHubTests(unittest.IsolatedAsyncioTestCase):
         )
 
         # pending_events exposes rich context while ChannelMessage stays brief.
-        drained = ghark.server._pending_events(state, None)
+        drained = ghark.server.SessionService(
+            state,
+            _QuietGitHub(),  # type: ignore[arg-type]
+        ).pending_events()
         self.assertEqual(drained["dropped_events"], 0)
         self.assertEqual(len(drained["events"]), 12)
         base_keys = {"pr", "url", "title", "kind", "summary", "actor", "actionable"}
@@ -3852,7 +3856,11 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         state = self.subscribed_state()
         await self.poller(state).poll()
 
-        drained = ghark.server._pending_events(state, "s1")
+        drained = ghark.server.SessionService(
+            state,
+            _QuietGitHub(),  # type: ignore[arg-type]
+            "s1",
+        ).pending_events()
 
         self.assertEqual(len(drained["events"]), 2)
         self.assertFalse(self.flag.exists())
@@ -3873,7 +3881,11 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
 
         poll = asyncio.create_task(poller.poll())
         await asyncio.sleep(0.01)
-        ghark.server._pending_events(state, "s1")
+        ghark.server.SessionService(
+            state,
+            _QuietGitHub(),  # type: ignore[arg-type]
+            "s1",
+        ).pending_events()
         await poll
 
         self.assertFalse(self.flag.exists())
@@ -4012,7 +4024,11 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(state.subscriptions(), ())
 
-                drained = ghark.server._pending_events(state, "s1")
+                drained = ghark.server.SessionService(
+                    state,
+                    _QuietGitHub(),  # type: ignore[arg-type]
+                    "s1",
+                ).pending_events()
 
                 self.assertEqual([event["kind"] for event in drained["events"]], [kind])
                 self.assertFalse(self.flag.exists())
@@ -4805,7 +4821,9 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
         state = ghark.session.SessionState()
         with self.assertLogs("ghark", "INFO") as logs:
-            await ghark.server._discover(self.repo, state, github, working_dir=worktree)
+            await ghark.server.SessionService(state, github).discover(
+                self.repo, working_dir=worktree
+            )
         self.assertEqual(
             [str(watch.pr) for watch in state.subscriptions()],
             ["owner/repo#5"],
@@ -4953,8 +4971,9 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(github.close)
         state = ghark.session.SessionState()
 
-        await ghark.server._discover(self.repo, state, github)
-        listed = ghark.server._subscriptions(state)
+        service = ghark.server.SessionService(state, github)
+        await service.discover(self.repo)
+        listed = service.subscriptions()
 
         self.assertEqual(
             [watch.pr for watch in state.subscriptions()],
@@ -4977,7 +4996,9 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         state = ghark.session.SessionState()
 
         with self.assertLogs("ghark", "WARNING") as logs:
-            await ghark.server._discover(pathlib.Path(directory.name), state, github)
+            await ghark.server.SessionService(state, github).discover(
+                pathlib.Path(directory.name)
+            )
 
         self.assertEqual(state.subscriptions(), ())
         self.assertIn("Discovery skipped", logs.output[0])
@@ -4988,7 +5009,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         state = ghark.session.SessionState()
 
         with self.assertLogs("ghark", "WARNING") as logs:
-            await ghark.server._discover(self.repo, state, github)
+            await ghark.server.SessionService(state, github).discover(self.repo)
 
         self.assertEqual(state.subscriptions(), ())
         self.assertIn("502", logs.output[0])
@@ -5006,7 +5027,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         state = ghark.session.SessionState()
 
         with self.assertLogs("ghark", "ERROR"):
-            await ghark.server._discover(self.repo, state, github)
+            await ghark.server.SessionService(state, github).discover(self.repo)
 
         self.assertEqual(
             [str(watch.pr) for watch in state.subscriptions()], ["upstream/repo#4"]
@@ -5028,7 +5049,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         state = ghark.session.SessionState()
 
         with self.assertLogs("ghark", "WARNING") as logs:
-            await ghark.server._discover(self.repo, state, github)
+            await ghark.server.SessionService(state, github).discover(self.repo)
 
         self.assertEqual(baseline_calls, [1])
         self.assertEqual(state.subscriptions(), ())
@@ -6271,7 +6292,12 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(
                 (pathlib.Path(global_dir.name) / "ghark" / "s-iso.pending").exists()
             )
-            ghark.server._pending_events(state, "s-iso", state_dir=self.state_dir)
+            ghark.server.SessionService(
+                state,
+                _QuietGitHub(),  # type: ignore[arg-type]
+                "s-iso",
+                self.state_dir,
+            ).pending_events()
             self.assertFalse(flag_in_state_dir.exists())
             saved = ghark.store.load_session(self.state_dir, "s-iso")
             assert saved is not None
@@ -6294,6 +6320,21 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
         async with server.lifespan(server):
             result = await server.request_handlers[ListToolsRequest](ListToolsRequest())
         self.assertEqual(len(result.root.tools), 4)
+
+    async def test_invalid_tool_arguments_return_tool_error(self) -> None:
+        service = ghark.server.SessionService(
+            ghark.session.SessionState(),
+            _QuietGitHub(),  # type: ignore[arg-type]
+        )
+        missing = await service.dispatch("subscribe", {})
+        self.assertIsInstance(missing, CallToolResult)
+        assert isinstance(missing, CallToolResult)
+        self.assertTrue(missing.isError)
+
+        extra = await service.dispatch("pending_events", {"unexpected": 1})
+        self.assertIsInstance(extra, CallToolResult)
+        assert isinstance(extra, CallToolResult)
+        self.assertTrue(extra.isError)
         self.assertEqual(list(self.state_dir.iterdir()), [])
 
     async def test_discover_persists_watches_and_restart_restores_without_rediscovery(
@@ -6312,13 +6353,9 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(github.close)
         state = ghark.session.SessionState()
 
-        await ghark.server._discover(
-            repo,
-            state,
-            github,
-            claude_session="s-disc",
-            state_dir=self.state_dir,
-        )
+        await ghark.server.SessionService(
+            state, github, "s-disc", self.state_dir
+        ).discover(repo)
         saved = ghark.store.load_session(self.state_dir, "s-disc")
         assert saved is not None
         self.assertEqual([str(w.pr) for w in saved.watches], ["owner/repo#1"])
