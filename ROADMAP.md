@@ -31,20 +31,24 @@ Layer 2 (Adapters & Config):   gh/{client,schema,gql}.py, git.py,
                                       │
 Layer 1 (Core State & Stdlib): session.py, wake.py, hooks.py
                                       │
-Layer 0 (Pure Domain):         models.py
+Layer 0 (Pure Domain):         models/{primitives,details,domain}.py
 ```
 
 Specific module rules:
 
-- **`models.py` (Layer 0)**: Zero internal imports, stdlib only. Contains only
-  frozen `slots=True` data records (with polymorphic `_Detail` payloads),
-  enums, parsers, and pure functions (including shared `normalize_reviewers`,
-  `coerce_enum`, `parse_utc_iso`, `PullRequestRef.sort_key`, and
-  agent-signature predicates). Must never perform I/O, read `os.environ`, or
-  read wall-clock time (`datetime.now`).
-- **`session.py` (Layer 1)**: Imports only `models.py` and stdlib. No
+- **`models/` (Layer 0)**: Zero internal upward imports, stdlib only.
+  `models/__init__.py` contains only pure `from .<mod> import *` re-exports
+  over a strictly acyclic internal graph (`primitives.py` ← `details.py` ←
+  `domain.py`). Contains only frozen `slots=True` data records (including
+  polymorphic `_Detail` payloads, `WatchCursors`, `WatchPolicy`, and
+  `WatchState`), enums, parsers, and pure functions (including shared
+  `normalize_reviewers`, `coerce_enum`, `parse_utc_iso`, `format_utc_iso`,
+  pure `resolve_github_host(env: Mapping[str, str])`, `PullRequestRef.sort_key`,
+  and agent-signature predicates). Must never perform I/O, read `os.environ`,
+  or read wall-clock time (`datetime.now`).
+- **`session.py` (Layer 1)**: Imports only `models` and stdlib. No
   `async`/`await`, no I/O, no `os.environ`.
-- **`hooks.py` and `wake.py` (Layer 1)**: Import only `models.py` and stdlib
+- **`hooks.py` and `wake.py` (Layer 1)**: Import only `models` and stdlib
   (never `httpx`, `mcp`, `anyio`, `pydantic`, `graphql_query`, `jinja2`,
   `typer`, `git.py`, `gh.*`, `store.py`, or `config.py`). `ghark/__init__.py`
   must remain empty/side-effect-free so hook entry points (`ghark-hook-*`)
@@ -59,33 +63,41 @@ Specific module rules:
   `from .gql import *`, `from .schema import *`); each submodule controls its
   own public surface via `__all__`.
 - **`gh/gql.py` (Layer 2)**: Declarative, composable GraphQL query builders
-  using `graphql_query`, `models.py`, and stdlib only. Serves as the codebase's
+  using `graphql_query`, `models`, and stdlib only. Serves as the codebase's
   exemplar for top-down layout and idiomatic Python builders.
 - **`gh/schema.py` (Layer 2)**: Pydantic v2 wire-response models for GitHub
   GraphQL and REST payloads (the inbound mirror of `gh/gql.py`), reusing
-  `models.coerce_enum`. Imports only `pydantic`, `models.py`, and stdlib.
-- **`store.py` (Layer 2)**: Uses `pydantic`, `models.coerce_enum`, and
-  `models.parse_utc_iso` for versioned `.state.json` schema validation (and
-  exports `format_validation_error` for `server.py`), imports only `models.py`
-  and `wake.write_text_atomic` internally (never `gh.*`), and takes
-  `state_dir: pathlib.Path` explicitly rather than reading `os.environ`
-  directly.
+  `models.coerce_enum` and exposing `gql_has_pull_request` for per-PR batch
+  presence checks. Imports only `pydantic`, `models`, and stdlib.
+- **`store.py` (Layer 2)**: Uses `pydantic`, `models.coerce_enum`,
+  `models.parse_utc_iso`, `models.format_utc_iso`, and
+  `models.validate_github_host` for host-scoped, versioned `.state.json` schema
+  validation (persisting `"host"` and validating `snapshot.url` host on load,
+  with its own private validation-error formatter rather than exporting one to
+  `server.py`), imports only `models` and `wake.write_text_atomic` internally
+  (never `gh.*`), and takes `state_dir: pathlib.Path` explicitly rather than
+  reading `os.environ` directly.
 - **`gh/client.py` / `channel.py` / `discovery.py` (Layer 2)**: Own external
   transports (`gh/client.py` HTTP/GraphQL client, `GitHubError`, ETag cache,
-  rate-limit handling, and batch orchestration; `channel.py` MCP channel push)
-  and checkout matching (`discovery.py` over `git.py`), translating validated
-  wire payloads into frozen `models.py` records. Must never mutate
+  rate-limit handling, and batch orchestration—computing its own User-Agent
+  version via `importlib.metadata` so `gh/` stays isolated from `config.py`,
+  `git.py`, and `wake.py`; `channel.py` MCP channel push and `ChannelMessage`
+  formatting) and checkout matching (`discovery.py` over `git.py`), translating
+  validated wire payloads into frozen `models` records. Must never mutate
   `SessionState` or read/write wake flags.
 - **`config.py` (Layer 2)**: Translates environment variables into frozen
-  `Settings`, reading tokens via `git.py` (never importing `gh.*`). No Layer 0
-  or Layer 1 module may import `config.py`.
+  `Settings` (delegating host resolution to `models.resolve_github_host` and
+  reading tokens via `git.py`, never importing `gh.*`). No Layer 0 or Layer 1
+  module may import `config.py`.
 - **`watcher.py` (Layer 3)**: Coordinates polling, backoff (`BackoffPolicy`),
   flagging, and channel delivery. Must never hold a second copy of
   subscriptions, cursors, or queues.
 - **`server.py` / `cli.py` (Layer 4)**: The only layer that wires dependencies
   and reads startup environment configuration. `server.py` owns
-  `SessionService` and Pydantic-backed MCP tool schemas over low-level
-  `Server`; `cli.py` uses `typer` for `setup`, `doctor`, and `serve`.
+  `SessionService`, a declarative `_ToolSpec` registry with Pydantic-backed MCP
+  tool schemas over low-level `Server` (attaching `channel` on `ping` as well
+  as tool requests), and its own private validation-error formatter; `cli.py`
+  uses `typer` for `setup`, `doctor`, and `serve`.
 
 ### C2. State Containment and Single Source of Truth
 
@@ -103,13 +115,16 @@ Specific module rules:
 - **Canonical internal data; format only at output boundaries**: Internal
   domain records store structured canonical fields—using typed event payloads
   (closed frozen-dataclass unions like `ChecksDetail`, `MergeabilityDetail`,
-  `ReviewDetail`) and enums (`ReviewState`, `CheckState`, `Mergeability`,
+  `ReviewDetail`), cohesive state components (`WatchCursors` with UTC
+  `datetime.datetime` timestamps in `seen_comment_edits`, and `WatchPolicy`
+  for per-PR overrides), and enums (`ReviewState`, `CheckState`, `Mergeability`,
   `MergeState`) rather than sparse bags of optional fields, positional tuples,
   or pre-formatted prose. Never pre-format a display string on ingestion or
   change detection that downstream business logic must inspect or parse back
-  out. Client-facing formatting (`summary`, `ChannelMessage.content`,
-  `as_dict()`, MCP tool payloads) and outbound GraphQL rendering
-  (`Operation.render()`) happen strictly at output/wire edges.
+  out. Client-facing formatting (`ActivityEvent.summary`, `as_dict()`, MCP tool
+  payloads, and `ChannelMessage` at the `channel.py` output boundary) and
+  outbound GraphQL rendering (`Operation.render()`) happen strictly at
+  output/wire edges.
 - **Single-pass bounding & idempotent classification**: Field bounds
   (`bound_body`, `bound_diff_hunk`) are applied once at the domain boundary,
   never redundantly across layers and never inside classification methods.
@@ -141,9 +156,9 @@ Every operation has an explicit idempotency contract:
 |---|---|---|
 | `subscribe(pr)` | **Idempotent** | Re-subscribing (regardless of owner/repo case or URL subpath/fragment) is a no-op returning `already_subscribed`; never resets cursors or `seen_comment_ids`. |
 | `unsubscribe(pr)` | **Idempotent** | Unsubscribing an unwatched PR returns `not_subscribed` cleanly. |
-| `WatchState.events_from(...)` | **Pure / deterministic** | Same inputs always yield identical events; overlapping REST windows and comment edits are deduplicated by `seen_comment_ids`. |
+| `WatchState.apply_poll(...)` | **Pure / deterministic** | Returns `(next_watch, events)` cleanly without mutating inputs; same inputs always yield identical transitions and events, with overlapping REST windows and comment edits deduplicated by `seen_comment_ids` / `seen_comment_edits`. |
 | `raise_flag(...)` / `clear_flag(...)` | **Idempotent** | Level-triggered atomic replace / `missing_ok=True` unlink; safe to retry on every poll or drain. |
-| `store.save(...)` / `store.load(...)` | **Idempotent** | Atomic temp-file + `os.replace()`; missing or corrupt files return empty state without raising. |
+| `store.save_session(...)` / `store.load_session(...)` | **Idempotent** | Atomic temp-file + `os.replace()`; missing, corrupt, cross-host, or all-malformed files return `None` without raising. |
 | `sweep_state(now)` | **Idempotent & concurrency-safe** | Safe to run from multiple starting servers concurrently; never unlinks a locked `.alive` or `.waiter` file. |
 | `ghark setup` | **Idempotent** | Repeated runs update only `ghark`'s own hook entries in settings without duplicating them or altering unrelated hooks. |
 | `pending_events` (`flush_pending`) | **Intentionally destructive** | The **only** operation that drains the unread queue, lowers `.pending`, and commits advanced watch checkpoints to disk. |
@@ -157,8 +172,11 @@ silently drop events.
 - **The poller task must never raise**: An uncaught exception in
   `PullRequestPoller.run()` cancels the server task group and kills every
   subscription.
-  - Per-PR poll errors (network, 404, 5xx, GraphQL errors) are isolated so one
-    failing PR never blocks polling other PRs.
+  - Per-PR poll errors (network, 404, 5xx, GraphQL errors, or malformed per-PR
+    batch payloads isolated via `gql_has_pull_request`) are isolated so one
+    failing PR never blocks polling other PRs; transient failed-checks fetch
+    errors propagate so the PR retries on the next poll instead of locking in
+    empty `failed_checks`.
   - `ClaudeChannel.send()` catches and logs all exceptions; it never raises.
   - Flag writes and state-file saves catch `OSError`, log, and retry naturally
     on the next poll or drain.
@@ -181,16 +199,19 @@ silently drop events.
 
 ### C5. Clocks, Transient States, and Wake Deduplication
 
-- **Server clock over local clock**: Review-comment cursors (`subscribed_at`,
-  `review_cursor`) come from GitHub's HTTP `Date` response header normalized to
-  UTC, falling back to local UTC only when missing or invalid, and are
-  monotonically non-decreasing (`max(watch.review_cursor, server_now)`).
+- **Server clock over local clock**: Review-comment cursors
+  (`cursors.subscribed_at`, `cursors.review`) come from GitHub's HTTP `Date`
+  response header normalized to UTC, falling back to local UTC only when
+  missing or invalid, and are monotonically non-decreasing
+  (`max(watch.cursors.review, server_now)`).
 - **Single-point `UNKNOWN` reconciliation**: `PullRequestSnapshot.reconcile_with(previous)`
-  is the single pure normalization step shared by `changes_from()` and
-  `after_poll()`. It preserves prior `mergeable` and `merge_state` independently
-  whenever GitHub transiently returns `UNKNOWN`, and preserves prior `checks`
-  across `CheckState.UNKNOWN` **only when `head_oid` is unchanged** (so stale
-  check failures from an older commit never smear onto a newly pushed commit).
+  is the single pure normalization step called once inside
+  `WatchState.apply_poll()` for both `changes_from()` and state advancement. It
+  preserves prior `checks` across `CheckState.UNKNOWN` **only when `head_oid`
+  is unchanged**, and preserves prior `mergeable` and `merge_state` across
+  `UNKNOWN` unless `head_oid` changed from a conflicting commit (so stale check
+  failures or conflicts from an older commit never smear onto a newly pushed
+  commit).
 - **Once-per-`head_oid` autonomous state wakes**: State-driven wake triggers
   (`ci_failure`, `conflict`) fire at most once per `head_oid` transition—never
   repeatedly on subsequent polls for the same commit SHA or as multiple failing
@@ -208,9 +229,9 @@ silently drop events.
 - **Single signature predicate**: Agent-signature detection (`has_agent_signature`
   for trailing non-empty, non-quoted lines and `contains_agent_signature` for
   fail-open inline-query checks, covering `CLAUDE_SIGNATURE` and the
-  `<!-- ghark:agent -->` marker) is implemented once in `models.py` and shared
-  by both `ActivityEvent` and `hooks.py`. No other module may hardcode
-  signature matching.
+  `<!-- ghark:agent -->` marker) is implemented once in `models/primitives.py`
+  (re-exported by `ghark.models`) and shared by both `ActivityEvent` and
+  `hooks.py`. No other module may hardcode signature matching.
 - **Input and path validation**:
   - Session IDs must match `[\w-]{1,128}` before naming any state file.
   - PR refs, URLs, and optional enterprise hostnames are validated before
@@ -220,7 +241,7 @@ silently drop events.
 ### C7. Performance, Quota, and Disk-Format Budgets
 
 - **Zero-dependency hook hot path**: Hook entry points import stdlib +
-  `models.py` only; setup installs/references direct console scripts rather
+  `models` only; setup installs/references direct console scripts rather
   than invoking `uv run` on every matching tool call.
 - **Zero-quota idle REST polling (Track 2+)**: An unchanged PR must consume 0
   REST rate-limit points per poll (gated by GraphQL `updatedAt` and/or REST
@@ -243,7 +264,7 @@ silently drop events.
   `httpx.MockTransport`, isolated temporary `XDG_STATE_HOME` directories, and
   recorded GitHub fixtures for subtle API behaviors.
 - **Pure-core testability**: Every new event kind, trigger rule, parser rule,
-  and state transition is tested directly against `models.py` / `session.py`
+  and state transition is tested directly against `models` / `session.py`
   without requiring an event loop or MCP transport.
 - **No silent swallows in server paths**: Best-effort failures (discovery,
   persistence load/save, channel send, flag write, skipped timeline nodes,
@@ -293,10 +314,11 @@ across the codebase. Every contributor and coding agent should read both
   - Refactoring/simplification passes must actually shrink or flatten the code;
     never stack a new abstraction layer without deleting the old one beneath.
 - **Clean package re-exports & consistent boundary naming**:
-  - Subpackage `__init__.py` files (`ghark/gh/__init__.py`) consist solely of
-    `from .<mod> import *` re-exports while each submodule controls its own
-    public surface via `__all__`. Never define classes or logic in `__init__.py`,
-    and keep `ghark/__init__.py` strictly empty (`C1`).
+  - Subpackage `__init__.py` files (`ghark/models/__init__.py`,
+    `ghark/gh/__init__.py`) consist solely of `from .<mod> import *` re-exports
+    while each submodule controls its own public surface via `__all__`. Never
+    define classes or logic in `__init__.py`, and keep `ghark/__init__.py`
+    strictly empty (`C1`).
   - Name wire-boundary parsers consistently by source (`gql_parse_*`,
     `rest_parse_*` mirroring `gh/gql.py`'s `gql_*` builders) and export only
     symbols with real callers (plus explicit parity constants like
@@ -306,18 +328,21 @@ across the codebase. Every contributor and coding agent should read both
     GitHub response models, `.state.json` persistence, and MCP tool
     input/output schemas, and `typer` for the Track 4 CLI—never handroll JSON
     Schema dicts or defensive raw-dict scraping helpers.
-  - Keep **Layers 0–1** (`models.py`, `session.py`, `wake.py`, `hooks.py`)
+  - Keep **Layers 0–1** (`models/`, `session.py`, `wake.py`, `hooks.py`)
     strictly stdlib-only to protect hook cold-start latency (`C1`/`C7`), and do
     not pull in heavyweight libraries where plain Python is clearer (no
     `bashlex`, `tenacity`, `pydantic-settings`, or private `FastMCP._mcp_server`
     hacks).
 - **Single source of truth for shared primitives**: Atomic file writes
   (`write_text_atomic`), reviewer normalization (`normalize_reviewers`),
-  tolerant enum coercion (`coerce_enum`), ISO UTC parsing (`parse_utc_iso`),
-  Pydantic validation error formatting (`format_validation_error`), canonical
-  `PullRequestRef.sort_key`, agent-signature predicates, and package version
-  metadata (`package_version`) each live in one place—no duplicated variants
-  across modules.
+  tolerant enum coercion (`coerce_enum`), ISO UTC parsing and formatting
+  (`parse_utc_iso`, `format_utc_iso`), GitHub host resolution
+  (`resolve_github_host`), canonical `PullRequestRef.sort_key`, and
+  agent-signature predicates each live in one place—no duplicated variants
+  across modules. Small module-local adapters (such as private Pydantic
+  validation-error formatters in `store.py` and `server.py`, or `gh/client.py`
+  reading its own User-Agent version via `importlib.metadata`) stay local so
+  modules do not take cross-layer or sibling dependencies for trivial helpers.
 
 ---
 

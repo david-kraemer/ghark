@@ -33,46 +33,63 @@ provides `ghark setup` and `ghark doctor`.
 ## State boundary
 
 The GitHub package (`ghark.gh`) translates responses into frozen domain records
-via declarative GraphQL builders (`gh/gql.py`) and Pydantic v2 wire schemas
-(`gh/schema.py`, using `AliasPath` and per-node fault isolation).
-`PullRequestSnapshot` computes inferred transitions directly as typed
-`ActivityDetail` payloads (`CommitDetail`, `ChecksDetail`, `MergeabilityDetail`,
-`LifecycleDetail`, alongside timeline details `CommentDetail`, `ReviewDetail`,
-`ReviewRequestedDetail`, `ReadyForReviewDetail`, `LabeledDetail`) with zero
-pre-formatted prose on creation. `WatchState` filters overlapping
-`ThreadCommentDetail` review comments (and opt-in `comment_edited` updates),
-evaluates `WakeTrigger` rules (including once-per-`head_oid` deduplication for
-`ci_failure` and `conflict`), creates frozen `ActivityEvent` envelopes, and
-returns its next immutable value. Each `ActivityDetail` subtype owns its own
-bounding, actionability, matching triggers, summary text, and wire fields,
-while `ActivityEvent` and `ChannelMessage` format strictly at output boundaries.
+in `ghark.models` (`primitives.py`, `details.py`, `domain.py`) via declarative
+GraphQL builders (`gh/gql.py`) and Pydantic v2 wire schemas (`gh/schema.py`,
+using `AliasPath`, `gql_has_pull_request` presence checks, and per-node fault
+isolation). `PullRequestSnapshot` computes inferred transitions directly as
+typed `ActivityDetail` payloads (`CommitDetail`, `ChecksDetail`,
+`MergeabilityDetail`, `LifecycleDetail`, alongside timeline details
+`CommentDetail`, `ReviewDetail`, `ReviewRequestedDetail`,
+`ReadyForReviewDetail`, `LabeledDetail`) with zero pre-formatted prose on
+creation. `WatchState` pairs a `PullRequestSnapshot` with `WatchCursors`
+(pagination/clock cursors, `seen_comment_ids`, `pending_review_ids`, and
+canonical UTC `datetime` timestamps in `seen_comment_edits`) and `WatchPolicy`
+(per-PR `wake_on` and `reviewers` overrides). `WatchState.apply_poll` filters
+overlapping `ThreadCommentDetail` review comments (and opt-in `comment_edited`
+updates), evaluates `WakeTrigger` rules (including once-per-`head_oid`
+deduplication for `ci_failure` and `conflict`), creates frozen `ActivityEvent`
+envelopes, and returns `(next_watch, events)` without mutating inputs. Each
+`ActivityDetail` subtype owns its own bounding, actionability, matching
+triggers, summary text, and wire fields, while `ActivityEvent` and
+`ChannelMessage` (owned by `channel.py` at Layer 2) format strictly at output
+boundaries.
 
 `SessionState` owns the mutable subscription map, committed checkpoint map, and
 unread queue. Its verbs add or remove a watch (`subscribe(watch)` taking a
 `WatchState` directly from `GitHubClient.baseline(pr)`), record a poll, and
 drain pending events. `SessionService` (in `server.py`) is the single cohesive
-controller for MCP tool dispatch (`subscribe`, `unsubscribe`, `subscriptions`,
-`pending_events`, `status`, `poll_now`, validated with Pydantic input schemas),
-persistence, startup discovery, and wake-flag clearing. `ghark.store`
-atomically persists committed checkpoints (including per-PR `wake_on`,
-`reviewers`, and once-per-`head_oid` wake state) to `<session ID>.state.json`
-on `subscribe`, `unsubscribe`, and drain—never on `poll()`—sharing
-`wake.write_text_atomic()`. `PullRequestPoller` and `BackoffPolicy` (in
-`watcher.py`) coordinate API reads, backoff scheduling, observable status, and
-delivery without holding a second copy of session state. An `anyio.Lock`
-serializes `poll()` passes against explicit `poll_now()` calls without holding
-the lock across `batch_window` sleeps. State transitions contain no `await`;
-one event loop serializes their mutations. A poll result is discarded if its
-watch was removed while the API request was in flight.
+controller for MCP tool dispatch—backed by a declarative `_ToolSpec` registry and Pydantic input
+schemas (`subscribe`, `unsubscribe`, `subscriptions`, `pending_events`,
+`status`, `poll_now`)—persistence, startup discovery, and wake-flag clearing,
+while `create_server()` wires `channel` attachment across `ping`, `list_tools`,
+and `call_tool`. `ghark.store` atomically persists host-scoped committed
+checkpoints (`"host"`, per-PR `wake_on`, `reviewers`, and once-per-`head_oid`
+wake state) to `<session ID>.state.json` on `subscribe`, `unsubscribe`, and
+drain—never on `poll()`—sharing `wake.write_text_atomic()`. `PullRequestPoller`
+and `BackoffPolicy` (in `watcher.py`) coordinate API reads, backoff scheduling,
+observable status, and delivery without holding a second copy of session state.
+The poller sleeps against a monotonic deadline with an interruptible
+`anyio.Event` wakeup: `wake_now()` triggers an immediate poll when the first
+watch is added or restored, while `poll_now()` interrupts any stale backoff
+sleep and reschedules `run()` to the newly computed delay (the normal interval
+after recovery). An `anyio.Lock` serializes `poll()` passes against explicit
+`poll_now()` calls without holding the lock across `batch_window` sleeps, using
+a per-window `coalesce_event` for lock-free coalescing that `poll_now()`
+interrupts so stale follow-up passes are skipped. State transitions contain no
+`await`; one event loop serializes their mutations. A poll result is discarded
+if its watch was removed while the API request was in flight.
 
-`GitHubClient` owns the HTTP connection and a bounded transport cache of REST
-review-comment ETags. `ClaudeChannel` owns the active MCP transport. Local
-`git` and `gh` subprocess helpers live in top-level `ghark/git.py` (stdlib +
-`anyio` only) so configuration and discovery never depend on the HTTP client.
-These resource lifecycles stay separate from PR state. No domain memoization
-cache is needed. Seen review comment IDs last for the life of the watch. They
-cover the REST cursor overlap and edits to reported comments, so each comment
-is reported once. This is session correctness state, not a performance cache.
+`GitHubClient` (in `gh/client.py`, isolated from `config.py`, `git.py`, and
+`wake.py` and computing its own User-Agent version via `importlib.metadata`)
+owns the HTTP connection and a bounded transport cache of REST review-comment
+ETags. `ClaudeChannel` and `ChannelMessage` (in `channel.py`) own the active
+MCP transport and channel message formatting. Local `git` and `gh` subprocess
+helpers live in top-level `ghark/git.py` (stdlib + `anyio` only) so
+configuration and discovery never depend on the HTTP client. These resource
+lifecycles stay separate from PR state. No domain memoization cache is needed.
+Seen review comment IDs last for the life of the watch. They cover the REST
+cursor overlap and edits to reported comments, so each comment is reported
+once. This is session correctness state, not a performance cache.
 
 ## Module architecture and code principles
 
@@ -85,18 +102,20 @@ Layer 3 (Coordination):        watcher.py
 Layer 2 (Adapters & Config):   gh/{client,schema,gql}.py, git.py,
                                channel.py, discovery.py, store.py, config.py
 Layer 1 (Core State & Stdlib): session.py, wake.py, hooks.py
-Layer 0 (Pure Domain):         models.py
+Layer 0 (Pure Domain):         models/{primitives,details,domain}.py
 ```
 
 Core engineering principles governing all modules:
 
 - **Zero-dependency hook hot path**: `ghark/__init__.py` stays empty and
-  `models.py`, `session.py`, `wake.py`, and `hooks.py` stay strictly
+  `models/`, `session.py`, `wake.py`, and `hooks.py` stay strictly
   stdlib-only so short-lived Claude Code hooks never pay third-party import
   latency.
-- **Clean package re-exports**: Subpackage `__init__.py` files (such as
-  `ghark/gh/__init__.py`) contain only `from .<mod> import *` re-exports; each
-  submodule controls its own public API via `__all__`.
+- **Clean package re-exports**: Subpackage `__init__.py` files
+  (`ghark/models/__init__.py`, `ghark/gh/__init__.py`) contain only
+  `from .<mod> import *` re-exports; each submodule controls its own public API
+  via `__all__`, and `models/` stays strictly acyclic (`primitives.py` ←
+  `details.py` ← `domain.py`).
 - **True newspaper (top-down) layout**: Open any module and understand its
   public story, domain concepts, and entry points in the first screenful; wire
   schemas, private helpers, constants, and regexes live below. `ghark/gh/gql.py`
@@ -116,27 +135,33 @@ Core engineering principles governing all modules:
   behavior on `_Detail` subclasses instead of external `match` switchboards,
   and render/format strings strictly at output and wire edges.
 - **Single source of truth for shared primitives**: `write_text_atomic`,
-  `normalize_reviewers`, `coerce_enum`, `parse_utc_iso`,
-  `format_validation_error`, `PullRequestRef.sort_key`,
-  `has_agent_signature`/`contains_agent_signature`, and `package_version` each
-  live in one module.
+  `normalize_reviewers`, `coerce_enum`, `parse_utc_iso`, `format_utc_iso`,
+  `resolve_github_host`, `PullRequestRef.sort_key`, and
+  `has_agent_signature`/`contains_agent_signature` each live in one module,
+  while trivial module-local helpers (such as private Pydantic validation-error
+  formatters in `store.py` and `server.py`, or `gh/client.py`'s User-Agent
+  version lookup) stay local to preserve layer isolation.
 
 ## Data flow
 
 1. `subscribe` parses a PR URL or `OWNER/REPO#N` and loads its current state.
 2. The initial load sets the timeline cursor. Existing activity is not replayed.
 3. A background task batches first-page timeline polls across watched PRs into
-   chunked aliased GraphQL requests, falling back to per-PR queries for
-   pagination or to isolate partial errors. When `updatedAt` has not advanced
-   (and is at least one second older than the server clock, with no new
-   timeline items), it skips the REST review-comment call; otherwise
-   `GitHubClient` sends a cached `If-None-Match` (`ETag`) when available so
-   unchanged lists return `304 Not Modified` at zero rate-limit cost.
-4. `PullRequestSnapshot` and `WatchState` convert new timeline items, review
-   comments, and state changes to events without mutating either input.
-5. Events enter the in-memory queue. A short `batch_window` follow-up re-polls
-   only PRs that had activity in the first pass (skipped on rate limits) and
-   combines events for each PR into one message.
+   chunked aliased GraphQL requests, isolating per-PR schema errors via
+   `gql_has_pull_request` presence checks and a single validated parse per PR
+   (falling back to per-PR queries only for pagination or untargeted batch
+   failures). When `updatedAt` has not advanced (and is at least one second
+   older than the server clock, with no new timeline items), it skips the REST
+   review-comment call; otherwise `GitHubClient` sends a cached
+   `If-None-Match` (`ETag`) when available so unchanged lists return
+   `304 Not Modified` at zero rate-limit cost.
+4. `PullRequestSnapshot` and `WatchState.apply_poll` convert new timeline
+   items, review comments, and state changes to `(next_watch, events)` without
+   mutating either input.
+5. Events enter the in-memory queue. A short lock-free `batch_window`
+   (coordinated via a per-window `coalesce_event` that `poll_now()` can
+   interrupt) re-polls only PRs that had activity in the first pass (skipped on
+   rate limits) and combines events for each PR into one message.
 6. If the client supports Claude Code channels, the server sends
    `notifications/claude/channel`. `pending_events` returns unread events for
    clients without channel support and acts as a recovery path for Claude Code.
@@ -151,7 +176,9 @@ Each new review comment is one event. Channel delivery combines events for the
 same PR into one message. Individual check runs are summarized by the latest
 commit's rollup; when the rollup enters `FAILURE` or `ERROR` (or fails on a new
 head commit), failing check runs and status contexts are fetched on demand and
-attached to the check event.
+attached to the check event. Transient or rate-limit errors during that fetch
+propagate out of the PR observation so the poll retries rather than locking in
+an empty `failed_checks` list.
 
 Wake triggers are modeled by `WakeTrigger(StrEnum)` and configured via
 `GHARK_WAKE_ON` (explicit lists, `'none'`, or `+`/`-` deltas against defaults)
@@ -172,10 +199,11 @@ the per-PR cursor. State changes compare the current PR state and check rollup
 with the previous snapshot. When GitHub transiently returns `UNKNOWN` for checks
 or mergeability during recalculation, `PullRequestSnapshot.reconcile_with`
 normalizes the snapshot once for both event detection and state evolution—
-preserving `mergeable` and `merge_state` independently and preserving `checks`
-only while `head_oid` is unchanged—so settling back does not emit spurious
-transitions and stale failures never smear onto a new commit. A merged or
-closed PR is reported and removed from the active subscription set.
+preserving `checks` only while `head_oid` is unchanged, and preserving
+`mergeable` and `merge_state` unless `head_oid` changed from a conflicting
+commit—so settling back does not emit spurious transitions and stale failures
+or conflicts never smear onto a new commit. A merged or closed PR is reported
+and removed from the active subscription set.
 
 The server has no GitHub write tools; the session writes through `gh`. It
 reports activity by every author. Reviews and comments by a configured reviewer
@@ -187,8 +215,13 @@ the reviewer's login; either the Claude Code signature
 invisible multi-agent marker (`<!-- ghark:agent -->`) marks agent-authored
 comments, and signed comments are never actionable. Both the server and the
 signature hook share the same check (`has_agent_signature` /
-`contains_agent_signature` in `models.py`) on the last non-empty, non-quoted
-line, so quoting an earlier signed comment does not mask an unsigned reply.
+`contains_agent_signature` in `models/primitives.py`, re-exported by
+`ghark.models`) on the last non-empty, non-quoted line, so quoting an earlier
+signed comment does not mask an unsigned reply. `ghark/hooks.py` parses Bash
+commands with a quote-aware shell tokenizer (that tracks unescaped shell
+expansions and quoted heredocs, and strips leading `-R`, `--repo`, and
+`--hostname` `gh` flags) so legitimate quoted strings do not false-positive
+while dynamic inputs fail open.
 Without that rule each reply would wake the session again. A pending review is
 the viewer's unsubmitted draft and is not reported. The timeline cursor may pass
 it: GitHub orders a review by its submission time, so the submitted review
@@ -297,10 +330,13 @@ day. If the model ignores a wake, no waiter runs until the next session start.
 in `~/.claude/settings.json` (or `--project` / `--settings`) using direct
 console-script paths rather than `uv run` to eliminate per-call `uv` latency
 and venv lock contention, preserving all unrelated settings and hooks via
-atomic replace. `ghark doctor` inspects the configured GitHub host, token
-source, optional live GitHub API connectivity (`--offline` to skip), `gh` CLI
-availability, Claude Code hook wiring, and state-directory permissions and
-active server leases.
+atomic replace and cleaning up any stray `ghark` hooks left in unmanaged hook
+events. `ghark doctor` inspects the configured GitHub host, token source,
+optional live GitHub API connectivity (`--offline` to skip), `gh` CLI
+availability, Claude Code hook wiring (verifying per-file completeness across
+all four slots, `"type": "command"`, valid shell quoting, executable targets,
+`asyncRewake: true` on wake hooks, and expected matchers), and state-directory
+permissions and active server leases.
 
 Lease and waiter files are never deleted while in use, because unlinking a
 lock file races with processes opening it. At startup the server deletes state
@@ -318,7 +354,8 @@ that already exist would never wake it.
 ### Per-session commit-on-drain persistence
 
 When a server holds its session lease, it persists committed watches and
-reviewers to `<session ID>.state.json` (`"version": 1`) using atomic replace:
+reviewers to `<session ID>.state.json` (`"version": 1`, host-scoped via
+`"host"`) using atomic replace:
 
 - `SessionState` maintains a dedicated committed watch map updated only on
   `subscribe` (adds that PR), `unsubscribe` (removes that PR), and
@@ -326,12 +363,17 @@ reviewers to `<session ID>.state.json` (`"version": 1`) using atomic replace:
 - Unread events are not serialized separately; a crash or restart before drain
   simply re-fetches from the last committed checkpoint (at-least-once delivery)
   and catches up on review activity that arrived while offline.
-- On startup, if `<session ID>.state.json` loads cleanly, the server restores
-  its watches and reviewers, skips git discovery, and polls restored watches
-  immediately instead of sleeping for the first poll interval so offline
-  activity wakes the session right away. Missing, corrupt, all-malformed, or
-  unsupported-version state files log a warning and degrade cleanly so startup
-  discovery can recover.
+- State files are host-scoped: `save_session` records the configured `"host"`,
+  and `load_session` defaults legacy v1 files without `"host"` to `github.com`
+  for backwards compatibility. Files saved for a different host are ignored
+  with a warning, and any watch entry whose `snapshot.url` host does not match
+  the configured host is skipped.
+- On startup, if `<session ID>.state.json` loads cleanly for the configured
+  host, the server restores its watches and reviewers, skips git discovery, and
+  polls restored watches immediately instead of sleeping for the first poll
+  interval so offline activity wakes the session right away. Missing, corrupt,
+  cross-host, all-malformed, or unsupported-version state files log a warning
+  and degrade cleanly so startup discovery can recover.
 - Because an in-process `/resume` switches the conversation without restarting
   MCP servers, `.state.json` follows the server's startup session ID while that
   process runs; restarting or resuming a session in a new Claude Code process
