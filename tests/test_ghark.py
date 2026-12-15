@@ -1741,6 +1741,21 @@ class GraphQLQueryTests(unittest.TestCase):
         self.assertIs(snap.merge_state, ghark.models.MergeState.UNKNOWN)
         self.assertIs(snap.checks, ghark.models.CheckState.UNKNOWN)
 
+        # Direct Python-field validation preserves explicit flattened fields.
+        direct = ghark.gh.schema.PullRequestPayload.model_validate(
+            {
+                "checks": "SUCCESS",
+                "timeline_nodes": ({"__typename": "PullRequestCommit"},),
+                "timeline_page": {"hasNextPage": True, "endCursor": "c1"},
+                "pending_review_ids": {42},
+            }
+        )
+        self.assertIs(direct.checks, ghark.models.CheckState.SUCCESS)
+        self.assertEqual(direct.timeline_nodes, ({"__typename": "PullRequestCommit"},))
+        self.assertTrue(direct.timeline_page.has_next_page)
+        self.assertEqual(direct.timeline_page.end_cursor, "c1")
+        self.assertEqual(direct.pending_review_ids, frozenset({42}))
+
         # Malformed REST review comments are logged and skipped individually.
         valid_comment = {
             "id": 10,
@@ -4056,6 +4071,9 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         polled_batches: list[list[ghark.models.PullRequestRef]] = []
 
         class BatchGitHub:
+            async def viewer_login(self) -> str:
+                return "reviewer"
+
             async def observations(
                 self, watches: list[ghark.models.WatchState]
             ) -> dict[ghark.models.PullRequestRef, ghark.models.PollResult | Exception]:
@@ -4156,6 +4174,9 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         retry_values = iter([90.0, 10_000.0])
 
         class RateLimitedGitHub:
+            async def viewer_login(self) -> str:
+                return "reviewer"
+
             async def observations(
                 self, watches: list[ghark.models.WatchState]
             ) -> dict[ghark.models.PullRequestRef, ghark.models.PollResult | Exception]:
@@ -4296,6 +4317,9 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
             state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor))
 
         class Partial404GitHub:
+            async def viewer_login(self) -> str:
+                return "reviewer"
+
             async def observations(
                 self, watches: list[ghark.models.WatchState]
             ) -> dict[ghark.models.PullRequestRef, ghark.models.PollResult | Exception]:
@@ -4494,6 +4518,9 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         calls = 0
 
         class SecondaryLimitGitHub:
+            async def viewer_login(self) -> str:
+                return "reviewer"
+
             async def observations(
                 self, watches: Sequence[ghark.models.WatchState]
             ) -> dict[ghark.models.PullRequestRef, ghark.models.PollResult | Exception]:
@@ -4632,6 +4659,9 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         shared_err = ghark.gh.GitHubError("502 Bad Gateway", transient=True)
 
         class SharedErrorGitHub:
+            async def viewer_login(self) -> str:
+                return "reviewer"
+
             async def observations(
                 self, watches: Sequence[ghark.models.WatchState]
             ) -> dict[ghark.models.PullRequestRef, ghark.models.PollResult | Exception]:
@@ -4655,6 +4685,9 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class _SingleObservationGitHub:
+    async def viewer_login(self) -> str:
+        return "reviewer"
+
     async def observation(
         self, watch: ghark.models.WatchState
     ) -> ghark.models.PollResult:
@@ -4980,7 +5013,8 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         state = ghark.session.SessionState()
 
         service = ghark.server.SessionService(state, github)
-        await service.discover(self.repo)
+        with self.assertLogs("ghark", "INFO") as logs:
+            await service.discover(self.repo)
         listed = service.subscriptions()
 
         self.assertEqual(
@@ -4989,6 +5023,13 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 ghark.models.PullRequestRef("owner", "repo", 1),
                 ghark.models.PullRequestRef("upstream", "repo", 4),
             ],
+        )
+        self.assertTrue(
+            any(
+                "found 2 PR(s): owner/repo#1, upstream/repo#4" in line
+                for line in logs.output
+            ),
+            logs.output,
         )
         self.assertEqual(state.subscriptions()[0].timeline_cursor, "cursor-1")
         self.assertEqual(state.reviewers, frozenset({"me"}))
@@ -6343,7 +6384,13 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(extra, CallToolResult)
         assert isinstance(extra, CallToolResult)
         self.assertTrue(extra.isError)
+        self.assertEqual(
+            await service.dispatch("pending_events", None),
+            {"events": [], "dropped_events": 0},
+        )
         self.assertEqual(list(self.state_dir.iterdir()), [])
+        cwd = pathlib.Path.cwd()
+        self.assertEqual(ghark.server._working_dir_candidates(cwd), (cwd,))
 
     async def test_discover_persists_watches_and_restart_restores_without_rediscovery(
         self,

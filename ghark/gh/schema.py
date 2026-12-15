@@ -4,7 +4,7 @@ import contextlib
 import datetime
 import enum
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Annotated, Any, Literal, TypeAlias, TypeVar, get_args
 
 from pydantic import (
@@ -38,6 +38,7 @@ from ..models import (
     ReviewState,
     TimelineDetail,
     coerce_enum,
+    parse_utc_iso,
 )
 
 __all__ = [
@@ -60,7 +61,6 @@ __all__ = [
 logger = logging.getLogger("ghark")
 
 EnumT = TypeVar("EnumT", bound=enum.StrEnum)
-ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
 # --- Public wire-boundary parsers (mirroring gh/gql.py) -----------------------
@@ -75,7 +75,10 @@ def gql_parse_viewer_pull_requests(data: Mapping[str, Any]) -> "ViewerPullReques
     """Extract one page of authored PRs from ``gql_viewer_pull_requests()``."""
     page = _ViewerPullRequests.model_validate(data)
     authored = _parse_items(
-        _AUTHORED_PR_ADAPTER, page.nodes, label="authored pull request", skip_none=True
+        _AuthoredPullRequestNode.model_validate,
+        page.nodes,
+        label="authored pull request",
+        skip_none=True,
     )
     return ViewerPullRequestsPage(
         pull_requests=tuple(item.to_authored() for item in authored),
@@ -87,20 +90,16 @@ def gql_parse_pull_request(
     data: Mapping[str, Any], *, alias: str = "repository"
 ) -> "PullRequestPayload | None":
     """Extract and validate ``data[alias].pullRequest``, or ``None`` if absent."""
-    repo = data.get(alias)
-    raw_pr = repo.get("pullRequest") if isinstance(repo, Mapping) else None
-    if not isinstance(raw_pr, Mapping):
-        return None
-    return PullRequestPayload.model_validate(raw_pr)
+    raw_pr = _raw_pr(data, alias)
+    return PullRequestPayload.model_validate(raw_pr) if raw_pr is not None else None
 
 
 def gql_parse_failed_checks(
     data: Mapping[str, Any], *, alias: str = "repository"
 ) -> tuple[CheckFailure, ...]:
     """Extract failing check runs and status contexts from a failed-checks response."""
-    repo = data.get(alias)
-    raw_pr = repo.get("pullRequest") if isinstance(repo, Mapping) else None
-    if not isinstance(raw_pr, Mapping):
+    raw_pr = _raw_pr(data, alias)
+    if raw_pr is None:
         return ()
     rollup = _latest_rollup(raw_pr.get("commits"))
     contexts = rollup.get("contexts")
@@ -108,7 +107,7 @@ def gql_parse_failed_checks(
     if not isinstance(nodes, list):
         return ()
     parsed = _parse_items(
-        _CHECK_CONTEXT_ADAPTER, nodes, label="check context", quiet=True
+        _CHECK_CONTEXT_ADAPTER.validate_python, nodes, label="check context", quiet=True
     )
     return tuple(f for item in parsed if (f := item.to_failure()) is not None)
 
@@ -117,7 +116,9 @@ def gql_parse_timeline(
     nodes: Sequence[Any], *, pr: PullRequestRef | None = None
 ) -> tuple[TimelineDetail, ...]:
     """Project timeline nodes, skipping unreadable/unknown items to advance cursors."""
-    parsed = _parse_items(_TIMELINE_ADAPTER, nodes, label="timeline item", pr=pr)
+    parsed = _parse_items(
+        _TIMELINE_ADAPTER.validate_python, nodes, label="timeline item", pr=pr
+    )
     return tuple(d for item in parsed if (d := item.to_detail()) is not None)
 
 
@@ -139,7 +140,7 @@ def rest_parse_review_comments(
 ) -> tuple[ReviewComment, ...]:
     """Project REST review comments, skipping malformed records with a warning."""
     parsed = _parse_items(
-        _REVIEW_COMMENT_ADAPTER, records, label="review comment", pr=pr
+        _ReviewCommentNode.model_validate, records, label="review comment", pr=pr
     )
     return tuple(item.to_comment() for item in parsed)
 
@@ -157,6 +158,12 @@ def tolerant_enum(
 # --- Wire models --------------------------------------------------------------
 
 
+def _raw_pr(data: Mapping[str, Any], alias: str) -> Mapping[str, Any] | None:
+    repo = data.get(alias)
+    raw_pr = repo.get("pullRequest") if isinstance(repo, Mapping) else None
+    return raw_pr if isinstance(raw_pr, Mapping) else None
+
+
 def _parse_bigint(value: Any) -> int | None:
     if type(value) is int:
         return value
@@ -164,18 +171,6 @@ def _parse_bigint(value: Any) -> int | None:
         with contextlib.suppress(ValueError):
             return int(value)
     return None
-
-
-def _parse_iso_utc(value: Any) -> datetime.datetime:
-    if not isinstance(value, str) or not value:
-        raise ValueError("Timestamp must be an ISO 8601 string.")
-    parsed = datetime.datetime.fromisoformat(value)
-    if parsed.utcoffset() is None:
-        raise ValueError("Timestamp must include a timezone.")
-    try:
-        return parsed.astimezone(datetime.UTC)
-    except OverflowError as exc:
-        raise ValueError("Timestamp is out of UTC range.") from exc
 
 
 def _latest_rollup(commits: Any) -> Mapping[str, Any]:
@@ -188,13 +183,26 @@ def _latest_rollup(commits: Any) -> Mapping[str, Any]:
     return rollup if isinstance(rollup, Mapping) else {}
 
 
+def _pending_review_ids(reviews: Any) -> frozenset[int]:
+    nodes = reviews.get("nodes") if isinstance(reviews, Mapping) else None
+    if not isinstance(nodes, list):
+        return frozenset()
+    return frozenset(
+        rid
+        for node in nodes
+        if isinstance(node, Mapping)
+        and (rid := _parse_bigint(node.get("fullDatabaseId"))) is not None
+        and rid > 0
+    )
+
+
 _Str = Annotated[str, BeforeValidator(lambda v: v if isinstance(v, str) else "")]
 _OptInt = Annotated[
     int | None, BeforeValidator(lambda v: v if type(v) is int else None)
 ]
 _BigInt = Annotated[int | None, BeforeValidator(_parse_bigint)]
 _Bool = Annotated[bool, BeforeValidator(bool)]
-_IsoUtc = Annotated[datetime.datetime, BeforeValidator(_parse_iso_utc)]
+_IsoUtc = Annotated[datetime.datetime, BeforeValidator(parse_utc_iso)]
 _RawList = Annotated[
     list[Any], BeforeValidator(lambda v: list(v) if isinstance(v, list) else [])
 ]
@@ -218,19 +226,10 @@ class GraphqlError(_WireModel):
         BeforeValidator(lambda v: v if isinstance(v, str) and v else "GraphQL error"),
     ] = "GraphQL error"
     type: _Str = ""
-    path: tuple[Any, ...] = Field(
-        default=(),
-        validation_alias="path",
-    )
-
-    @model_validator(mode="before")
-    @classmethod
-    def _normalize_path(cls, data: Any) -> Any:
-        if isinstance(data, Mapping) and not isinstance(
-            data.get("path"), (list, tuple)
-        ):
-            return {**data, "path": ()}
-        return data
+    path: Annotated[
+        tuple[Any, ...],
+        BeforeValidator(lambda v: tuple(v) if isinstance(v, (list, tuple)) else ()),
+    ] = ()
 
     @property
     def is_rate_limited(self) -> bool:
@@ -273,22 +272,13 @@ class PullRequestPayload(_WireModel):
         tl_map = timeline if isinstance(timeline, Mapping) else {}
         tl_nodes = tl_map.get("nodes")
         tl_page = tl_map.get("pageInfo")
-        reviews = data.get("reviews")
-        rev_nodes = reviews.get("nodes") if isinstance(reviews, Mapping) else None
-        pending_ids = frozenset(
-            rid
-            for node in (rev_nodes if isinstance(rev_nodes, list) else ())
-            if isinstance(node, Mapping)
-            and (rid := _parse_bigint(node.get("fullDatabaseId"))) is not None
-            and rid > 0
-        )
-        return {
-            **data,
+        defaults = {
             "checks": _latest_rollup(data.get("commits")).get("state"),
             "timeline_nodes": tuple(tl_nodes) if isinstance(tl_nodes, list) else (),
             "timeline_page": tl_page if isinstance(tl_page, Mapping) else {},
-            "pending_review_ids": pending_ids,
+            "pending_review_ids": _pending_review_ids(data.get("reviews")),
         }
+        return {**defaults, **data}
 
     def to_snapshot(self) -> PullRequestSnapshot:
         return PullRequestSnapshot(
@@ -467,7 +457,7 @@ class _AuthoredPullRequestNode(_WireModel):
 
 
 def _parse_items(
-    adapter: TypeAdapter[Any],
+    validate: Callable[[Any], Any],
     items: Sequence[Any],
     *,
     label: str,
@@ -487,7 +477,7 @@ def _parse_items(
                 )
             continue
         try:
-            parsed.append(adapter.validate_python(item))
+            parsed.append(validate(item))
         except (ValidationError, ValueError) as exc:
             if not quiet:
                 detail = item.get("__typename") if "__typename" in item else exc
@@ -517,12 +507,6 @@ _CheckContextNode: TypeAlias = Annotated[
 
 _TIMELINE_ADAPTER: TypeAdapter[_TimelineNode] = TypeAdapter(_TimelineNode)
 _CHECK_CONTEXT_ADAPTER: TypeAdapter[_CheckContextNode] = TypeAdapter(_CheckContextNode)
-_REVIEW_COMMENT_ADAPTER: TypeAdapter[_ReviewCommentNode] = TypeAdapter(
-    _ReviewCommentNode
-)
-_AUTHORED_PR_ADAPTER: TypeAdapter[_AuthoredPullRequestNode] = TypeAdapter(
-    _AuthoredPullRequestNode
-)
 
 TIMELINE_TYPENAMES: frozenset[str] = _literal_typenames(_TimelineNode)
 CHECK_CONTEXT_TYPENAMES: frozenset[str] = _literal_typenames(_CheckContextNode)

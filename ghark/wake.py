@@ -207,10 +207,7 @@ def server_lease(
 ) -> Iterator[bool]:
     """Hold this session's lease while serving, after lowering a stale flag."""
     validate_session_id(session)
-    raw_pid = os.getpid() if pid is None else pid
-    lease_pid = _valid_pid(raw_pid)
-    if lease_pid is None:
-        raise ValueError(f"Invalid server PID: {raw_pid!r}")
+    lease_pid = _resolve_pid(pid, "server")
     directory = _resolve_state_dir(state_dir)
     with _exclusive(_lease_file(session, state_dir=directory), wait=LEASE_WAIT) as lock:
         if lock is not None:
@@ -246,10 +243,7 @@ def raise_flag(
 ) -> None:
     """Flag unread review requests and PR outcomes for this session's waiter."""
     validate_session_id(session)
-    raw_pid = os.getpid() if lease_pid is None else lease_pid
-    resolved_pid = _valid_pid(raw_pid)
-    if resolved_pid is None:
-        raise ValueError(f"Invalid lease PID: {raw_pid!r}")
+    resolved_pid = _resolve_pid(lease_pid, "lease")
 
     triggers = {
         name: pr_list
@@ -410,6 +404,14 @@ def _sweep_entry(path: pathlib.Path, now: float, directory: pathlib.Path) -> Non
 
 def _valid_pid(value: Any) -> int | None:
     return value if type(value) is int and value > 1 else None
+
+
+def _resolve_pid(pid: int | None, label: str) -> int:
+    raw_pid = os.getpid() if pid is None else pid
+    resolved = _valid_pid(raw_pid)
+    if resolved is None:
+        raise ValueError(f"Invalid {label} PID: {raw_pid!r}")
+    return resolved
 
 
 def _parse_ascii_pid(token: str, *, min_pid: int = 2) -> int | None:

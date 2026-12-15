@@ -120,7 +120,7 @@ def subscribe_context(event: dict[str, Any]) -> str | None:
     if not isinstance(command, str) or not _PR_CREATE.search(command):
         return None
     response = event.get("tool_response")
-    if not isinstance(response, dict) or _failed(response):
+    if not isinstance(response, dict) or response.get("interrupted") is True:
         return None
 
     url = _created_pr_url(response)
@@ -329,22 +329,17 @@ def _cli_bodies(args: list[str]) -> list[_Body]:
     bodies: list[_Body] = []
     i = 0
     while i < len(args):
-        arg = args[i]
-        flag, inline, has_inline = _split_flag(arg)
+        flag, inline, has_inline = _split_flag(args[i])
         if flag not in ("-b", "--body", "-F", "--body-file"):
             i += 1
             continue
-        if has_inline:
-            value: str | None = inline
-        else:
-            i += 1
-            value = args[i] if i < len(args) else None
+        value, i = _flag_value(args, i, inline, has_inline)
         if value is not None:
-            if flag in ("-b", "--body"):
-                bodies.append(_LiteralBody("--body", value))
-            else:
-                bodies.append(_FileBody(f"file {value}", value))
-        i += 1
+            bodies.append(
+                _LiteralBody("--body", value)
+                if flag in ("-b", "--body")
+                else _FileBody(f"file {value}", value)
+            )
     return bodies
 
 
@@ -378,11 +373,8 @@ def _parse_api_args(args: list[str]) -> _ApiRequest:
                 endpoint = arg
             i += 1
             continue
-        if has_inline:
-            value = inline
-        else:
-            i += 1
-            value = args[i] if i < len(args) else ""
+        raw_value, i = _flag_value(args, i, inline, has_inline)
+        value = raw_value or ""
         if flag in ("-X", "--method"):
             method = value.upper()
         elif flag in ("-f", "--raw-field", "-F", "--field"):
@@ -390,7 +382,6 @@ def _parse_api_args(args: list[str]) -> _ApiRequest:
             fields.append(_ApiField(flag, key, field_value))
         elif flag == "--input":
             inputs.append(value)
-        i += 1
     return _ApiRequest(endpoint, method, fields, inputs)
 
 
@@ -496,6 +487,14 @@ def _literal_text(value: str, command: str, *, key: str = "") -> str | None:
     return None if _EXPANSION.search(value) else value
 
 
+def _flag_value(
+    args: list[str], index: int, inline: str, has_inline: bool
+) -> tuple[str | None, int]:
+    if has_inline:
+        return inline, index + 1
+    return (args[index + 1] if index + 1 < len(args) else None), index + 2
+
+
 def _split_flag(arg: str) -> tuple[str, str, bool]:
     if arg.startswith("--"):
         flag, eq, inline = arg.partition("=")
@@ -511,11 +510,6 @@ def _is_cmd_separator(token: str) -> bool:
 
 def _is_operator(token: str) -> bool:
     return bool(token) and set(token) <= _SEPARATORS
-
-
-def _failed(response: dict[str, Any]) -> bool:
-    """Whether a Bash tool response reports an unsuccessful run."""
-    return response.get("interrupted") is True
 
 
 def _created_pr_url(response: dict[str, Any]) -> str | None:

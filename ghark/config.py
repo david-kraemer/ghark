@@ -49,13 +49,11 @@ def settings_from_env() -> Settings:
 
 
 def ghark_poll_seconds(default: float = 30, minimum: float = 5) -> float:
-    seconds = _environ_get_float("GHARK_POLL_SECONDS", default)
-    return _seconds(seconds, default, minimum)
+    return _env_seconds("GHARK_POLL_SECONDS", default, minimum)
 
 
 def ghark_batch_seconds(default: float = 5, minimum: float = 0) -> float:
-    seconds = _environ_get_float("GHARK_BATCH_SECONDS", default)
-    return _seconds(seconds, default, minimum)
+    return _env_seconds("GHARK_BATCH_SECONDS", default, minimum)
 
 
 def ghark_reviewers() -> frozenset[str]:
@@ -104,12 +102,9 @@ def package_version() -> str:
         return "0.0.0"
 
 
-def _environ_get_float(key: str, default: float) -> float:
+def _env_seconds(key: str, default: float, minimum: float) -> float:
     try:
-        return float(os.environ.get(key, default))
+        value = float(os.environ.get(key, default))
     except ValueError:
-        return default
-
-
-def _seconds(value: float, default: float, minimum: float) -> float:
+        value = default
     return max(minimum, value) if math.isfinite(value) else default

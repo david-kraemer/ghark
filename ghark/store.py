@@ -28,6 +28,7 @@ from .models import (
     WatchState,
     coerce_enum,
     normalize_reviewers,
+    parse_utc_iso,
     validate_session_id,
 )
 from .wake import write_text_atomic
@@ -35,6 +36,7 @@ from .wake import write_text_atomic
 __all__ = [
     "STATE_VERSION",
     "SavedSession",
+    "format_validation_error",
     "load_session",
     "save_session",
     "state_file",
@@ -105,20 +107,13 @@ def _json_default(value: Any) -> Any:
     raise TypeError(f"Unsupported type: {type(value).__name__}")
 
 
-def _parse_utc_iso(value: Any) -> datetime.datetime:
-    if not isinstance(value, str) or not value:
-        raise ValueError("Timestamp must be an ISO 8601 string.")
-    parsed = datetime.datetime.fromisoformat(value)
-    if parsed.utcoffset() is None:
-        raise ValueError("Timestamp must include a timezone.")
-    try:
-        return parsed.astimezone(datetime.UTC)
-    except OverflowError as exc:
-        raise ValueError("Timestamp is out of UTC range.") from exc
+def _enum_field(enum_type: Any, default: Any) -> Any:
+    validator = BeforeValidator(lambda v: coerce_enum(enum_type, v, default))
+    return Annotated[enum_type, validator, Field(default=default)]
 
 
 _PositiveInt = Annotated[StrictInt, Field(ge=1)]
-_UtcIso = Annotated[datetime.datetime, BeforeValidator(_parse_utc_iso)]
+_UtcIso = Annotated[datetime.datetime, BeforeValidator(parse_utc_iso)]
 
 
 class _Schema(BaseModel):
@@ -132,25 +127,11 @@ class _PrSchema(_Schema):
 
 
 class _SnapshotSchema(_Schema):
-    status: Annotated[
-        PullRequestStatus,
-        BeforeValidator(
-            lambda v: coerce_enum(PullRequestStatus, v, PullRequestStatus.UNKNOWN)
-        ),
-    ] = PullRequestStatus.UNKNOWN
-    mergeable: Annotated[
-        Mergeability,
-        BeforeValidator(lambda v: coerce_enum(Mergeability, v, Mergeability.UNKNOWN)),
-    ] = Mergeability.UNKNOWN
-    merge_state: Annotated[
-        MergeState,
-        BeforeValidator(lambda v: coerce_enum(MergeState, v, MergeState.UNKNOWN)),
-    ] = MergeState.UNKNOWN
+    status: _enum_field(PullRequestStatus, PullRequestStatus.UNKNOWN)
+    mergeable: _enum_field(Mergeability, Mergeability.UNKNOWN)
+    merge_state: _enum_field(MergeState, MergeState.UNKNOWN)
     head_oid: StrictStr = ""
-    checks: Annotated[
-        CheckState,
-        BeforeValidator(lambda v: coerce_enum(CheckState, v, CheckState.UNKNOWN)),
-    ] = CheckState.UNKNOWN
+    checks: _enum_field(CheckState, CheckState.UNKNOWN)
     title: StrictStr = ""
     url: StrictStr = ""
 
@@ -197,7 +178,7 @@ def _read_envelope(path: pathlib.Path, session: str) -> _SessionEnvelope | None:
     try:
         return _SessionEnvelope.model_validate_json(raw)
     except ValidationError as exc:
-        detail = _format_error(exc)
+        detail = format_validation_error(exc)
         logger.warning(
             "Ignoring state file %s for session %s: %s", path, session, detail
         )
@@ -221,7 +202,9 @@ def _load_watches(
             watch = _WatchSchema.model_validate(entry).to_watch()
         except (ValidationError, ValueError) as exc:
             detail = (
-                _format_error(exc) if isinstance(exc, ValidationError) else str(exc)
+                format_validation_error(exc)
+                if isinstance(exc, ValidationError)
+                else str(exc)
             )
             logger.warning(
                 "Skipping malformed watch entry in %s for session %s: %s",
@@ -243,7 +226,8 @@ def _load_watches(
     return tuple(watches)
 
 
-def _format_error(exc: ValidationError) -> str:
+def format_validation_error(exc: ValidationError) -> str:
+    """Format a Pydantic ``ValidationError`` into a concise semicolon-separated line."""
     parts = []
     for err in exc.errors(include_url=False, include_input=False):
         loc = ".".join(str(part) for part in err["loc"])

@@ -46,6 +46,7 @@ __all__ = [
     "has_agent_signature",
     "is_valid_session_id",
     "normalize_reviewers",
+    "parse_utc_iso",
     "validate_session_id",
 ]
 
@@ -342,18 +343,6 @@ class ActivityEvent:
         line = f"{self.kind}: {self.summary}"
         return f"{line} (by {self.actor})" if self.actor else line
 
-    @property
-    def header(self) -> str:
-        return f"{self.pr}: {self.snapshot.title}"
-
-    @property
-    def title(self) -> str:
-        return self.snapshot.title
-
-    @property
-    def url(self) -> str:
-        return self.snapshot.url
-
     def as_dict(self) -> dict[str, Any]:
         extras = {k: v for k, v in self.detail.wire_fields().items() if v is not None}
         return {
@@ -401,9 +390,9 @@ class ChannelMessage:
         first = self.events[0]
         details = "; ".join(event.summary_line for event in self.events)
         return (
-            f"{first.header}\n"
+            f"{first.pr}: {first.snapshot.title}\n"
             f"{details}\n"
-            f"{first.url}\n"
+            f"{first.snapshot.url}\n"
             "Handle it as the ghark server instructions describe."
         )
 
@@ -563,14 +552,10 @@ class CommitDetail(_Detail):
         )
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
-class CommentDetail(_Detail):
-    kind: ClassVar[ActivityKind] = ActivityKind.COMMENT
-    actor: str = ""
-    body: str = ""
-    signed: bool = False
-    comment_id: int | None = None
-    url: str = ""
+class _BodyDetail(_Detail):
+    __slots__ = ()
+    body: str
+    signed: bool
 
     def bounded(self) -> Self:
         return dataclasses.replace(
@@ -578,6 +563,16 @@ class CommentDetail(_Detail):
             body=bound_body(self.body) if self.body.strip() else "",
             signed=self.signed or has_agent_signature(self.body),
         )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class CommentDetail(_BodyDetail):
+    kind: ClassVar[ActivityKind] = ActivityKind.COMMENT
+    actor: str = ""
+    body: str = ""
+    signed: bool = False
+    comment_id: int | None = None
+    url: str = ""
 
     def is_actionable(self, reviewers: frozenset[str]) -> bool:
         return _is_reviewer_request(self.actor, self.body, self.signed, reviewers)
@@ -594,7 +589,7 @@ class CommentDetail(_Detail):
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class ReviewDetail(_Detail):
+class ReviewDetail(_BodyDetail):
     kind: ClassVar[ActivityKind] = ActivityKind.REVIEW
     actor: str = ""
     state: ReviewState = ReviewState.REVIEWED
@@ -606,13 +601,6 @@ class ReviewDetail(_Detail):
     def __post_init__(self) -> None:
         if not isinstance(self.state, ReviewState):
             raise TypeError("ReviewDetail.state must be a ReviewState.")
-
-    def bounded(self) -> Self:
-        return dataclasses.replace(
-            self,
-            body=bound_body(self.body) if self.body.strip() else "",
-            signed=self.signed or has_agent_signature(self.body),
-        )
 
     def is_actionable(self, reviewers: frozenset[str]) -> bool:
         ignored = self.state is ReviewState.DISMISSED or (
@@ -747,6 +735,19 @@ CLAUDE_SIGNATURE = "Generated with [Claude Code]"
 MAX_BODY_CHARS = 8_000
 
 _EnumT = TypeVar("_EnumT", bound=enum.StrEnum)
+
+
+def parse_utc_iso(value: Any) -> datetime.datetime:
+    """Parse a timezone-aware ISO 8601 timestamp string into UTC."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("Timestamp must be an ISO 8601 string.")
+    parsed = datetime.datetime.fromisoformat(value)
+    if parsed.utcoffset() is None:
+        raise ValueError("Timestamp must include a timezone.")
+    try:
+        return parsed.astimezone(datetime.UTC)
+    except OverflowError as exc:
+        raise ValueError("Timestamp is out of UTC range.") from exc
 
 
 def normalize_reviewers(values: Iterable[str]) -> frozenset[str]:

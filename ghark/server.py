@@ -26,7 +26,7 @@ from .discovery import owned_pull_requests, resolve_checkout_dir
 from .gh import GitHubClient, GitHubError
 from .models import PullRequestRef, is_valid_session_id
 from .session import SessionState
-from .store import load_session, save_session
+from .store import format_validation_error, load_session, save_session
 from .wake import (
     claude_session_id,
     clear_flag,
@@ -147,7 +147,7 @@ def create_server(
 
     @server.call_tool()
     async def call_tool(
-        name: str, arguments: dict[str, Any]
+        name: str, arguments: dict[str, Any] | None
     ) -> dict[str, Any] | CallToolResult:
         attach_channel()
         return await service.dispatch(name, arguments)
@@ -195,20 +195,15 @@ class SessionService:
         except Exception as exc:
             logger.warning("Discovery skipped in %s: %s", checkout_dir, exc)
             return
+        subscribed: list[PullRequestRef] = []
         for pr in prs:
-            if not await self._discover_one(pr):
+            if not await self._discover_one(pr, subscribed):
                 break
-        subscribed = ", ".join(str(watch.pr) for watch in self.state.subscriptions())
-        logger.info(
-            "Discovery in %s found %d PR(s): %s", checkout_dir, len(prs), subscribed
-        )
+        names = ", ".join(str(pr) for pr in subscribed)
+        logger.info("Discovery in %s found %d PR(s): %s", checkout_dir, len(prs), names)
 
     async def subscribe(self, pr_input: str | PullRequestRef) -> dict[str, Any]:
-        pr = (
-            pr_input
-            if isinstance(pr_input, PullRequestRef)
-            else PullRequestRef.from_input(pr_input)
-        )
+        pr = _parse_pr(pr_input)
         if self.state.watch(pr) is not None:
             return {"status": "already_subscribed", "pr": str(pr)}
         if not self.state.reviewers:
@@ -228,11 +223,7 @@ class SessionService:
         }
 
     def unsubscribe(self, pr_input: str | PullRequestRef) -> dict[str, str]:
-        pr = (
-            pr_input
-            if isinstance(pr_input, PullRequestRef)
-            else PullRequestRef.from_input(pr_input)
-        )
+        pr = _parse_pr(pr_input)
         removed = self.state.unsubscribe(pr)
         if removed:
             self._save_change()
@@ -263,30 +254,33 @@ class SessionService:
         return batch.as_dict()
 
     async def dispatch(
-        self, name: str, arguments: dict[str, Any]
+        self, name: str, arguments: dict[str, Any] | None
     ) -> dict[str, Any] | CallToolResult:
+        args = {} if arguments is None else arguments
         try:
             match _ToolName(name):
                 case _ToolName.SUBSCRIBE:
-                    return await self.subscribe(_PrArgs.model_validate(arguments).pr)
+                    return await self.subscribe(_PrArgs.model_validate(args).pr)
                 case _ToolName.UNSUBSCRIBE:
-                    return self.unsubscribe(_PrArgs.model_validate(arguments).pr)
+                    return self.unsubscribe(_PrArgs.model_validate(args).pr)
                 case _ToolName.SUBSCRIPTIONS:
-                    _EmptyArgs.model_validate(arguments)
+                    _EmptyArgs.model_validate(args)
                     with anyio.move_on_after(DISCOVERY_WAIT_SECONDS):
                         await self.discovered.wait()
                     return self.subscriptions()
                 case _ToolName.PENDING_EVENTS:
-                    _EmptyArgs.model_validate(arguments)
+                    _EmptyArgs.model_validate(args)
                     return self.pending_events()
         except ValidationError as exc:
-            return _tool_error(_format_validation_error(exc))
+            return _tool_error(format_validation_error(exc))
         except (ValueError, GitHubError) as exc:
             return _tool_error(str(exc))
 
-    async def _discover_one(self, pr: PullRequestRef) -> bool:
+    async def _discover_one(
+        self, pr: PullRequestRef, subscribed: list[PullRequestRef]
+    ) -> bool:
         try:
-            await self.subscribe(pr)
+            result = await self.subscribe(pr)
         except GitHubError as exc:
             if exc.rate_limited:
                 logger.warning(
@@ -296,6 +290,9 @@ class SessionService:
             logger.exception("Discovery could not subscribe to %s", pr)
         except Exception:
             logger.exception("Discovery could not subscribe to %s", pr)
+        else:
+            if result["status"] == "subscribed":
+                subscribed.append(pr)
         return True
 
     def _save_change(self) -> None:
@@ -377,14 +374,22 @@ def _validated_session(claude_session: str | None) -> str | None:
     return claude_session
 
 
+def _parse_pr(pr_input: str | PullRequestRef) -> PullRequestRef:
+    return (
+        pr_input
+        if isinstance(pr_input, PullRequestRef)
+        else PullRequestRef.from_input(pr_input)
+    )
+
+
 def _working_dir_candidates(
     working_dir: pathlib.Path | None,
 ) -> tuple[pathlib.Path, ...]:
-    candidates: list[pathlib.Path] = []
-    if working_dir is not None:
-        candidates.append(working_dir)
+    candidates = [working_dir] if working_dir is not None else []
     with contextlib.suppress(OSError):
-        candidates.append(pathlib.Path.cwd())
+        cwd = pathlib.Path.cwd()
+        if working_dir is None or cwd.resolve() != working_dir.resolve():
+            candidates.append(cwd)
     return tuple(candidates)
 
 
@@ -393,14 +398,6 @@ def _tool_error(message: str) -> CallToolResult:
         content=[TextContent(type="text", text=message)],
         isError=True,
     )
-
-
-def _format_validation_error(exc: ValidationError) -> str:
-    parts = []
-    for err in exc.errors(include_url=False, include_input=False):
-        loc = ".".join(str(part) for part in err["loc"])
-        parts.append(f"{loc}: {err['msg']}" if loc else err["msg"])
-    return "; ".join(parts)
 
 
 @contextlib.contextmanager

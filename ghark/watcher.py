@@ -8,11 +8,12 @@ import math
 import pathlib
 import random
 from collections.abc import Sequence
+from typing import Protocol
 
 import anyio
 
 from .channel import ClaudeChannel
-from .gh import GitHubClient, GitHubError
+from .gh import GitHubError
 from .models import (
     ActivityEvent,
     ActivityKind,
@@ -28,11 +29,19 @@ __all__ = ["BackoffPolicy", "PullRequestPoller"]
 logger = logging.getLogger("ghark")
 
 
+class _PollClient(Protocol):
+    async def viewer_login(self) -> str: ...
+
+    async def observations(
+        self, watches: Sequence[WatchState]
+    ) -> dict[PullRequestRef, PollResult | Exception]: ...
+
+
 @dataclasses.dataclass(slots=True)
 class PullRequestPoller:
     """Coordinate API reads without owning subscription or queue state."""
 
-    github: GitHubClient
+    github: _PollClient
     state: SessionState
     channel: ClaudeChannel
     #: Claude Code session whose waiter to wake; ``None`` outside Claude Code.
@@ -103,11 +112,10 @@ class PullRequestPoller:
         return self._record_batch_results(targets, results)
 
     async def _ensure_reviewers(self) -> _PollOutcome | None:
-        viewer_login = getattr(self.github, "viewer_login", None)
-        if self.state.reviewers or viewer_login is None:
+        if self.state.reviewers:
             return None
         try:
-            login = await viewer_login()
+            login = await self.github.viewer_login()
         except Exception as exc:
             logger.exception("Could not resolve default reviewer before polling")
             return _PollOutcome.from_error(exc)
@@ -179,25 +187,28 @@ class BackoffPolicy:
 
     def next_delay(self, outcome: _PollOutcome, *, scope: str = "") -> float:
         if outcome.retry_after is not None and math.isfinite(outcome.retry_after):
-            return self._retry_after_delay(outcome, scope)
+            return self._retry_after_delay(
+                outcome.retry_after, outcome.had_rate_limit, scope
+            )
         if outcome.needs_exponential_backoff:
             return self._transient_delay(outcome, scope)
         self.consecutive_failures = 0
         return self.interval
 
-    def _retry_after_delay(self, outcome: _PollOutcome, scope: str) -> float:
-        assert outcome.retry_after is not None
+    def _retry_after_delay(
+        self, retry_after: float, had_rate_limit: bool, scope: str
+    ) -> float:
         self.consecutive_failures += 1
-        capped = min(max(outcome.retry_after, 0.0), _MAX_RATE_LIMIT_SECONDS)
+        capped = min(max(retry_after, 0.0), _MAX_RATE_LIMIT_SECONDS)
         base = max(self.interval, capped)
         jitter = random.uniform(0.0, min(5.0, base * 0.1))
         delay = min(base + jitter, max(self.interval, _MAX_RATE_LIMIT_SECONDS))
         template = (
             "GitHub rate limit reached%s; backing off for %.1fs (retry-after %.1fs)"
-            if outcome.had_rate_limit
+            if had_rate_limit
             else "GitHub requested backoff%s; waiting %.1fs (retry-after %.1fs)"
         )
-        logger.warning(template, scope, delay, outcome.retry_after)
+        logger.warning(template, scope, delay, retry_after)
         return delay
 
     def _transient_delay(self, outcome: _PollOutcome, scope: str) -> float:
@@ -243,9 +254,10 @@ class _PollOutcome:
     def from_error(cls, exc: Exception) -> _PollOutcome:
         if not isinstance(exc, GitHubError):
             return cls()
+        retry = exc.retry_after
         return cls(
             transient_failures=int(exc.transient),
-            retry_after=_max_retry_after(None, exc.retry_after),
+            retry_after=retry if retry is not None and math.isfinite(retry) else None,
             had_rate_limit=exc.rate_limited,
         )
 
@@ -261,14 +273,12 @@ class _PollOutcome:
         )
 
     def with_followup(self, followup: _PollOutcome) -> _PollOutcome:
+        merged = self.merge(followup)
         pass2_outage = followup.succeeded == 0 and followup.transient_failures > 0
-        return _PollOutcome(
-            events=self.events + followup.events,
+        return dataclasses.replace(
+            merged,
             active_prs=self.active_prs,
-            succeeded=0 if pass2_outage else self.succeeded + followup.succeeded,
-            transient_failures=self.transient_failures + followup.transient_failures,
-            retry_after=_max_retry_after(self.retry_after, followup.retry_after),
-            had_rate_limit=self.had_rate_limit or followup.had_rate_limit,
+            succeeded=0 if pass2_outage else merged.succeeded,
         )
 
 

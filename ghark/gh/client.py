@@ -25,6 +25,7 @@ from ..models import (
     ReviewComment,
     TimelineDetail,
     WatchState,
+    parse_utc_iso,
 )
 from .gql import (
     gql_activity,
@@ -149,26 +150,20 @@ class GitHubClient:
         """Read new activity across watches using aliased GraphQL batches."""
         if not watches:
             return {}
-        if len(watches) == 1:
-            return await self._observe_single(watches[0])
-
         results: dict[PullRequestRef, PollResult | Exception] = {}
+        if len(watches) == 1:
+            await _run_chunk(watches, results, lambda _, w: self.observation(w))
+            return results
+
         for start in range(0, len(watches), _BATCH_QUERY_SIZE):
             chunk = watches[start : start + _BATCH_QUERY_SIZE]
             abort_error = await self._observe_chunk(chunk, results)
             if abort_error is not None:
-                for watch in watches[start + _BATCH_QUERY_SIZE :]:
-                    results[watch.pr] = abort_error
+                results.update(
+                    (w.pr, abort_error) for w in watches[start + _BATCH_QUERY_SIZE :]
+                )
                 break
         return results
-
-    async def _observe_single(
-        self, watch: WatchState
-    ) -> dict[PullRequestRef, PollResult | Exception]:
-        try:
-            return {watch.pr: await self.observation(watch)}
-        except Exception as exc:
-            return {watch.pr: exc}
 
     async def _observe_chunk(
         self,
@@ -179,12 +174,12 @@ class GitHubClient:
         try:
             response = await self._post_graphql(query, variables)
         except Exception as exc:
-            _fill_results(chunk, results, exc)
+            results.update((w.pr, exc) for w in chunk)
             return exc if _is_abortable_chunk_error(exc) else None
 
         if response.has_rate_limit_error:
             rate_error = response.rate_limit_error()
-            _fill_results(chunk, results, rate_error)
+            results.update((w.pr, rate_error) for w in chunk)
             return rate_error
 
         data = response.data or {}
@@ -211,16 +206,12 @@ class GitHubClient:
         results: dict[PullRequestRef, PollResult | Exception],
         untargeted: list[str],
     ) -> GitHubError | None:
-        if untargeted:
-            logger.warning(
-                "Batch GraphQL poll returned untargeted errors (%s); "
-                "falling back to per-PR polls",
-                "; ".join(untargeted),
-            )
-        else:
-            logger.warning(
-                "Batch GraphQL poll returned no data; falling back to per-PR polls"
-            )
+        reason = (
+            f"untargeted errors ({'; '.join(untargeted)})" if untargeted else "no data"
+        )
+        logger.warning(
+            "Batch GraphQL poll returned %s; falling back to per-PR polls", reason
+        )
         return await _run_chunk(chunk, results, lambda _, w: self.observation(w))
 
     async def _finish_chunk(
@@ -322,7 +313,7 @@ class GitHubClient:
             return (), watch.review_cursor
         since = watch.review_cursor - datetime.timedelta(seconds=1)
         page = await self._review_comment_records(watch.pr, since)
-        if page.not_modified or (not page.records and page.etag_cached):
+        if page.keep_cursor:
             return (), watch.review_cursor
         comments = (
             rest_parse_review_comments(page.records, pr=watch.pr)
@@ -416,7 +407,7 @@ class GitHubClient:
             if page == 1 and response.status_code == 304:
                 if refreshed := response.headers.get("ETag"):
                     self._cache_comment_etag(cache_key, refreshed)
-                return _CommentPage(records=(), not_modified=True, etag_cached=True)
+                return _CommentPage((), keep_cursor=True)
             response.raise_for_status()
             if page == 1:
                 page1_etag = response.headers.get("ETag") or None
@@ -438,14 +429,12 @@ class GitHubClient:
         if comments:
             for key in [k for k in self._comment_etags if k[0] == pr]:
                 del self._comment_etags[key]
-            return _CommentPage(
-                records=tuple(comments), not_modified=False, etag_cached=False
-            )
+            return _CommentPage(tuple(comments))
         if page1_etag:
             self._cache_comment_etag(cache_key, page1_etag)
-            return _CommentPage(records=(), not_modified=False, etag_cached=True)
+            return _CommentPage((), keep_cursor=True)
         self._comment_etags.pop(cache_key, None)
-        return _CommentPage(records=(), not_modified=False, etag_cached=False)
+        return _CommentPage(())
 
     def _cache_comment_etag(self, key: tuple[PullRequestRef, str], etag: str) -> None:
         self._comment_etags.pop(key, None)
@@ -481,8 +470,7 @@ class _GraphqlResponse:
 @dataclasses.dataclass(frozen=True, slots=True)
 class _CommentPage:
     records: tuple[Any, ...]
-    not_modified: bool
-    etag_cached: bool
+    keep_cursor: bool = False
 
 
 async def _run_chunk(
@@ -496,18 +484,9 @@ async def _run_chunk(
         except Exception as exc:
             results[watch.pr] = exc
             if _is_abortable_limit_error(exc):
-                _fill_results(chunk[i + 1 :], results, exc)
+                results.update((w.pr, exc) for w in chunk[i + 1 :])
                 return exc
     return None
-
-
-def _fill_results(
-    watches: Sequence[WatchState],
-    results: dict[PullRequestRef, PollResult | Exception],
-    error: Exception,
-) -> None:
-    for watch in watches:
-        results[watch.pr] = error
 
 
 def _require_pr_record(data: dict[str, Any], pr: PullRequestRef) -> PullRequestPayload:
@@ -529,10 +508,11 @@ def _is_pr_idle(
 ) -> bool:
     if not watch.updated_at or updated_at != watch.updated_at or timeline:
         return False
-    updated_dt = _parse_iso_utc(updated_at)
-    return updated_dt is not None and (server_now - updated_dt) >= datetime.timedelta(
-        seconds=1
-    )
+    try:
+        updated_dt = parse_utc_iso(updated_at)
+    except ValueError:
+        return False
+    return (server_now - updated_dt) >= datetime.timedelta(seconds=1)
 
 
 def _partition_batch_errors(
@@ -571,16 +551,6 @@ def _utc_iso(dt: datetime.datetime) -> str:
     return (
         dt.astimezone(datetime.UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
     )
-
-
-def _parse_iso_utc(value: str) -> datetime.datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed.astimezone(datetime.UTC) if parsed.utcoffset() is not None else None
 
 
 def _response_time(response: httpx.Response) -> datetime.datetime:
@@ -644,18 +614,24 @@ def _retry_after_seconds(
     return _parse_rate_limit_reset(response.headers, current, force_reset=force_reset)
 
 
+def _parse_nonneg_float(raw: str) -> float | None:
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
 def _parse_retry_after_header(raw_retry: str, current: float) -> float | None:
     if not raw_retry:
         return None
+    if (seconds := _parse_nonneg_float(raw_retry)) is not None:
+        return seconds
     try:
-        seconds = float(raw_retry)
-    except ValueError:
-        try:
-            parsed = _to_utc(email.utils.parsedate_to_datetime(raw_retry))
-        except (TypeError, ValueError):
-            return None
-        return max(0.0, parsed.timestamp() - current)
-    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+        parsed = _to_utc(email.utils.parsedate_to_datetime(raw_retry))
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, parsed.timestamp() - current)
 
 
 def _parse_rate_limit_reset(
@@ -665,15 +641,8 @@ def _parse_rate_limit_reset(
     if remaining != "0" and not force_reset:
         return None
     raw_reset = (headers.get("X-RateLimit-Reset") or "").strip()
-    if not raw_reset:
-        return None
-    try:
-        reset = float(raw_reset)
-    except ValueError:
-        return None
-    if math.isfinite(reset) and reset >= 0:
-        return max(0.0, reset - current) + 1.0
-    return None
+    reset = _parse_nonneg_float(raw_reset) if raw_reset else None
+    return max(0.0, reset - current) + 1.0 if reset is not None else None
 
 
 _GRAPHQL_URL = "https://api.github.com/graphql"
