@@ -29,7 +29,7 @@ from .gh import GitHubClient, GitHubError
 from .models import (
     DEFAULT_GITHUB_HOST,
     PullRequestRef,
-    WakeTrigger,
+    WatchPolicy,
     WatchState,
     is_valid_session_id,
     parse_wake_triggers,
@@ -230,7 +230,7 @@ class SessionService:
     ) -> dict[str, Any]:
         pr = _parse_pr(pr_input, host=self.host)
         parsed_wake = (
-            _parse_subscribe_wake_on(wake_on, self.state.wake_on)
+            parse_wake_triggers(wake_on, base=self.state.wake_on, allow_empty=False)
             if wake_on is not None
             else None
         )
@@ -243,17 +243,13 @@ class SessionService:
         watch = await self.github.baseline(pr)
         if parsed_wake is not None or raw_reviewers is not None:
             watch = dataclasses.replace(
-                watch, wake_on=parsed_wake, reviewers=raw_reviewers
+                watch, policy=WatchPolicy(wake_on=parsed_wake, reviewers=raw_reviewers)
             )
         if not self.state.subscribe(watch):
             return {"status": "already_subscribed", "pr": str(pr)}
         self._save_change()
-        effective_reviewers = (
-            watch.reviewers if watch.reviewers is not None else self.state.reviewers
-        )
-        effective_wake = (
-            watch.wake_on if watch.wake_on is not None else self.state.wake_on
-        )
+        effective_reviewers = watch.policy.effective_reviewers(self.state.reviewers)
+        effective_wake = watch.policy.effective_wake_on(self.state.wake_on)
         return {
             "status": "subscribed",
             "pr": str(pr),
@@ -358,10 +354,8 @@ class SessionService:
                 return await self.poll_now()
 
     def _watch_status(self, watch: WatchState) -> dict[str, Any]:
-        reviewers = (
-            watch.reviewers if watch.reviewers is not None else self.state.reviewers
-        )
-        wake_on = watch.wake_on if watch.wake_on is not None else self.state.wake_on
+        reviewers = watch.policy.effective_reviewers(self.state.reviewers)
+        wake_on = watch.policy.effective_wake_on(self.state.wake_on)
         snapshot = watch.snapshot
         return {
             **watch.as_dict(),
@@ -502,18 +496,6 @@ def _validated_session(claude_session: str | None) -> str | None:
         )
         return None
     return claude_session
-
-
-def _parse_subscribe_wake_on(
-    wake_on: Sequence[str] | str, base: frozenset[WakeTrigger]
-) -> frozenset[WakeTrigger]:
-    parts = wake_on.split(",") if isinstance(wake_on, str) else wake_on
-    if all(isinstance(item, str) and not item.strip() for item in parts):
-        raise ValueError(
-            "wake_on cannot be empty; pass 'none' to disable wake triggers "
-            "or omit wake_on to inherit the session default."
-        )
-    return parse_wake_triggers(wake_on, base=base)
 
 
 def _parse_pr(

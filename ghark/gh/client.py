@@ -25,6 +25,7 @@ from ..models import (
     ThreadCommentDetail,
     TimelineDetail,
     WatchState,
+    format_utc_iso,
     parse_utc_iso,
     validate_github_host,
 )
@@ -146,7 +147,7 @@ class GitHubClient:
 
     async def observation(self, watch: WatchState) -> PollResult:
         """Read new timeline activity and review comments since the last poll."""
-        variables = _pr_vars(watch.pr) | {"after": watch.timeline_cursor}
+        variables = _pr_vars(watch.pr) | {"after": watch.cursors.timeline}
         data, server_now = await self._graphql_with_time(gql_activity(), variables)
         record = _require_pr_record(data, watch.pr)
         return await self._finish_observation(watch, record, server_now)
@@ -248,7 +249,7 @@ class GitHubClient:
         initial_record: PullRequestPayload,
         server_now: datetime.datetime,
     ) -> PollResult:
-        poll_started = max(watch.review_cursor, server_now)
+        poll_started = max(watch.cursors.review, server_now)
         record, timeline, cursor = await self._collect_timeline(watch, initial_record)
         snapshot = record.to_snapshot()
         failed_checks = await self._maybe_failed_checks(watch, snapshot)
@@ -271,7 +272,7 @@ class GitHubClient:
         record = initial_record
         nodes: list[Any] = list(record.timeline_nodes)
         page = record.timeline_page
-        cursor = watch.timeline_cursor
+        cursor = watch.cursors.timeline
         variables = _pr_vars(watch.pr)
         while page.has_next_page:
             next_cursor = page.end_cursor
@@ -317,11 +318,11 @@ class GitHubClient:
         poll_started: datetime.datetime,
     ) -> tuple[tuple[ThreadCommentDetail, ...], datetime.datetime]:
         if _is_pr_idle(watch, updated_at, timeline, server_now):
-            return (), watch.review_cursor
-        since = watch.review_cursor - datetime.timedelta(seconds=1)
+            return (), watch.cursors.review
+        since = watch.cursors.review - datetime.timedelta(seconds=1)
         page = await self._review_comment_records(watch.pr, since)
         if page.keep_cursor:
-            return (), watch.review_cursor
+            return (), watch.cursors.review
         comments = (
             rest_parse_review_comments(page.records, pr=watch.pr)
             if page.records
@@ -385,7 +386,7 @@ class GitHubClient:
     ) -> _CommentPage:
         """Read all review-thread comments newer than the supplied cursor."""
         url = f"{self._rest_url}/repos/{pr.owner}/{pr.repo}/pulls/{pr.number}/comments"
-        since_iso = _utc_iso(since)
+        since_iso = format_utc_iso(since, timespec="seconds")
         cache_key = (pr, since_iso)
         etag = self._comment_etags.get(cache_key)
         params = {"since": since_iso, "per_page": _REVIEW_COMMENT_PAGE_SIZE}
@@ -514,7 +515,11 @@ def _is_pr_idle(
     timeline: tuple[TimelineDetail, ...],
     server_now: datetime.datetime,
 ) -> bool:
-    if not watch.updated_at or updated_at != watch.updated_at or timeline:
+    if (
+        not watch.cursors.updated_at
+        or updated_at != watch.cursors.updated_at
+        or timeline
+    ):
         return False
     try:
         updated_dt = parse_utc_iso(updated_at)
@@ -553,12 +558,6 @@ def _to_utc(parsed: datetime.datetime) -> datetime.datetime:
     if parsed.utcoffset() is None:
         return parsed.replace(tzinfo=datetime.UTC)
     return parsed.astimezone(datetime.UTC)
-
-
-def _utc_iso(dt: datetime.datetime) -> str:
-    return (
-        dt.astimezone(datetime.UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
-    )
 
 
 def _response_time(response: httpx.Response) -> datetime.datetime:

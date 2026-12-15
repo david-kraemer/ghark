@@ -20,6 +20,7 @@ from .models import (
     DEFAULT_GITHUB_HOST,
     contains_agent_signature,
     has_agent_signature,
+    resolve_github_host,
     validate_github_host,
 )
 
@@ -520,18 +521,10 @@ def _is_operator(token: str) -> bool:
 
 
 def _resolve_host(host: str | None) -> str:
-    raw = (
-        host
-        if host is not None
-        else (
-            os.environ.get("GHARK_HOST", "").strip()
-            or os.environ.get("GH_HOST", "").strip()
-        )
-    )
-    if not raw:
-        return DEFAULT_GITHUB_HOST
     try:
-        return validate_github_host(raw)
+        if host is not None:
+            return validate_github_host(host) if host else DEFAULT_GITHUB_HOST
+        return resolve_github_host(os.environ)
     except ValueError:
         return DEFAULT_GITHUB_HOST
 

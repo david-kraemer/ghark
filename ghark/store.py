@@ -26,8 +26,11 @@ from .models import (
     PullRequestSnapshot,
     PullRequestStatus,
     WakeTrigger,
+    WatchCursors,
+    WatchPolicy,
     WatchState,
     coerce_enum,
+    format_utc_iso,
     normalize_reviewers,
     parse_utc_iso,
     validate_session_id,
@@ -74,9 +77,9 @@ def save_session(
     payload = {
         "version": STATE_VERSION,
         "reviewers": sorted(normalize_reviewers(reviewers)),
-        "watches": [dataclasses.asdict(watch) for watch in ordered],
+        "watches": [_watch_to_disk(watch) for watch in ordered],
     }
-    write_text_atomic(path, json.dumps(payload, indent=2, default=_json_default) + "\n")
+    write_text_atomic(path, json.dumps(payload, indent=2) + "\n")
 
 
 def load_session(state_dir: pathlib.Path, session: str) -> SavedSession | None:
@@ -100,12 +103,27 @@ def load_session(state_dir: pathlib.Path, session: str) -> SavedSession | None:
 # --- Serialization & schema validation ----------------------------------------
 
 
-def _json_default(value: Any) -> Any:
-    if isinstance(value, datetime.datetime):
-        return value.astimezone(datetime.UTC).isoformat().replace("+00:00", "Z")
-    if isinstance(value, frozenset):
-        return sorted(value)
-    raise TypeError(f"Unsupported type: {type(value).__name__}")
+def _watch_to_disk(watch: WatchState) -> dict[str, Any]:
+    cursors = watch.cursors
+    policy = watch.policy
+    return {
+        "pr": dataclasses.asdict(watch.pr),
+        "snapshot": dataclasses.asdict(watch.snapshot),
+        "timeline_cursor": cursors.timeline,
+        "review_cursor": format_utc_iso(cursors.review),
+        "subscribed_at": format_utc_iso(cursors.subscribed_at),
+        "seen_comment_ids": sorted(cursors.seen_comment_ids),
+        "pending_review_ids": sorted(cursors.pending_review_ids),
+        "updated_at": cursors.updated_at,
+        "wake_on": sorted(policy.wake_on) if policy.wake_on is not None else None,
+        "reviewers": sorted(policy.reviewers) if policy.reviewers is not None else None,
+        "woken_ci_failure_oid": watch.woken_ci_failure_oid,
+        "woken_conflict_oid": watch.woken_conflict_oid,
+        "seen_comment_edits": [
+            [comment_id, format_utc_iso(edited_at)]
+            for comment_id, edited_at in sorted(cursors.seen_comment_edits)
+        ],
+    }
 
 
 def _enum_field(enum_type: Any, default: Any) -> Any:
@@ -114,7 +132,6 @@ def _enum_field(enum_type: Any, default: Any) -> Any:
 
 
 _PositiveInt = Annotated[StrictInt, Field(ge=1)]
-_NonEmptyStr = Annotated[StrictStr, Field(min_length=1)]
 _UtcIso = Annotated[datetime.datetime, BeforeValidator(parse_utc_iso)]
 
 
@@ -151,25 +168,29 @@ class _WatchSchema(_Schema):
     reviewers: list[StrictStr] | None = None
     woken_ci_failure_oid: StrictStr = ""
     woken_conflict_oid: StrictStr = ""
-    seen_comment_edits: list[tuple[_PositiveInt, _NonEmptyStr]] = Field(
-        default_factory=list
-    )
+    seen_comment_edits: list[tuple[_PositiveInt, _UtcIso]] = Field(default_factory=list)
 
     def to_watch(self) -> WatchState:
         return WatchState(
             pr=PullRequestRef(**self.pr.model_dump()),
             snapshot=PullRequestSnapshot(**self.snapshot.model_dump()),
-            timeline_cursor=self.timeline_cursor or None,
-            review_cursor=self.review_cursor,
-            subscribed_at=self.subscribed_at,
-            seen_comment_ids=frozenset(self.seen_comment_ids),
-            pending_review_ids=frozenset(self.pending_review_ids),
-            updated_at=self.updated_at,
-            wake_on=_parse_saved_wake_on(self.wake_on),
-            reviewers=frozenset(self.reviewers) if self.reviewers is not None else None,
+            cursors=WatchCursors(
+                timeline=self.timeline_cursor or None,
+                review=self.review_cursor,
+                subscribed_at=self.subscribed_at,
+                updated_at=self.updated_at,
+                seen_comment_ids=frozenset(self.seen_comment_ids),
+                pending_review_ids=frozenset(self.pending_review_ids),
+                seen_comment_edits=frozenset(self.seen_comment_edits),
+            ),
+            policy=WatchPolicy(
+                wake_on=_parse_saved_wake_on(self.wake_on),
+                reviewers=(
+                    frozenset(self.reviewers) if self.reviewers is not None else None
+                ),
+            ),
             woken_ci_failure_oid=self.woken_ci_failure_oid,
             woken_conflict_oid=self.woken_conflict_oid,
-            seen_comment_edits=frozenset(self.seen_comment_edits),
         )
 
 

@@ -14,6 +14,7 @@ from .models import (
     WakeTrigger,
     normalize_reviewers,
     parse_wake_triggers,
+    resolve_github_host,
     validate_github_host,
 )
 from .wake import ghark_state_dir
@@ -70,11 +71,7 @@ def settings_from_env() -> Settings:
 
 def ghark_host() -> str:
     """GitHub host from ``GHARK_HOST``, else ``GH_HOST``, else ``github.com``."""
-    raw = (
-        os.environ.get("GHARK_HOST", "").strip()
-        or os.environ.get("GH_HOST", "").strip()
-    )
-    return validate_github_host(raw) if raw else DEFAULT_GITHUB_HOST
+    return resolve_github_host(os.environ)
 
 
 def ghark_poll_seconds(default: float = 30, minimum: float = 5) -> float:

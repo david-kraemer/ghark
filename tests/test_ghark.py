@@ -16,7 +16,7 @@ import time
 import unittest
 import unittest.mock
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, get_type_hints
 
 import anyio
 import httpx
@@ -282,7 +282,7 @@ class DomainRecordTests(unittest.TestCase):
             ),
         )
 
-        (message,) = ghark.models.ChannelMessage.from_events(events)
+        (message,) = ghark.channel.ChannelMessage.from_events(events)
 
         self.assertEqual(message.event_count, 2)
         self.assertIn(
@@ -445,7 +445,7 @@ class DomainRecordTests(unittest.TestCase):
             pr, _snapshot(), comment.bounded()
         ).for_reviewers(frozenset({"reviewer"}))
         payload = event.as_dict()
-        (message,) = ghark.models.ChannelMessage.from_events((event,))
+        (message,) = ghark.channel.ChannelMessage.from_events((event,))
 
         self.assertEqual(payload["kind"], ghark.models.ActivityKind.THREAD_COMMENT)
         self.assertEqual(payload["body"], long_body)
@@ -821,9 +821,9 @@ class SessionStateTests(unittest.TestCase):
         self.assertEqual([event.summary for event in events], ["Drafted."])
         updated_watch = state.watch(pr)
         assert updated_watch is not None
-        self.assertEqual(updated_watch.pending_review_ids, frozenset({50}))
+        self.assertEqual(updated_watch.cursors.pending_review_ids, frozenset({50}))
 
-    def test_after_poll_tracks_updated_at_and_preserves_pending_reviews(
+    def test_apply_poll_tracks_updated_at_and_preserves_pending_reviews(
         self,
     ) -> None:
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
@@ -837,9 +837,9 @@ class SessionStateTests(unittest.TestCase):
             pending_review_ids=frozenset({50, 60}),
             updated_at="2026-01-01T00:00:00Z",
         )
-        self.assertEqual(watch.updated_at, "2026-01-01T00:00:00Z")
+        self.assertEqual(watch.cursors.updated_at, "2026-01-01T00:00:00Z")
 
-        after_first = watch.after_poll(
+        after_first, _ = watch.apply_poll(
             ghark.models.PollResult(
                 snapshot=snapshot,
                 timeline_cursor="c1",
@@ -861,24 +861,26 @@ class SessionStateTests(unittest.TestCase):
                     ),
                 ),
                 updated_at="2026-01-01T00:01:00Z",
-            )
+            ),
+            frozenset(),
         )
-        self.assertEqual(after_first.pending_review_ids, frozenset({50, 60}))
-        self.assertEqual(after_first.updated_at, "2026-01-01T00:01:00Z")
+        self.assertEqual(after_first.cursors.pending_review_ids, frozenset({50, 60}))
+        self.assertEqual(after_first.cursors.updated_at, "2026-01-01T00:01:00Z")
 
         # Empty result.updated_at preserves previous updated_at.
-        after_second = after_first.after_poll(
+        after_second, _ = after_first.apply_poll(
             ghark.models.PollResult(
                 snapshot=snapshot,
                 timeline_cursor="c1",
-                review_cursor=after_first.review_cursor,
+                review_cursor=after_first.cursors.review,
                 timeline_entries=(),
                 review_comments=(),
                 updated_at="",
-            )
+            ),
+            frozenset(),
         )
-        self.assertEqual(after_second.updated_at, "2026-01-01T00:01:00Z")
-        self.assertEqual(after_second.pending_review_ids, frozenset({50, 60}))
+        self.assertEqual(after_second.cursors.updated_at, "2026-01-01T00:01:00Z")
+        self.assertEqual(after_second.cursors.pending_review_ids, frozenset({50, 60}))
 
     def test_transient_unknown_mergeability_preserves_last_known_state(self) -> None:
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
@@ -1955,21 +1957,24 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             watch = ghark.models.WatchState(
                 pr=pr,
                 snapshot=baseline.snapshot,
-                timeline_cursor=baseline.timeline_cursor,
-                review_cursor=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
-                subscribed_at=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
+                cursors=ghark.models.WatchCursors(
+                    timeline=baseline.cursors.timeline,
+                    review=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
+                    subscribed_at=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
+                ),
             )
             result = await client.observation(watch)
         finally:
             await client.close()
 
-        self.assertEqual(baseline.timeline_cursor, "cursor-1")
+        self.assertEqual(baseline.cursors.timeline, "cursor-1")
         self.assertEqual(result.timeline_cursor, "cursor-2")
         self.assertEqual(
             result.timeline_entries[0].kind, ghark.models.ActivityKind.REVIEW
         )
         self.assertEqual(result.review_comments[0].comment_id, 7)
-        self.assertEqual(watch.after_poll(result).seen_comment_ids, frozenset({7}))
+        next_watch, _ = watch.apply_poll(result, frozenset())
+        self.assertEqual(next_watch.cursors.seen_comment_ids, frozenset({7}))
         self.assertEqual(
             [request.url.path for request in calls],
             [
@@ -2015,13 +2020,13 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             baseline = await client.baseline(pr)
             watch = baseline
             first = await client.observation(watch)
-            watch = watch.after_poll(first)
+            watch, _ = watch.apply_poll(first, frozenset())
             second = await client.observation(watch)
         finally:
             await client.close()
 
         self.assertEqual(
-            baseline.review_cursor,
+            baseline.cursors.review,
             datetime.datetime(2026, 1, 1, 0, 0, 10, tzinfo=datetime.UTC),
         )
         self.assertEqual(
@@ -2030,7 +2035,8 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         )
         # An earlier server Date header must not move review_cursor backward.
         self.assertEqual(second.review_cursor, first.review_cursor)
-        self.assertEqual(watch.after_poll(second).review_cursor, first.review_cursor)
+        next_watch, _ = watch.apply_poll(second, frozenset())
+        self.assertEqual(next_watch.cursors.review, first.review_cursor)
 
     async def test_missing_or_invalid_date_header_falls_back_to_local_utc(self) -> None:
         for headers in ({}, {"Date": "not-a-date"}):
@@ -2059,9 +2065,9 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
                     await client.close()
                 after = datetime.datetime.now(datetime.UTC)
 
-                self.assertEqual(baseline.review_cursor.tzinfo, datetime.UTC)
-                self.assertGreaterEqual(baseline.review_cursor, before)
-                self.assertLessEqual(baseline.review_cursor, after)
+                self.assertEqual(baseline.cursors.review.tzinfo, datetime.UTC)
+                self.assertGreaterEqual(baseline.cursors.review, before)
+                self.assertLessEqual(baseline.cursors.review, after)
 
     def test_github_token_handles_missing_or_timed_out_gh(self) -> None:
         env = {
@@ -2146,7 +2152,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             ok_result = await client.observation(watch)
             self.assertEqual(ok_result.failed_checks, ())
             self.assertEqual(queries, ["PullRequest", "PullRequestEvents"])
-            watch = watch.after_poll(ok_result)
+            watch, _ = watch.apply_poll(ok_result, frozenset())
 
             # Transition to FAILURE DOES query failed checks.
             poll_state["checks"] = "FAILURE"
@@ -2162,14 +2168,14 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 queries[-2:], ["PullRequestEvents", "PullRequestFailedChecks"]
             )
-            watch = watch.after_poll(fail_result)
+            watch, _ = watch.apply_poll(fail_result, frozenset())
 
             # Repeated FAILURE on the same head_oid does NOT re-query failed checks.
             before_count = queries.count("PullRequestFailedChecks")
             repeat_result = await client.observation(watch)
             self.assertEqual(repeat_result.failed_checks, ())
             self.assertEqual(queries.count("PullRequestFailedChecks"), before_count)
-            watch = watch.after_poll(repeat_result)
+            watch, _ = watch.apply_poll(repeat_result, frozenset())
 
             # FAILURE on a new head_oid queries failed checks; errors degrade cleanly.
             poll_state["head_oid"] = "commit-b"
@@ -2206,7 +2212,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             baseline = await client.baseline(pr)
         finally:
             await client.close()
-        self.assertEqual(baseline.pending_review_ids, frozenset({42}))
+        self.assertEqual(baseline.cursors.pending_review_ids, frozenset({42}))
 
         for payload in ({}, {"data": None}):
             with self.subTest(payload=payload):
@@ -2256,21 +2262,21 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         client = await _mock_client(respond)
         try:
             watch = await client.baseline(pr)
-            self.assertEqual(watch.pending_review_ids, frozenset({50}))
+            self.assertEqual(watch.cursors.pending_review_ids, frozenset({50}))
 
             # Unchanged updatedAt >= 1s older than server_now skips REST even when
             # pending_review_ids is non-empty.
             idle_result = await client.observation(watch)
             self.assertEqual(rest_calls, [])
             self.assertEqual(idle_result.review_comments, ())
-            self.assertEqual(idle_result.review_cursor, watch.review_cursor)
+            self.assertEqual(idle_result.review_cursor, watch.cursors.review)
             self.assertEqual(idle_result.updated_at, "2026-01-01T00:00:00Z")
 
             # Same-second updatedAt == server_now does NOT skip REST (1s granularity).
             pr_state["date"] = "Thu, 01 Jan 2026 00:00:00 GMT"
             same_second = await client.observation(watch)
             self.assertEqual(len(rest_calls), 1)
-            self.assertEqual(same_second.review_cursor, watch.review_cursor)
+            self.assertEqual(same_second.review_cursor, watch.cursors.review)
 
             # Once server_now is >= 1s after updatedAt again, REST is skipped.
             pr_state["date"] = "Thu, 01 Jan 2026 00:00:01 GMT"
@@ -2379,7 +2385,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         try:
             watch = await client.baseline(pr)
             t0 = datetime.datetime(2026, 1, 1, 0, 0, 10, tzinfo=datetime.UTC)
-            self.assertEqual(watch.review_cursor, t0)
+            self.assertEqual(watch.cursors.review, t0)
 
             # Poll 1: 200 [] with ETag "e1" keeps review_cursor and caches "e1".
             poll1 = await client.observation(watch)
@@ -2389,7 +2395,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 rest_requests[0].url.params["since"], "2026-01-01T00:00:09Z"
             )
-            watch = watch.after_poll(poll1)
+            watch, _ = watch.apply_poll(poll1, frozenset())
 
             # Poll 2: sends "e1", receives 304 with refreshed ETag "e1-refreshed".
             poll2 = await client.observation(watch)
@@ -2399,7 +2405,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 rest_requests[1].url.params["since"], "2026-01-01T00:00:09Z"
             )
-            watch = watch.after_poll(poll2)
+            watch, _ = watch.apply_poll(poll2, frozenset())
 
             # Poll 3: sends refreshed ETag "e1-refreshed", receives bare 304.
             poll3 = await client.observation(watch)
@@ -2408,7 +2414,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 rest_requests[2].headers.get("If-None-Match"), '"e1-refreshed"'
             )
-            watch = watch.after_poll(poll3)
+            watch, _ = watch.apply_poll(poll3, frozenset())
 
             # Poll 4: sends "e1-refreshed", receives 200 [comment] -> advances cursor
             # and evicts cached ETags for this PR.
@@ -2420,7 +2426,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
                 rest_requests[3].headers.get("If-None-Match"), '"e1-refreshed"'
             )
             self.assertEqual(client._comment_etags, {})
-            watch = watch.after_poll(poll4)
+            watch, _ = watch.apply_poll(poll4, frozenset())
 
             # Poll 5: 200 [] without ETag advances review_cursor without If-None-Match.
             poll5 = await client.observation(watch)
@@ -3534,7 +3540,7 @@ class RecordedGitHubTests(unittest.IsolatedAsyncioTestCase):
         watch = state.watch(self.PR)
         assert watch is not None
         events = state.record_poll(watch, result)
-        (message,) = ghark.models.ChannelMessage.from_events(events)
+        (message,) = ghark.channel.ChannelMessage.from_events(events)
 
         kind = ghark.models.ActivityKind
         self.assertEqual(
@@ -3730,7 +3736,7 @@ class RecordedPendingReviewTests(unittest.IsolatedAsyncioTestCase):
             await client.close()
         events = state.record_poll(watch, result)
 
-        self.assertEqual(watch.pending_review_ids, frozenset({5697166279}))
+        self.assertEqual(watch.cursors.pending_review_ids, frozenset({5697166279}))
         self.assertEqual(
             [(event.kind, event.summary, event.actionable) for event in events],
             [
@@ -3908,7 +3914,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
             async def observation(
                 self, watch: ghark.models.WatchState
             ) -> ghark.models.PollResult:
-                new_entries = entries if watch.timeline_cursor is None else ()
+                new_entries = entries if watch.cursors.timeline is None else ()
                 return ghark.models.PollResult(
                     _snapshot(), "next", cursor, new_entries, ()
                 )
@@ -4020,7 +4026,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         await poller.poll()
 
         self.assertEqual(len(sent), 1)
-        (message,) = ghark.models.ChannelMessage.from_events(sent[0])
+        (message,) = ghark.channel.ChannelMessage.from_events(sent[0])
         self.assertEqual(message.event_count, 2)
         self.assertIn("First note.", message.content)
         self.assertIn("Second note.", message.content)
@@ -4790,7 +4796,9 @@ class _QuietGitHub(_SingleObservationGitHub):
     async def observation(
         self, watch: ghark.models.WatchState
     ) -> ghark.models.PollResult:
-        return ghark.models.PollResult(_snapshot(), "next", watch.review_cursor, (), ())
+        return ghark.models.PollResult(
+            _snapshot(), "next", watch.cursors.review, (), ()
+        )
 
 
 class DiscoveryConfigTests(unittest.TestCase):
@@ -5110,7 +5118,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             ),
             logs.output,
         )
-        self.assertEqual(state.subscriptions()[0].timeline_cursor, "cursor-1")
+        self.assertEqual(state.subscriptions()[0].cursors.timeline, "cursor-1")
         self.assertEqual(state.reviewers, frozenset({"me"}))
         self.assertEqual(len(listed["subscriptions"]), 2)
         self.assertEqual(requests.count("ViewerPullRequests"), 1)
@@ -5336,19 +5344,23 @@ class SessionStoreTests(unittest.TestCase):
                 title="Fix edge case",
                 url="https://github.com/Owner/Repo/pull/20",
             ),
-            timeline_cursor="cursor-20",
-            review_cursor=review_cursor,
-            subscribed_at=subscribed_at,
-            seen_comment_ids=frozenset({30, 10, 20}),
-            pending_review_ids=frozenset({7, 2}),
-            updated_at="2026-01-01T12:04:00Z",
+            cursors=ghark.models.WatchCursors(
+                timeline="cursor-20",
+                review=review_cursor,
+                subscribed_at=subscribed_at,
+                seen_comment_ids=frozenset({30, 10, 20}),
+                pending_review_ids=frozenset({7, 2}),
+                updated_at="2026-01-01T12:04:00Z",
+            ),
         )
         watch_a = ghark.models.WatchState(
             pr=pr_a,
             snapshot=_snapshot(),
-            timeline_cursor=None,
-            review_cursor=subscribed_at,
-            subscribed_at=subscribed_at,
+            cursors=ghark.models.WatchCursors(
+                timeline=None,
+                review=subscribed_at,
+                subscribed_at=subscribed_at,
+            ),
         )
 
         ghark.store.save_session(
@@ -5462,8 +5474,8 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIs(watch.snapshot.mergeable, ghark.models.Mergeability.UNKNOWN)
         self.assertIs(watch.snapshot.merge_state, ghark.models.MergeState.UNKNOWN)
         self.assertIs(watch.snapshot.checks, ghark.models.CheckState.UNKNOWN)
-        self.assertEqual(watch.seen_comment_ids, frozenset({5}))
-        self.assertEqual(watch.pending_review_ids, frozenset({9}))
+        self.assertEqual(watch.cursors.seen_comment_ids, frozenset({5}))
+        self.assertEqual(watch.cursors.pending_review_ids, frozenset({9}))
 
     def test_invalid_session_id_raises_value_error(self) -> None:
         for bad in ("", "../escape", "a/b", "a.b", "café", "x" * 129):
@@ -5552,7 +5564,7 @@ class SessionStoreTests(unittest.TestCase):
             loaded = ghark.store.load_session(self.state_dir, "s-dup")
         assert loaded is not None
         self.assertEqual(len(loaded.watches), 1)
-        self.assertIsNone(loaded.watches[0].timeline_cursor)
+        self.assertIsNone(loaded.watches[0].cursors.timeline)
         self.assertEqual(str(loaded.watches[0].pr), "Owner/Repo#1")
         self.assertTrue(
             any("duplicate watch entry" in line.lower() for line in logs.output),
@@ -5563,16 +5575,20 @@ class SessionStoreTests(unittest.TestCase):
         w_upper = ghark.models.WatchState(
             pr=ghark.models.PullRequestRef("Owner", "Repo", 1),
             snapshot=_snapshot(),
-            timeline_cursor="c-first",
-            review_cursor=cursor,
-            subscribed_at=sub_at,
+            cursors=ghark.models.WatchCursors(
+                timeline="c-first",
+                review=cursor,
+                subscribed_at=sub_at,
+            ),
         )
         w_lower = ghark.models.WatchState(
             pr=ghark.models.PullRequestRef("owner", "repo", 1),
             snapshot=_snapshot(),
-            timeline_cursor="c-second",
-            review_cursor=cursor,
-            subscribed_at=sub_at,
+            cursors=ghark.models.WatchCursors(
+                timeline="c-second",
+                review=cursor,
+                subscribed_at=sub_at,
+            ),
         )
         ghark.store.save_session(
             self.state_dir, "s-save-dup", (w_upper, w_lower), frozenset()
@@ -5580,7 +5596,7 @@ class SessionStoreTests(unittest.TestCase):
         saved_dedup = ghark.store.load_session(self.state_dir, "s-save-dup")
         assert saved_dedup is not None
         self.assertEqual(len(saved_dedup.watches), 1)
-        self.assertEqual(saved_dedup.watches[0].timeline_cursor, "c-first")
+        self.assertEqual(saved_dedup.watches[0].cursors.timeline, "c-first")
 
         # save_session() cleans up its staging .tmp file when os.replace fails.
         with (
@@ -5630,7 +5646,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(len(events1), 1)
         live_watch1 = state.watch(pr1)
         assert live_watch1 is not None
-        self.assertEqual(live_watch1.timeline_cursor, "c1-polled")
+        self.assertEqual(live_watch1.cursors.timeline, "c1-polled")
 
         # PR #2 reaches terminal MERGED; removed from _watches, merge event unread.
         watch2 = state.watch(pr2)
@@ -5666,10 +5682,10 @@ class SessionStoreTests(unittest.TestCase):
         assert before_drain is not None
         saved_before = {watch.pr: watch for watch in before_drain.watches}
         self.assertEqual(set(saved_before), {pr1, pr2, pr3})
-        self.assertEqual(saved_before[pr1].timeline_cursor, "c1-init")
-        self.assertEqual(saved_before[pr1].review_cursor, cursor0)
-        self.assertEqual(saved_before[pr2].timeline_cursor, "c2-init")
-        self.assertEqual(saved_before[pr3].timeline_cursor, "c3-init")
+        self.assertEqual(saved_before[pr1].cursors.timeline, "c1-init")
+        self.assertEqual(saved_before[pr1].cursors.review, cursor0)
+        self.assertEqual(saved_before[pr2].cursors.timeline, "c2-init")
+        self.assertEqual(saved_before[pr3].cursors.timeline, "c3-init")
 
         # Draining commits PR #1's advanced cursor and PR #2's terminal removal.
         batch = state.flush_pending()
@@ -5681,9 +5697,9 @@ class SessionStoreTests(unittest.TestCase):
         assert after_drain is not None
         saved_after = {watch.pr: watch for watch in after_drain.watches}
         self.assertEqual(set(saved_after), {pr1, pr3})
-        self.assertEqual(saved_after[pr1].timeline_cursor, "c1-polled")
-        self.assertEqual(saved_after[pr1].review_cursor, cursor1)
-        self.assertEqual(saved_after[pr3].timeline_cursor, "c3-init")
+        self.assertEqual(saved_after[pr1].cursors.timeline, "c1-polled")
+        self.assertEqual(saved_after[pr1].cursors.review, cursor1)
+        self.assertEqual(saved_after[pr3].cursors.timeline, "c3-init")
 
     def test_explicit_reviewers_take_precedence_over_saved_reviewers_on_restore(
         self,
@@ -5739,7 +5755,7 @@ class SessionStoreTests(unittest.TestCase):
         )
         self.assertTrue(state.has_uncommitted_changes())
         (committed_before,) = state.committed_watches()
-        self.assertEqual(committed_before.timeline_cursor, "c0")
+        self.assertEqual(committed_before.cursors.timeline, "c0")
 
         # Draining commits the re-subscribed c2 checkpoint.
         batch = state.flush_pending()
@@ -5748,7 +5764,7 @@ class SessionStoreTests(unittest.TestCase):
         )
         self.assertFalse(state.has_uncommitted_changes())
         (committed_after,) = state.committed_watches()
-        self.assertEqual(committed_after.timeline_cursor, "c2")
+        self.assertEqual(committed_after.cursors.timeline, "c2")
 
     def test_load_rejects_integer_timestamps_and_degrades_non_list_reviewers(
         self,
@@ -5874,10 +5890,10 @@ class SessionStoreTests(unittest.TestCase):
             datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC),
         ]
         for watch, expected_utc in zip(loaded.watches, expected_times, strict=True):
-            self.assertEqual(watch.review_cursor, expected_utc)
-            self.assertEqual(watch.subscribed_at, expected_utc)
-            self.assertIs(watch.review_cursor.tzinfo, datetime.UTC)
-            self.assertIs(watch.subscribed_at.tzinfo, datetime.UTC)
+            self.assertEqual(watch.cursors.review, expected_utc)
+            self.assertEqual(watch.cursors.subscribed_at, expected_utc)
+            self.assertIs(watch.cursors.review.tzinfo, datetime.UTC)
+            self.assertIs(watch.cursors.subscribed_at.tzinfo, datetime.UTC)
 
     def test_load_coerces_non_string_enums_and_rejects_bad_types_and_owners(
         self,
@@ -5992,16 +6008,20 @@ class SessionStoreTests(unittest.TestCase):
         w10 = ghark.models.WatchState(
             pr=ghark.models.PullRequestRef("Owner", "Repo", 10),
             snapshot=_snapshot(),
-            timeline_cursor="c10",
-            review_cursor=cursor,
-            subscribed_at=sub_at,
+            cursors=ghark.models.WatchCursors(
+                timeline="c10",
+                review=cursor,
+                subscribed_at=sub_at,
+            ),
         )
         w2 = ghark.models.WatchState(
             pr=ghark.models.PullRequestRef("owner", "repo", 2),
             snapshot=_snapshot(),
-            timeline_cursor="c2",
-            review_cursor=cursor,
-            subscribed_at=sub_at,
+            cursors=ghark.models.WatchCursors(
+                timeline="c2",
+                review=cursor,
+                subscribed_at=sub_at,
+            ),
         )
 
         ghark.store.save_session(self.state_dir, "s-sort", [w10, w2], frozenset())
@@ -6015,10 +6035,10 @@ class SessionStoreTests(unittest.TestCase):
         assert loaded is not None
         self.assertEqual([w.pr.number for w in loaded.watches], [2, 10])
         self.assertEqual(
-            loaded.watches[0].subscribed_at,
+            loaded.watches[0].cursors.subscribed_at,
             datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC),
         )
-        self.assertIs(loaded.watches[0].subscribed_at.tzinfo, datetime.UTC)
+        self.assertIs(loaded.watches[0].cursors.subscribed_at.tzinfo, datetime.UTC)
 
     def test_store_and_hook_layer_import_isolation(self) -> None:
         store_script = (
@@ -6081,7 +6101,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
             async def observation(
                 self, watch: ghark.models.WatchState
             ) -> ghark.models.PollResult:
-                seen_cursors.append(watch.timeline_cursor)
+                seen_cursors.append(watch.cursors.timeline)
                 polled.set()
                 return ghark.models.PollResult(
                     snapshot=_snapshot(),
@@ -6239,7 +6259,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
             loaded = ghark.store.load_session(self.state_dir, "s-tools")
             assert loaded is not None
             self.assertEqual([w.pr for w in loaded.watches], [pr])
-            self.assertEqual(loaded.watches[0].timeline_cursor, "c0")
+            self.assertEqual(loaded.watches[0].cursors.timeline, "c0")
             self.assertEqual(loaded.reviewers, frozenset({"reviewer"}))
 
             # Poll advances live cursor without touching disk until pending_events.
@@ -6262,7 +6282,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
             )
             before_drain = ghark.store.load_session(self.state_dir, "s-tools")
             assert before_drain is not None
-            self.assertEqual(before_drain.watches[0].timeline_cursor, "c0")
+            self.assertEqual(before_drain.watches[0].cursors.timeline, "c0")
 
             # pending_events drains and commits the advanced cursor to disk.
             with unittest.mock.patch("ghark.server.clear_flag"):
@@ -6270,7 +6290,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(drained["events"]), 1)
             after_drain = ghark.store.load_session(self.state_dir, "s-tools")
             assert after_drain is not None
-            self.assertEqual(after_drain.watches[0].timeline_cursor, "c1")
+            self.assertEqual(after_drain.watches[0].cursors.timeline, "c1")
 
             # OSError during save logs an error without crashing the tool call.
             with (
@@ -6396,7 +6416,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
                             body="Fix it.",
                         ),
                     )
-                    if watch.timeline_cursor == "c0"
+                    if watch.cursors.timeline == "c0"
                     else ()
                 )
                 polled.set()
@@ -6439,7 +6459,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(flag_in_state_dir.exists())
             saved = ghark.store.load_session(self.state_dir, "s-iso")
             assert saved is not None
-            self.assertEqual(saved.watches[0].timeline_cursor, "c1")
+            self.assertEqual(saved.watches[0].cursors.timeline, "c1")
 
     async def test_invalid_claude_session_warns_and_serves_safely(self) -> None:
         state = ghark.session.SessionState()
@@ -7416,12 +7436,12 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
             assert loaded is not None
             by_pr = {w.pr: w for w in loaded.watches}
             self.assertEqual(
-                by_pr[pr1].wake_on,
+                by_pr[pr1].policy.wake_on,
                 (ghark.models.DEFAULT_WAKE_TRIGGERS | {wt.APPROVED}) - {wt.CONFLICT},
             )
-            self.assertEqual(by_pr[pr1].reviewers, frozenset({"botreviewer"}))
-            self.assertEqual(by_pr[pr2].wake_on, frozenset())
-            self.assertEqual(by_pr[pr2].reviewers, frozenset())
+            self.assertEqual(by_pr[pr1].policy.reviewers, frozenset({"botreviewer"}))
+            self.assertEqual(by_pr[pr2].policy.wake_on, frozenset())
+            self.assertEqual(by_pr[pr2].policy.reviewers, frozenset())
 
             # Unknown saved wake trigger degrades with a warning instead of dropping.
             path = ghark.store.state_file(state_dir, "s1")
@@ -7431,7 +7451,7 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertLogs("ghark", "WARNING"):
                 degraded = ghark.store.load_session(state_dir, "s1")
             assert degraded is not None
-            self.assertEqual(degraded.watches[0].wake_on, frozenset({wt.REVIEW}))
+            self.assertEqual(degraded.watches[0].policy.wake_on, frozenset({wt.REVIEW}))
 
     def test_server_instructions_document_ci_failure_and_conflict_guardrails(
         self,
@@ -7646,9 +7666,7 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
         )
         watch1 = state.watch(pr)
         assert watch1 is not None
-        self.assertEqual(
-            watch1.seen_comment_edits, frozenset({(2, "2026-01-01T12:00:10Z")})
-        )
+        self.assertEqual(watch1.cursors.seen_comment_edits, frozenset({(2, t1)}))
         state.flush_pending()
 
         # Overlap poll with pending comment, unedited comment, and signed reviewer edit.
@@ -7708,8 +7726,100 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(events4), 1)
         watch4 = state.watch(pr)
         assert watch4 is not None
-        entries_for_3 = [ts for cid, ts in watch4.seen_comment_edits if cid == 3]
-        self.assertEqual(entries_for_3, ["2026-01-01T12:00:30Z"])
+        entries_for_3 = [
+            ts for cid, ts in watch4.cursors.seen_comment_edits if cid == 3
+        ]
+        self.assertEqual(entries_for_3, [t3])
+
+    def test_layer0_primitives_and_watch_cursors_invariants(self) -> None:
+        plus2 = datetime.timezone(datetime.timedelta(hours=2))
+        t_plus2 = datetime.datetime(2026, 1, 1, 14, 0, 10, 500_000, tzinfo=plus2)
+        self.assertEqual(
+            ghark.models.format_utc_iso(t_plus2), "2026-01-01T12:00:10.500000Z"
+        )
+        self.assertEqual(
+            ghark.models.format_utc_iso(t_plus2, timespec="seconds"),
+            "2026-01-01T12:00:10Z",
+        )
+        with self.assertRaises(ValueError):
+            ghark.models.format_utc_iso(datetime.datetime(2026, 1, 1, 12, 0))
+
+        self.assertEqual(
+            ghark.models.resolve_github_host({}), ghark.models.DEFAULT_GITHUB_HOST
+        )
+        self.assertEqual(
+            ghark.models.resolve_github_host(
+                {"GHARK_HOST": "ghe.example.com", "GH_HOST": "other.example.com"}
+            ),
+            "ghe.example.com",
+        )
+        self.assertEqual(
+            ghark.models.resolve_github_host(
+                {"GHARK_HOST": "  ", "GH_HOST": "ghe.example.com"}
+            ),
+            "ghe.example.com",
+        )
+        with self.assertRaises(ValueError):
+            ghark.models.resolve_github_host({"GHARK_HOST": "https://bad.example.com"})
+
+        with self.assertRaises(ValueError):
+            ghark.models.parse_wake_triggers("", allow_empty=False)
+        with self.assertRaises(ValueError):
+            ghark.models.parse_wake_triggers(["", "  "], allow_empty=False)
+
+        t0 = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.UTC)
+        t1 = datetime.datetime(2026, 1, 1, 12, 1, tzinfo=datetime.UTC)
+        t2_offset = datetime.datetime(2026, 1, 1, 14, 2, tzinfo=plus2)
+        t2_utc = datetime.datetime(2026, 1, 1, 12, 2, tzinfo=datetime.UTC)
+        cursors = ghark.models.WatchCursors(
+            timeline="c1",
+            review=t0,
+            subscribed_at=t0,
+            seen_comment_edits=frozenset({(5, t1), (5, t2_offset)}),
+        )
+        self.assertEqual(cursors.seen_comment_edits, frozenset({(5, t2_utc)}))
+        (only_id, only_ts) = next(iter(cursors.seen_comment_edits))
+        self.assertEqual(only_id, 5)
+        self.assertIs(only_ts.tzinfo, datetime.UTC)
+
+        for bad_edit in (
+            (5, datetime.datetime(2026, 1, 1, 12, 0)),
+            (0, t0),
+            (-1, t0),
+            (True, t0),
+            (False, t0),
+        ):
+            with self.subTest(bad_edit=bad_edit), self.assertRaises(ValueError):
+                ghark.models.WatchCursors(
+                    timeline="c1",
+                    review=t0,
+                    subscribed_at=t0,
+                    seen_comment_edits=frozenset({bad_edit}),
+                )
+
+        hints = get_type_hints(ghark.models.ActivityEvent)
+        self.assertIs(hints["pr"], ghark.models.PullRequestRef)
+        self.assertIs(hints["snapshot"], ghark.models.PullRequestSnapshot)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = pathlib.Path(tmp)
+            pr = ghark.models.PullRequestRef("owner", "repo", 12)
+            watch = ghark.models.WatchState(
+                pr=pr, snapshot=_snapshot(), cursors=cursors
+            )
+            ghark.store.save_session(state_dir, "s-edits", (watch,), frozenset())
+            raw = json.loads(
+                ghark.store.state_file(state_dir, "s-edits").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                raw["watches"][0]["seen_comment_edits"],
+                [[5, "2026-01-01T12:02:00Z"]],
+            )
+            loaded = ghark.store.load_session(state_dir, "s-edits")
+            assert loaded is not None
+            self.assertEqual(loaded.watches, (watch,))
+
+        self.assertFalse(hasattr(ghark.models, "ChannelMessage"))
 
     def test_schema_edge_cases_for_empty_labels_bots_and_comment_updated_at(
         self,
@@ -7827,16 +7937,18 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
             assert loaded is not None
             self.assertEqual(len(loaded.watches), 1)
             w = loaded.watches[0]
-            self.assertIsNone(w.wake_on)
-            self.assertIsNone(w.reviewers)
+            self.assertIsNone(w.policy.wake_on)
+            self.assertIsNone(w.policy.reviewers)
             self.assertEqual(w.woken_ci_failure_oid, "")
             self.assertEqual(w.woken_conflict_oid, "")
-            self.assertEqual(w.seen_comment_edits, frozenset())
+            self.assertEqual(w.cursors.seen_comment_edits, frozenset())
 
             for bad_edits in (
                 [[True, "2026-01-01T00:00:00Z"]],
                 [[0, "2026-01-01T00:00:00Z"]],
                 [[1, ""]],
+                [[1, "not-a-date"]],
+                [[1, "2026-01-01T00:00:00"]],
                 [[1]],
             ):
                 with self.subTest(bad_edits=bad_edits):
@@ -7899,9 +8011,10 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["reviewers"], ["session-rev"])
         watch_before = state.watch(pr)
         assert watch_before is not None
-        self.assertIsNone(watch_before.reviewers)
+        self.assertIsNone(watch_before.policy.reviewers)
         self.assertEqual(
-            watch_before.wake_on, ghark.models.DEFAULT_WAKE_TRIGGERS | {wt.APPROVED}
+            watch_before.policy.wake_on,
+            ghark.models.DEFAULT_WAKE_TRIGGERS | {wt.APPROVED},
         )
 
         # Re-subscribing with different casing or different overrides is idempotent.
@@ -7925,7 +8038,7 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(empty_rev["reviewers"], [])
         watch13 = state.watch(ghark.models.PullRequestRef("owner", "repo", 13))
         assert watch13 is not None
-        self.assertEqual(watch13.reviewers, frozenset())
+        self.assertEqual(watch13.policy.reviewers, frozenset())
 
 
 class AgentMarkerAndEnterpriseHostTests(unittest.IsolatedAsyncioTestCase):

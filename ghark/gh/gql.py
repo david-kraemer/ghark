@@ -13,7 +13,7 @@ from graphql_query import (
     Variable,
 )
 
-from ..models import PullRequestRef
+from ..models import PullRequestRef, WatchCursors
 
 __all__ = [
     "gql_activity",
@@ -34,7 +34,7 @@ class _BatchWatch(Protocol):
     @property
     def pr(self) -> PullRequestRef: ...
     @property
-    def timeline_cursor(self) -> str | None: ...
+    def cursors(self) -> WatchCursors: ...
 
 
 # --- Operations ---------------------------------------------------------------
@@ -111,7 +111,7 @@ def gql_batch_activity(
         variables[f"owner{i}"] = watch.pr.owner
         variables[f"name{i}"] = watch.pr.repo
         variables[f"number{i}"] = watch.pr.number
-        variables[f"after{i}"] = watch.timeline_cursor
+        variables[f"after{i}"] = watch.cursors.timeline
     return _batch_activity_operation(len(watches), first), variables
 
 
