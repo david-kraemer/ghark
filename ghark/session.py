@@ -10,7 +10,9 @@ from .models import (
     PendingBatch,
     PollResult,
     PullRequestRef,
+    PullRequestStatus,
     WakeTrigger,
+    WatchPolicy,
     WatchState,
     normalize_reviewers,
 )
@@ -53,6 +55,17 @@ class SessionState:
         self._watches[watch.pr] = watch
         self._committed.setdefault(watch.pr, watch)
         return True
+
+    def configure(self, pr: PullRequestRef, policy: WatchPolicy) -> WatchState | None:
+        """Update ``pr``'s watch policy without resetting cursors or commit state."""
+        existing = self._watches.get(pr)
+        if existing is None:
+            return None
+        updated = dataclasses.replace(existing, policy=policy)
+        self._watches[pr] = updated
+        if (committed := self._committed.get(pr)) is not None:
+            self._committed[pr] = dataclasses.replace(committed, policy=policy)
+        return updated
 
     def unsubscribe(self, pr: PullRequestRef) -> bool:
         if self._watches.pop(pr, None) is None:
@@ -111,7 +124,12 @@ class SessionState:
             return ()
 
         next_watch, events = previous.apply_poll(result, self.reviewers, self.wake_on)
-        if result.snapshot.is_terminal:
+        effective_wake = previous.policy.effective_wake_on(self.wake_on)
+        keep_closed = (
+            result.snapshot.status is PullRequestStatus.CLOSED
+            and WakeTrigger.REOPENED in effective_wake
+        )
+        if result.snapshot.is_terminal and not keep_closed:
             del self._watches[pr]
         else:
             self._watches[pr] = next_watch

@@ -746,6 +746,18 @@ class SubscribeContextTests(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertIsNone(ghark.hooks.subscribe_context(event))
 
+    def test_ignores_quoted_or_commented_gh_pr_create_strings(self) -> None:
+        for command in (
+            'echo "gh pr create"',
+            "printf '%s\\n' 'gh pr new'",
+            "git commit -m 'mention gh pr create in message'",
+            "# gh pr create",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(
+                    ghark.hooks.subscribe_context(_event(command=command))
+                )
+
     def test_enterprise_host_extracts_matching_url_and_fails_open(self) -> None:
         ghe_url = "https://ghe.example.com/owner/repo/pull/42"
         upper_url = "https://GHE.EXAMPLE.COM/owner/repo/pull/42"
@@ -1718,6 +1730,37 @@ class WaiterTests(unittest.TestCase):
         assert message is not None
         self.assertIn("re-arm", message)
         self.assertNotIn("owner/repo#12", message)
+
+    def test_legacy_alive_lease_wakes_on_legacy_plain_text_pending_flag(self) -> None:
+        lease_path = ghark.wake._session_file("legacy-up", ".alive")
+        with ghark.wake._exclusive(lease_path) as lock:
+            assert lock is not None
+            lock.seek(0)
+            lock.truncate(0)
+            lock.write("4242\n999\n")
+            lock.flush()
+
+            flag_path = ghark.wake.pending_flag("legacy-up")
+            flag_path.write_text(
+                "owner/repo#12\nmerged: owner/repo#15\nclosed: owner/repo#18\n",
+                encoding="utf-8",
+            )
+            message = ghark.wake.wait("legacy-up", _never())
+
+        assert message is not None
+        self.assertIn("owner/repo#12", message)
+        self.assertIn("Merged PRs: owner/repo#15", message)
+        self.assertIn("PRs closed without merging: owner/repo#18", message)
+
+        # A modern JSON lease must NOT accept a legacy plain-text flag.
+        with ghark.wake.server_lease("modern", pid=333):
+            ghark.wake.pending_flag("modern").write_text(
+                "owner/repo#12\n", encoding="utf-8"
+            )
+            modern_msg = ghark.wake.wait("modern", time.monotonic())
+        assert modern_msg is not None
+        self.assertIn("re-arm", modern_msg)
+        self.assertNotIn("owner/repo#12", modern_msg)
 
     def test_wait_does_not_trust_flag_under_empty_corrupt_or_v2_lease(self) -> None:
         for label, contents in (

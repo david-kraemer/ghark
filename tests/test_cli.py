@@ -1161,6 +1161,70 @@ class DoctorCommandTests(unittest.TestCase):
         after = self._run_offline_hooks_check(settings_path=self.settings_path)
         self.assertEqual(after.status, "ok", after.detail)
 
+    def test_install_hooks_preserves_unrelated_empty_hook_groups(self) -> None:
+        bin_dir = self._make_hook_bin_dir()
+        existing = {
+            "hooks": {
+                "PreToolUse": [{"matcher": "Write", "hooks": []}],
+                "Stop": [{"matcher": "Custom", "hooks": []}],
+            }
+        }
+        self.settings_path.write_text(json.dumps(existing), encoding="utf-8")
+
+        updated = ghark.cli.install_hooks(self.settings_path, bin_dir=bin_dir)
+
+        self.assertEqual(
+            updated["hooks"]["PreToolUse"][0], {"matcher": "Write", "hooks": []}
+        )
+        self.assertEqual(updated["hooks"]["Stop"], [{"matcher": "Custom", "hooks": []}])
+
+    def test_doctor_detects_wake_hook_timeout_mismatches_and_invalid_values(
+        self,
+    ) -> None:
+        bin_dir = self._make_hook_bin_dir()
+
+        # CLI timeout disagrees with JSON timeout.
+        data = ghark.cli.install_hooks(
+            self.settings_path, bin_dir=bin_dir, timeout=3600
+        )
+        data["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] = 86400
+        self.settings_path.write_text(json.dumps(data), encoding="utf-8")
+        mismatch = self._run_offline_hooks_check(settings_path=self.settings_path)
+        self.assertEqual(mismatch.status, "fail")
+        self.assertIn("does not match hook timeout", mismatch.detail)
+
+        # Missing CLI timeout defaults to 86400, which mismatches JSON timeout 3600.
+        data = ghark.cli.install_hooks(
+            self.settings_path, bin_dir=bin_dir, timeout=3600
+        )
+        data["hooks"]["SessionStart"][0]["hooks"][0]["command"] = str(
+            bin_dir / "ghark-hook-wake"
+        )
+        self.settings_path.write_text(json.dumps(data), encoding="utf-8")
+        default_mismatch = self._run_offline_hooks_check(
+            settings_path=self.settings_path
+        )
+        self.assertEqual(default_mismatch.status, "fail")
+        self.assertIn("does not match hook timeout", default_mismatch.detail)
+
+        # Invalid CLI timeout argument fails.
+        data = ghark.cli.install_hooks(self.settings_path, bin_dir=bin_dir)
+        data["hooks"]["PostToolUse"][0]["hooks"][0]["command"] = (
+            f"{bin_dir / 'ghark-hook-wake'} not-a-number"
+        )
+        self.settings_path.write_text(json.dumps(data), encoding="utf-8")
+        bad_cli = self._run_offline_hooks_check(settings_path=self.settings_path)
+        self.assertEqual(bad_cli.status, "fail")
+        self.assertIn("invalid CLI timeout", bad_cli.detail)
+
+        # Invalid JSON timeout value fails.
+        data = ghark.cli.install_hooks(self.settings_path, bin_dir=bin_dir)
+        data["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"] = True
+        self.settings_path.write_text(json.dumps(data), encoding="utf-8")
+        bad_json = self._run_offline_hooks_check(settings_path=self.settings_path)
+        self.assertEqual(bad_json.status, "fail")
+        self.assertIn("invalid timeout", bad_json.detail)
+
     def test_setup_output_passes_doctor_hook_checks_cleanly(self) -> None:
         # Setup with spaced executable path passes doctor cleanly.
         spaced_bin = self._make_hook_bin_dir("my project dir/bin")

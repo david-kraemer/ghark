@@ -6,7 +6,7 @@ import enum
 import re
 import socket
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 __all__ = [
     "AGENT_MARKER",
@@ -147,7 +147,13 @@ def parse_utc_iso(value: Any) -> datetime.datetime:
         raise ValueError("Timestamp is out of UTC range.") from exc
 
 
-def format_utc_iso(value: datetime.datetime, *, timespec: str = "auto") -> str:
+def format_utc_iso(
+    value: datetime.datetime,
+    *,
+    timespec: Literal[
+        "auto", "hours", "minutes", "seconds", "milliseconds", "microseconds"
+    ] = "auto",
+) -> str:
     """Format a timezone-aware datetime as a UTC ISO 8601 string with ``Z``."""
     if value.utcoffset() is None:
         raise ValueError("Timestamp must include a timezone.")
@@ -264,7 +270,7 @@ def validate_github_host(host: str) -> str:
     normalized = host.strip().lower()
     tld = normalized.rsplit(".", 1)[-1]
     valid_syntax = len(normalized) <= 253 and bool(_GITHUB_HOST.fullmatch(normalized))
-    valid_tld = any("a" <= ch <= "z" for ch in tld)
+    valid_tld = any("a" <= ch <= "z" for ch in tld) and tld not in _LOCAL_TLDS
     if not valid_syntax or not valid_tld or _is_ipv4_literal(normalized):
         raise ValueError(
             f"Invalid GitHub host {host!r}; expected a bare DNS hostname "
@@ -338,6 +344,7 @@ def _is_ipv4_literal(host: str) -> bool:
 
 _AGENT_SIGNATURES = (CLAUDE_SIGNATURE.lower(), AGENT_MARKER.lower())
 _BODY_TRUNCATED = "\n… [truncated]"
+_LOCAL_TLDS = frozenset({"local", "localhost"})
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _GITHUB_HOST = re.compile(rf"^{_DNS_LABEL}(?:\.{_DNS_LABEL})+$", re.ASCII)
 _SESSION_ID = re.compile(r"[\w-]{1,128}", re.ASCII)

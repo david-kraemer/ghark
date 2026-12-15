@@ -100,11 +100,12 @@ server. Two additional subcommands manage setup and diagnostics:
 
 ## Tools
 
-- `subscribe` watches its `pr` argument (a GitHub PR URL or `OWNER/REPO#N`).
-  Accepts optional per-PR overrides:
+- `subscribe` watches its `pr` argument (a GitHub PR URL or `OWNER/REPO#N`), or
+  updates `wake_on`/`reviewers` in place on an already-watched PR without losing
+  cursors:
   - `wake_on`: explicit trigger list/CSV (e.g. `"review,merged,ci_failure"` or
-    `"none"`) or `+`/`-` delta modifiers against the session default (e.g.
-    `"+approved,-conflict"`)
+    `"none"`) or `+`/`-` delta modifiers against the current/session default
+    (e.g. `"+approved,-conflict"`)
   - `reviewers`: list of GitHub logins whose comments are actionable on that PR
 - `unsubscribe` takes the same `pr` argument and stops watching it.
 - `subscriptions` lists this process's active PRs. It waits up to 30 seconds
@@ -121,10 +122,11 @@ server. Two additional subcommands manage setup and diagnostics:
   `next_delay_seconds`, `rate_limited`).
 
 The server reports commits, submitted reviews, issue comments, inline review
-thread comments (and edited comments when `comment_edited` is enabled), check
-rollup state changes (with failing check details), mergeability changes, PR
-close/merge/reopen transitions, review requests, ready-for-review transitions,
-and labels. Merged and closed PRs leave the active watch list.
+thread comments (and edited inline review-thread comments when `comment_edited`
+is enabled), check rollup state changes (with failing check details),
+mergeability changes, PR close/merge/reopen transitions, review requests,
+ready-for-review transitions, and labels. Merged PRs always leave the active
+watch list; closed PRs leave the watch list unless `reopened` is enabled.
 
 ## Wake triggers and review requests
 
@@ -149,7 +151,7 @@ session defaults with `GHARK_WAKE_ON` (either an explicit list, `none`, or
 | Tier | Triggers | Default | Notes |
 |---|---|---|---|
 | **Core & autonomous action** | `review`, `merged`, `closed`, `ci_failure`, `conflict` | **ON** | `ci_failure` and `conflict` wake at most once per `head_oid` commit transition. |
-| **Workflow opt-in** | `approved`, `ci_success`, `behind`, `reopened`, `review_requested`, `ready_for_review`, `labeled`, `comment_edited` | **OFF** | Enable via `GHARK_WAKE_ON` or per-PR `subscribe(..., wake_on=...)`. |
+| **Workflow opt-in** | `approved`, `ci_success`, `behind`, `reopened`, `review_requested`, `ready_for_review`, `labeled`, `comment_edited` | **OFF** | Enable via `GHARK_WAKE_ON` or per-PR `subscribe(..., wake_on=...)`. `approved` and `comment_edited` apply to configured reviewers (`comment_edited` covers inline review-thread comments); `reopened` keeps closed PRs watched until reopened. |
 
 Comments from anyone other than a configured reviewer are never a default-on
 wake trigger and are treated as untrusted input.
@@ -294,11 +296,12 @@ or files written earlier in the same command).
 uv run ghark
 ```
 
-Check formatting and lint with:
+Check formatting, lint, and static types with:
 
 ```sh
 uv run ruff format --check ghark tests
 uv run ruff check ghark tests
+uv run ty check ghark
 ```
 
 Run the offline unit and MCP stdio tests with:
@@ -311,5 +314,5 @@ Each log line carries the process ID and records why each process stopped:
 the client closed the connection, a signal, or an uncaught exception. A log
 that ends without one of these means the process was killed with SIGKILL.
 
-See [DESIGN.md](DESIGN.md) for architecture and behavior details, and
-[ROADMAP.md](ROADMAP.md) for permanent design constraints (`C1`–`C9`).
+See [DESIGN.md](DESIGN.md) for architecture, design invariants, and behavior
+details.

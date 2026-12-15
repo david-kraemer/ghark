@@ -122,7 +122,7 @@ def subscribe_context(event: dict[str, Any], *, host: str | None = None) -> str 
         return None
     tool_input = event.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
-    if not isinstance(command, str) or not _PR_CREATE.search(command):
+    if not isinstance(command, str) or not _is_pr_create_command(command):
         return None
     response = event.get("tool_response")
     if not isinstance(response, dict) or response.get("interrupted") is True:
@@ -142,6 +142,21 @@ def subscribe_context(event: dict[str, Any], *, host: str | None = None) -> str 
 
 
 # --- Shell & gh invocation parsing --------------------------------------------
+
+
+def _is_pr_create_command(command: str) -> bool:
+    if not _MAYBE_PR_CREATE.search(command):
+        return False
+    try:
+        stripped, heredocs = _extract_heredocs(command)
+        tokens = _shell_tokens(stripped)
+    except ValueError:
+        return False
+    for call in _gh_invocations(tokens, heredocs):
+        args = _strip_global_flags(call.args)
+        if [tok.value for tok in args[:2]] in (["pr", "create"], ["pr", "new"]):
+            return True
+    return False
 
 
 def _denial_reason(source: str) -> str:
@@ -838,6 +853,4 @@ _API_VALUE_FLAGS = frozenset(
     | {"--input", "-q", "--jq", "-t", "--template", "--hostname", "--cache"}
     | {"-p", "--preview"}
 )
-_PR_CREATE = re.compile(
-    r"\bgh\s+(?:(?:-R(?:\s+|=)?|--(?:repo|hostname)(?:\s+|=))\S+\s+)*pr\s+(?:create|new)\b"
-)
+_MAYBE_PR_CREATE = re.compile(r"\bgh\b.*\bpr\b.*\b(?:create|new)\b", re.DOTALL)

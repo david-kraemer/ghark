@@ -2,6 +2,7 @@
 
 import dataclasses
 import datetime
+import enum
 import json
 import logging
 import pathlib
@@ -148,11 +149,22 @@ def _watch_to_disk(watch: WatchState) -> dict[str, Any]:
     }
 
 
-def _enum_field(enum_type: Any, default: Any) -> Any:
-    validator = BeforeValidator(lambda v: coerce_enum(enum_type, v, default))
-    return Annotated[enum_type, validator, Field(default=default)]
+def _enum_validator[E: enum.StrEnum](enum_type: type[E], default: E) -> BeforeValidator:
+    return BeforeValidator(lambda v: coerce_enum(enum_type, v, default))
 
 
+_PrStatusField = Annotated[
+    PullRequestStatus, _enum_validator(PullRequestStatus, PullRequestStatus.UNKNOWN)
+]
+_MergeabilityField = Annotated[
+    Mergeability, _enum_validator(Mergeability, Mergeability.UNKNOWN)
+]
+_MergeStateField = Annotated[
+    MergeState, _enum_validator(MergeState, MergeState.UNKNOWN)
+]
+_CheckStateField = Annotated[
+    CheckState, _enum_validator(CheckState, CheckState.UNKNOWN)
+]
 _PositiveInt = Annotated[StrictInt, Field(ge=1)]
 _UtcIso = Annotated[datetime.datetime, BeforeValidator(parse_utc_iso)]
 _Host = Annotated[StrictStr, AfterValidator(validate_github_host)]
@@ -169,11 +181,11 @@ class _PrSchema(_Schema):
 
 
 class _SnapshotSchema(_Schema):
-    status: _enum_field(PullRequestStatus, PullRequestStatus.UNKNOWN)
-    mergeable: _enum_field(Mergeability, Mergeability.UNKNOWN)
-    merge_state: _enum_field(MergeState, MergeState.UNKNOWN)
+    status: _PrStatusField = PullRequestStatus.UNKNOWN
+    mergeable: _MergeabilityField = Mergeability.UNKNOWN
+    merge_state: _MergeStateField = MergeState.UNKNOWN
     head_oid: StrictStr = ""
-    checks: _enum_field(CheckState, CheckState.UNKNOWN)
+    checks: _CheckStateField = CheckState.UNKNOWN
     title: StrictStr = ""
     url: StrictStr = ""
 

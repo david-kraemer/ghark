@@ -12,7 +12,7 @@ import signal
 import sys
 import time
 import types
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from typing import Any
 
 import anyio
@@ -252,13 +252,23 @@ class SessionService:
         from_discovery: bool = False,
     ) -> dict[str, Any]:
         pr = _parse_pr(pr_input, host=self.host)
+        existing = self.state.watch(pr)
+        wake_base = (
+            existing.policy.effective_wake_on(self.state.wake_on)
+            if existing is not None
+            else self.state.wake_on
+        )
         parsed_wake = (
-            parse_wake_triggers(wake_on, base=self.state.wake_on, allow_empty=False)
+            parse_wake_triggers(wake_on, base=wake_base, allow_empty=False)
             if wake_on is not None
             else None
         )
         raw_reviewers = frozenset(reviewers) if reviewers is not None else None
-        if self._skip_subscribe(pr, from_discovery=from_discovery):
+        if existing is not None:
+            return self._handle_existing_subscribe(
+                existing, parsed_wake, raw_reviewers, from_discovery=from_discovery
+            )
+        if from_discovery and pr in self._explicit_subscribes:
             return {"status": "already_subscribed", "pr": str(pr)}
         with self._track_explicit_subscribe(pr, enabled=not from_discovery):
             watch = await self._fetch_baseline(pr, parsed_wake, raw_reviewers)
@@ -266,21 +276,13 @@ class SessionService:
                 return {"status": "already_subscribed", "pr": str(pr)}
             was_empty = not self.state.subscriptions()
             if not self.state.subscribe(watch):
-                return {"status": "already_subscribed", "pr": str(pr)}
+                return self._handle_concurrent_subscribe(
+                    pr, wake_on, raw_reviewers, from_discovery=from_discovery
+                )
         self._save_change()
         if was_empty and self.poller is not None:
             self.poller.wake_now()
-        effective_reviewers = watch.policy.effective_reviewers(self.state.reviewers)
-        effective_wake = watch.policy.effective_wake_on(self.state.wake_on)
-        return {
-            "status": "subscribed",
-            "pr": str(pr),
-            "title": watch.snapshot.title,
-            "url": watch.snapshot.url,
-            "baseline": "Current activity was not replayed.",
-            "reviewers": sorted(effective_reviewers),
-            "wake_on": sorted(effective_wake),
-        }
+        return self._subscribe_response("subscribed", watch, include_baseline=True)
 
     def unsubscribe(self, pr_input: str | PullRequestRef) -> dict[str, str]:
         pr = _parse_pr(pr_input, host=self.host)
@@ -375,10 +377,67 @@ class SessionService:
             "reviewers": sorted(reviewers),
         }
 
-    def _skip_subscribe(self, pr: PullRequestRef, *, from_discovery: bool) -> bool:
-        return self.state.watch(pr) is not None or (
-            from_discovery and pr in self._explicit_subscribes
+    def _handle_existing_subscribe(
+        self,
+        existing: WatchState,
+        wake_on: frozenset[WakeTrigger] | None,
+        reviewers: frozenset[str] | None,
+        *,
+        from_discovery: bool,
+    ) -> dict[str, Any]:
+        if from_discovery or (wake_on is None and reviewers is None):
+            return {"status": "already_subscribed", "pr": str(existing.pr)}
+        policy = WatchPolicy(
+            wake_on=wake_on if wake_on is not None else existing.policy.wake_on,
+            reviewers=(
+                reviewers if reviewers is not None else existing.policy.reviewers
+            ),
         )
+        updated = self.state.configure(existing.pr, policy)
+        assert updated is not None
+        self._save_change()
+        return self._subscribe_response("updated", updated, include_baseline=False)
+
+    def _handle_concurrent_subscribe(
+        self,
+        pr: PullRequestRef,
+        wake_on: Sequence[str] | str | None,
+        reviewers: frozenset[str] | None,
+        *,
+        from_discovery: bool,
+    ) -> dict[str, Any]:
+        current = self.state.watch(pr)
+        if current is None or from_discovery or (wake_on is None and reviewers is None):
+            return {"status": "already_subscribed", "pr": str(pr)}
+        parsed_wake = (
+            parse_wake_triggers(
+                wake_on,
+                base=current.policy.effective_wake_on(self.state.wake_on),
+                allow_empty=False,
+            )
+            if wake_on is not None
+            else None
+        )
+        return self._handle_existing_subscribe(
+            current, parsed_wake, reviewers, from_discovery=False
+        )
+
+    def _subscribe_response(
+        self, status: str, watch: WatchState, *, include_baseline: bool
+    ) -> dict[str, Any]:
+        effective_reviewers = watch.policy.effective_reviewers(self.state.reviewers)
+        effective_wake = watch.policy.effective_wake_on(self.state.wake_on)
+        response: dict[str, Any] = {
+            "status": status,
+            "pr": str(watch.pr),
+            "title": watch.snapshot.title,
+            "url": watch.snapshot.url,
+            "reviewers": sorted(effective_reviewers),
+            "wake_on": sorted(effective_wake),
+        }
+        if include_baseline:
+            response["baseline"] = "Current activity was not replayed."
+        return response
 
     async def _fetch_baseline(
         self,
@@ -399,7 +458,7 @@ class SessionService:
     @contextlib.contextmanager
     def _track_explicit_subscribe(
         self, pr: PullRequestRef, *, enabled: bool
-    ) -> Iterator[None]:
+    ) -> Generator[None]:
         if not enabled:
             yield
             return
@@ -513,7 +572,10 @@ class _ToolSpec:
 _TOOL_SPECS: tuple[_ToolSpec, ...] = (
     _ToolSpec(
         name="subscribe",
-        description="Watch a GitHub pull request for new activity.",
+        description=(
+            "Watch a GitHub pull request for new activity, or update "
+            "wake_on/reviewers on an already-watched pull request."
+        ),
         args_model=_SubscribeArgs,
         handler=lambda svc, args: svc.subscribe(
             args.pr, wake_on=args.wake_on, reviewers=args.reviewers
@@ -566,7 +628,7 @@ async def _server_lifespan(
     service: SessionService,
     settings: Settings,
     discover: bool,
-) -> AsyncIterator[None]:
+) -> AsyncGenerator[None]:
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(poller.run)
         if discover:
@@ -645,7 +707,7 @@ def _format_validation_error(exc: ValidationError) -> str:
 
 
 @contextlib.contextmanager
-def _wake_lease(claude_session: str | None) -> Iterator[bool]:
+def _wake_lease(claude_session: str | None) -> Generator[bool]:
     """Hold the session's wake lease while serving; best effort."""
     if claude_session is None:
         yield False
@@ -661,12 +723,15 @@ def _wake_lease(claude_session: str | None) -> Iterator[bool]:
 
 
 def _log_signal_and_exit(signum: int, _frame: types.FrameType | None) -> None:
-    """Record the signal, then die by it as the default handler would.
+    """Record the signal safely, then die by it as the default handler would.
 
     A graceful cancel would hang: the stdin reader blocks in a worker thread
-    that cancellation cannot interrupt.
+    that cancellation cannot interrupt. Avoids Python's logging locks inside a
+    signal handler so re-entrant signals cannot deadlock.
     """
-    logger.warning("Received %s; exiting.", signal.Signals(signum).name)
+    message = f"ghark: received {signal.Signals(signum).name}; exiting.\n".encode()
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        os.write(sys.stderr.fileno(), message)
     signal.signal(signum, signal.SIG_DFL)
     os.kill(os.getpid(), signum)
 

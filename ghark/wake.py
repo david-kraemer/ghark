@@ -33,7 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from typing import Any, TextIO
 
 from .models import (
@@ -81,6 +81,7 @@ class LiveLease:
     session: str
     pid: int | None
     ancestors: tuple[int, ...]
+    legacy: bool = False
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -146,7 +147,10 @@ def wait(
             if served is not None:
                 last_served = now
                 flag = _read_flag(
-                    served.session, expected_pid=served.pid, state_dir=directory
+                    served.session,
+                    expected_pid=served.pid,
+                    allow_legacy=served.legacy,
+                    state_dir=directory,
                 )
             if now - last_served >= SERVER_GRACE:
                 return None
@@ -199,7 +203,7 @@ def server_lease(
     *,
     pid: int | None = None,
     state_dir: pathlib.Path | None = None,
-) -> Iterator[bool]:
+) -> Generator[bool]:
     """Hold this session's lease while serving, after lowering a stale flag."""
     validate_session_id(session)
     lease_pid = _resolve_pid(pid, "server")
@@ -243,9 +247,9 @@ def server_ancestors() -> tuple[int, ...]:
     return tuple(ancestors)
 
 
-def raise_flag(
+def raise_flag[K: str](
     session: str,
-    triggers: Mapping[str, Iterable[PullRequestRef]],
+    triggers: Mapping[K, Iterable[PullRequestRef]],
     *,
     lease_pid: int | None = None,
     state_dir: pathlib.Path | None = None,
@@ -458,17 +462,22 @@ def _read_flag(
     session: str,
     *,
     expected_pid: int | None = None,
+    allow_legacy: bool = False,
     state_dir: pathlib.Path | None = None,
 ) -> WakeFlag | None:
-    """Read and validate ``session``'s ``.pending`` JSON flag, else ``None``."""
+    """Read and validate ``session``'s ``.pending`` flag, else ``None``."""
     expected = _valid_pid(expected_pid)
-    if expected is None:
+    if expected is None and not allow_legacy:
         return None
     try:
-        payload = json.loads(
-            pending_flag(session, state_dir=state_dir).read_text(encoding="utf-8")
-        )
-    except OSError, UnicodeDecodeError, json.JSONDecodeError:
+        raw = pending_flag(session, state_dir=state_dir).read_text(encoding="utf-8")
+    except OSError, UnicodeDecodeError:
+        return None
+    if expected is None:
+        return _parse_legacy_flag(raw)
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
         return None
     if not isinstance(payload, dict):
         return None
@@ -480,6 +489,35 @@ def _read_flag(
         return None
     triggers = _parse_triggers(payload.get("triggers"))
     return WakeFlag(lease_pid=lease_pid, triggers=triggers) if triggers else None
+
+
+def _parse_legacy_flag(raw: str) -> WakeFlag | None:
+    """Parse a pre-JSON plain-text ``.pending`` flag for a live legacy server."""
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        parsed_json = json.loads(stripped)
+    except json.JSONDecodeError:
+        parsed_json = None
+    if isinstance(parsed_json, (dict, list)):
+        return None
+    grouped: dict[str, list[str]] = {}
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        kind, sep, rest = text.partition(": ")
+        if sep and kind in _LEGACY_FLAG_PREFIXES:
+            trigger, pr_csv = kind, rest
+        else:
+            trigger, pr_csv = str(WakeTrigger.REVIEW), text
+        refs = [ref for part in pr_csv.split(",") if (ref := part.strip())]
+        if refs:
+            bucket = grouped.setdefault(trigger, [])
+            bucket.extend(ref for ref in refs if ref not in bucket)
+    triggers = tuple((name, tuple(refs)) for name, refs in grouped.items())
+    return WakeFlag(lease_pid=None, triggers=triggers) if triggers else None
 
 
 def _served_session(
@@ -555,7 +593,17 @@ def _live_lease(
         except OSError, UnicodeDecodeError:
             return LiveLease(session=session, pid=None, ancestors=())
     pid, ancestors = _parse_lease(text)
-    return LiveLease(session=session, pid=pid, ancestors=ancestors)
+    legacy = _is_legacy_lease_text(text, pid, ancestors)
+    return LiveLease(session=session, pid=pid, ancestors=ancestors, legacy=legacy)
+
+
+def _is_legacy_lease_text(
+    text: str, pid: int | None, ancestors: tuple[int, ...]
+) -> bool:
+    if pid is not None or not ancestors:
+        return False
+    tokens = text.split()
+    return bool(tokens) and len(tokens) == len(ancestors)
 
 
 def _parent_pid(pid: int) -> int:
@@ -575,7 +623,7 @@ def _parent_pid(pid: int) -> int:
 
 
 @contextlib.contextmanager
-def _exclusive(path: pathlib.Path, wait: float = 0) -> Iterator[TextIO | None]:
+def _exclusive(path: pathlib.Path, wait: float = 0) -> Generator[TextIO | None]:
     """Hold an exclusive lock on ``path`` for the block; yield its handle if won."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+", encoding="utf-8") as lock:
@@ -617,6 +665,7 @@ WAKE = 2
 QUIET = 0
 ANCESTOR_DEPTH = 2
 _SWEEP_SUFFIXES = frozenset({".alive", ".waiter", ".pending", ".tmp", ".wake"})
+_LEGACY_FLAG_PREFIXES = frozenset({str(WakeTrigger.MERGED), str(WakeTrigger.CLOSED)})
 _TRIGGER_SPECS: dict[WakeTrigger, _TriggerSpec] = {
     WakeTrigger.REVIEW: _TriggerSpec(
         "the reviewer left review requests on {prs}.", _TriggerKind.REVIEW

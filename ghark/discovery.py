@@ -14,8 +14,8 @@ import functools
 import pathlib
 import re
 from collections.abc import Sequence
+from typing import Protocol
 
-from .gh import GitHubClient
 from .git import git_branch, git_common_dir, git_remote_urls
 from .models import (
     DEFAULT_GITHUB_HOST,
@@ -31,6 +31,10 @@ __all__ = [
     "owned_pull_requests",
     "resolve_checkout_dir",
 ]
+
+
+class _PullRequestClient(Protocol):
+    async def viewer_pull_requests(self) -> tuple[AuthoredPullRequest, ...]: ...
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -52,7 +56,7 @@ class LocalCheckout:
 
 async def owned_pull_requests(
     directory: pathlib.Path,
-    github: GitHubClient,
+    github: _PullRequestClient,
     *,
     working_dir: pathlib.Path | Sequence[pathlib.Path | None] | None = None,
     host: str = DEFAULT_GITHUB_HOST,

@@ -49,17 +49,23 @@ class CheckFailure:
         return result
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
 class _Detail:
-    __slots__ = ()
-    actor: ClassVar[str] = ""
+    @property
+    def actor(self) -> str:
+        return ""
 
     def bounded(self) -> Self:
         return self
 
-    def is_actionable(self, _reviewers: frozenset[str]) -> bool:
+    def is_actionable(self, reviewers: frozenset[str]) -> bool:
+        del reviewers
         return False
 
-    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+    def matching_triggers(
+        self, *, actionable: bool, reviewers: frozenset[str] = frozenset()
+    ) -> frozenset[WakeTrigger]:
+        del actionable, reviewers
         return frozenset()
 
     def summary_text(self) -> str:
@@ -115,7 +121,10 @@ class CommentDetail(_BodyDetail):
         return _is_reviewer_request(self.actor, self.body, self.signed, reviewers)
 
     @override
-    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+    def matching_triggers(
+        self, *, actionable: bool, reviewers: frozenset[str] = frozenset()
+    ) -> frozenset[WakeTrigger]:
+        del reviewers
         return frozenset({WakeTrigger.REVIEW}) if actionable else frozenset()
 
     @override
@@ -155,12 +164,14 @@ class ReviewDetail(_BodyDetail):
         )
 
     @override
-    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+    def matching_triggers(
+        self, *, actionable: bool, reviewers: frozenset[str] = frozenset()
+    ) -> frozenset[WakeTrigger]:
         triggers: set[WakeTrigger] = set()
         if actionable:
             triggers.add(WakeTrigger.REVIEW)
-        if self.state is ReviewState.APPROVED and not (
-            self.signed or has_agent_signature(self.body)
+        if self.state is ReviewState.APPROVED and _is_reviewer_request(
+            self.actor, self.body, self.signed, reviewers
         ):
             triggers.add(WakeTrigger.APPROVED)
         return frozenset(triggers)
@@ -223,7 +234,10 @@ class ThreadCommentDetail(_BodyDetail):
         return _is_reviewer_request(self.actor, self.body, self.signed, reviewers)
 
     @override
-    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+    def matching_triggers(
+        self, *, actionable: bool, reviewers: frozenset[str] = frozenset()
+    ) -> frozenset[WakeTrigger]:
+        del reviewers
         if not actionable:
             return frozenset()
         trigger = WakeTrigger.COMMENT_EDITED if self.edited else WakeTrigger.REVIEW
@@ -261,7 +275,10 @@ class ChecksDetail(_Detail):
             raise TypeError("ChecksDetail states must use CheckState.")
 
     @override
-    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+    def matching_triggers(
+        self, *, actionable: bool, reviewers: frozenset[str] = frozenset()
+    ) -> frozenset[WakeTrigger]:
+        del actionable, reviewers
         if self.current in {CheckState.FAILURE, CheckState.ERROR}:
             return frozenset({WakeTrigger.CI_FAILURE})
         if self.current is CheckState.SUCCESS:
@@ -294,7 +311,10 @@ class MergeabilityDetail(_Detail):
             )
 
     @override
-    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+    def matching_triggers(
+        self, *, actionable: bool, reviewers: frozenset[str] = frozenset()
+    ) -> frozenset[WakeTrigger]:
+        del actionable, reviewers
         if (
             self.mergeable is Mergeability.CONFLICTING
             or self.merge_state is MergeState.DIRTY
@@ -321,7 +341,10 @@ class LifecycleDetail(_Detail):
             )
 
     @override
-    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+    def matching_triggers(
+        self, *, actionable: bool, reviewers: frozenset[str] = frozenset()
+    ) -> frozenset[WakeTrigger]:
+        del actionable, reviewers
         return frozenset({_LIFECYCLE_TRIGGERS[self.kind]})
 
     @override
@@ -336,7 +359,10 @@ class ReviewRequestedDetail(_Detail):
     requested_reviewer: str = ""
 
     @override
-    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+    def matching_triggers(
+        self, *, actionable: bool, reviewers: frozenset[str] = frozenset()
+    ) -> frozenset[WakeTrigger]:
+        del actionable, reviewers
         return frozenset({WakeTrigger.REVIEW_REQUESTED})
 
     @override
@@ -356,7 +382,10 @@ class ReadyForReviewDetail(_Detail):
     actor: str = ""
 
     @override
-    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+    def matching_triggers(
+        self, *, actionable: bool, reviewers: frozenset[str] = frozenset()
+    ) -> frozenset[WakeTrigger]:
+        del actionable, reviewers
         return frozenset({WakeTrigger.READY_FOR_REVIEW})
 
     @override
@@ -371,7 +400,10 @@ class LabeledDetail(_Detail):
     actor: str = ""
 
     @override
-    def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
+    def matching_triggers(
+        self, *, actionable: bool, reviewers: frozenset[str] = frozenset()
+    ) -> frozenset[WakeTrigger]:
+        del actionable, reviewers
         return frozenset({WakeTrigger.LABELED})
 
     @override

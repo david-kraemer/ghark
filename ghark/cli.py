@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+import math
 import os
 import pathlib
 import shlex
@@ -341,11 +342,15 @@ def _clean_unmanaged_hooks(hooks_section: dict[str, Any]) -> None:
 def _strip_ghark_hooks(entries: Sequence[Any]) -> list[Any]:
     kept: list[Any] = []
     for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+        if not isinstance(entry, dict) or not isinstance(
+            raw_hooks := entry.get("hooks"), list
+        ):
             kept.append(entry)
             continue
-        remaining = [h for h in entry["hooks"] if _parse_ghark_hook(h) is None]
-        if remaining:
+        remaining = [h for h in raw_hooks if _parse_ghark_hook(h) is None]
+        if len(remaining) == len(raw_hooks):
+            kept.append(entry)
+        elif remaining:
             kept.append({**entry, "hooks": remaining})
     return kept
 
@@ -387,14 +392,18 @@ def _parse_ghark_hook(
     cmd_tokens = _command_tokens(tokens)
     if not cmd_tokens:
         return None
-    names = (
-        pathlib.Path(token).name
-        for token in cmd_tokens
-        if not _is_env_assignment(token)
+    binary_idx = next(
+        (
+            idx
+            for idx, token in enumerate(cmd_tokens)
+            if not _is_env_assignment(token)
+            and pathlib.Path(token).name in _GHARK_HOOK_BINARIES
+        ),
+        None,
     )
-    binary = next((name for name in names if name in _GHARK_HOOK_BINARIES), None)
-    if binary is None:
+    if binary_idx is None:
         return None
+    binary = pathlib.Path(cmd_tokens[binary_idx]).name
     target = cmd_tokens[0]
     return _ParsedHook(
         event=event,
@@ -406,6 +415,9 @@ def _parse_ghark_hook(
         async_rewake=hook.get("asyncRewake") is True,
         hook_type=hook.get("type"),
         quote_error=quote_error,
+        cli_args=cmd_tokens[binary_idx + 1 :],
+        has_json_timeout="timeout" in hook,
+        json_timeout=hook.get("timeout"),
     )
 
 
@@ -603,7 +615,51 @@ def _validate_ghark_hook(parsed: _ParsedHook, path: pathlib.Path) -> list[str]:
         issues.append(
             f"{path}: {spec.slot_id} {_matcher_mismatch(spec, parsed.matcher)}"
         )
+    if spec.async_rewake and parsed.quote_error is None:
+        issues.extend(_wake_timeout_issues(parsed, spec, path))
     return issues
+
+
+def _wake_timeout_issues(
+    parsed: _ParsedHook, spec: _HookSlotSpec, path: pathlib.Path
+) -> list[str]:
+    issues: list[str] = []
+    cli_timeout: float | None = DEFAULT_TIMEOUT
+    if parsed.cli_args:
+        cli_timeout = _parse_positive_timeout(parsed.cli_args[0])
+        if cli_timeout is None:
+            issues.append(
+                f"{path}: {spec.slot_id} has invalid CLI timeout {parsed.cli_args[0]!r}"
+            )
+    if not parsed.has_json_timeout:
+        return issues
+    json_timeout = _valid_json_timeout(parsed.json_timeout)
+    if json_timeout is None:
+        issues.append(
+            f"{path}: {spec.slot_id} has invalid timeout {parsed.json_timeout!r}"
+        )
+        return issues
+    if cli_timeout is not None and cli_timeout != json_timeout:
+        issues.append(
+            f"{path}: {spec.slot_id} CLI timeout ({cli_timeout:g}s) does not "
+            f"match hook timeout ({json_timeout:g}s)"
+        )
+    return issues
+
+
+def _parse_positive_timeout(raw: str) -> float | None:
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _valid_json_timeout(raw: Any) -> float | None:
+    if type(raw) not in (int, float):
+        return None
+    value = float(raw)
+    return value if math.isfinite(value) and value > 0 else None
 
 
 def _matcher_mismatch(spec: _HookSlotSpec, actual: Any) -> str:
@@ -733,6 +789,9 @@ class _ParsedHook:
     async_rewake: bool
     hook_type: Any = None
     quote_error: str | None = None
+    cli_args: tuple[str, ...] = ()
+    has_json_timeout: bool = False
+    json_timeout: Any = None
 
     @property
     def slot_key(self) -> tuple[str, str]:

@@ -251,7 +251,8 @@ class ActivityEvent:
         effective_wake = DEFAULT_WAKE_TRIGGERS if wake_on is None else wake_on
         actionable = self.detail.is_actionable(reviewers)
         triggers = (
-            self.detail.matching_triggers(actionable=actionable) & effective_wake
+            self.detail.matching_triggers(actionable=actionable, reviewers=reviewers)
+            & effective_wake
         ) - suppressed
         return dataclasses.replace(self, actionable=actionable, wake_triggers=triggers)
 

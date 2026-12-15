@@ -564,9 +564,36 @@ def _parse_items(
             parsed.append(validate(item))
         except (ValidationError, ValueError) as exc:
             if not quiet:
-                detail = item.get("__typename") if "__typename" in item else exc
+                detail = _format_skip_detail(item, exc)
                 logger.warning("Skipped GitHub %s%s: %s", label, suffix, detail)
     return parsed
+
+
+def _format_skip_detail(
+    item: Mapping[str, Any], exc: ValidationError | ValueError
+) -> str:
+    typename = item.get("__typename")
+    if isinstance(exc, ValidationError):
+        errors = exc.errors(include_url=False, include_input=False)
+        if (
+            "__typename" in item
+            and errors
+            and all(err.get("type") == "union_tag_invalid" for err in errors)
+        ):
+            return str(typename)
+        reason = _format_validation_error(errors)
+    else:
+        reason = str(exc)
+    return f"{typename} ({reason})" if "__typename" in item else reason
+
+
+def _format_validation_error(errors: Sequence[Mapping[str, Any]]) -> str:
+    parts = []
+    for err in errors:
+        loc = ".".join(str(part) for part in err.get("loc", ()))
+        msg = str(err.get("msg", ""))
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(parts)
 
 
 def _literal_typenames(union_type: Any) -> frozenset[str]:

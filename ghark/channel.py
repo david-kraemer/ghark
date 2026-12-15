@@ -2,7 +2,7 @@
 
 import dataclasses
 import logging
-from typing import Any, Self
+from typing import Any, Self, cast
 
 from mcp.server.session import ServerSession
 from mcp.types import Notification
@@ -37,7 +37,7 @@ class ClaudeChannel:
                     method="notifications/claude/channel",
                     params=message.as_dict(),
                 )
-                await self._session.send_notification(notification)  # type: ignore[arg-type]
+                await self._session.send_notification(cast(Any, notification))
             except Exception:
                 logger.exception(
                     "Channel delivery failed for %s#%s", message.repo, message.number
