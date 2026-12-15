@@ -1,7 +1,5 @@
 """MCP stdio server entry point."""
 
-from __future__ import annotations
-
 import contextlib
 import dataclasses
 import functools
@@ -15,7 +13,7 @@ import sys
 import time
 import types
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
-from typing import Any, TypeAlias
+from typing import Any
 
 import anyio
 from mcp.server.lowlevel import Server
@@ -158,6 +156,12 @@ def create_server(
     return server
 
 
+def _ready_event() -> anyio.Event:
+    event = anyio.Event()
+    event.set()
+    return event
+
+
 @dataclasses.dataclass(slots=True)
 class SessionService:
     """Cohesive owner of session subscriptions, persistence, discovery, and drain."""
@@ -168,7 +172,7 @@ class SessionService:
     state_dir: pathlib.Path | None = None
     host: str = DEFAULT_GITHUB_HOST
     poller: PullRequestPoller | None = None
-    discovered: anyio.Event = dataclasses.field(default_factory=lambda: _ready_event())
+    discovered: anyio.Event = dataclasses.field(default_factory=_ready_event)
     _dirty: bool = False
     _explicit_subscribes: dict[PullRequestRef, int] = dataclasses.field(
         default_factory=dict, init=False, repr=False
@@ -455,8 +459,8 @@ class SessionService:
 
 # --- MCP tool registry & server wiring helpers --------------------------------
 
-_ToolResult: TypeAlias = dict[str, Any] | CallToolResult
-_ToolHandler: TypeAlias = Callable[
+type _ToolResult = dict[str, Any] | CallToolResult
+type _ToolHandler = Callable[
     [SessionService, Any], _ToolResult | Awaitable[_ToolResult]
 ]
 
@@ -592,12 +596,6 @@ def _wrap_ping_handler(server: Server, channel: ClaudeChannel) -> None:
         return await default_ping(request)
 
     server.request_handlers[PingRequest] = handle_ping
-
-
-def _ready_event() -> anyio.Event:
-    event = anyio.Event()
-    event.set()
-    return event
 
 
 def _validated_session(claude_session: str | None) -> str | None:

@@ -1,13 +1,11 @@
 """Pull request references, snapshots, polls, and watch state transitions."""
 
-from __future__ import annotations
-
 import dataclasses
 import datetime
 import enum
 import re
 from collections.abc import Iterable
-from typing import Any, Self, TypeVar
+from typing import Any, Self
 
 from .details import (
     ActivityDetail,
@@ -231,14 +229,14 @@ class ActivityEvent:
     wake_triggers: frozenset[WakeTrigger] = frozenset()
 
     def __post_init__(self) -> None:
-        if not isinstance(self.detail, ActivityDetail):
+        if not isinstance(self.detail, ActivityDetail.__value__):
             raise TypeError("ActivityEvent.detail must be an ActivityDetail.")
 
     @classmethod
     def from_timeline(
         cls, pr: PullRequestRef, snapshot: PullRequestSnapshot, entry: TimelineDetail
     ) -> Self:
-        if not isinstance(entry, TimelineDetail):
+        if not isinstance(entry, TimelineDetail.__value__):
             raise TypeError("Timeline entry must be a TimelineDetail.")
         return cls(pr, snapshot, entry.bounded())
 
@@ -555,8 +553,6 @@ class WatchState:
 
 # --- Internal helpers & patterns ----------------------------------------------
 
-_EnumT = TypeVar("_EnumT", bound=enum.StrEnum)
-
 
 def _normalize_comment_edits(
     edits: Iterable[tuple[int, datetime.datetime]],
@@ -577,7 +573,7 @@ def _normalize_comment_edits(
     return frozenset(latest.items())
 
 
-def _keep_known(current: _EnumT, previous: _EnumT, unknown: _EnumT) -> _EnumT:
+def _keep_known[E: enum.StrEnum](current: E, previous: E, unknown: E) -> E:
     return previous if current is unknown and previous is not unknown else current
 
 

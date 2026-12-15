@@ -4267,13 +4267,10 @@ class ReviewerRequestTests(unittest.TestCase):
 
 class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        patcher = unittest.mock.patch.dict(
-            os.environ, {"XDG_STATE_HOME": directory.name}
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(
+            unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": directory})
         )
-        patcher.start()
-        self.addCleanup(patcher.stop)
         self.flag = ghark.wake.pending_flag("s1")
 
     def poller(
@@ -4352,14 +4349,14 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
 
         poller.channel = RecordingChannel()
 
-        poll = asyncio.create_task(poller.poll())
-        await asyncio.sleep(0.01)
-        ghark.server.SessionService(
-            state,
-            _QuietGitHub(),  # type: ignore[arg-type]
-            "s1",
-        ).pending_events()
-        await poll
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(poller.poll)
+            await anyio.sleep(0.01)
+            ghark.server.SessionService(
+                state,
+                _QuietGitHub(),  # type: ignore[arg-type]
+                "s1",
+            ).pending_events()
 
         self.assertFalse(self.flag.exists())
         self.assertEqual(sent, [])
@@ -5270,9 +5267,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
     )
 
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.repo = pathlib.Path(directory.name)
+        self.repo = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         _git(self.repo, "init", "--quiet", "--initial-branch=main")
         _git(self.repo, "commit", "--quiet", "--allow-empty", "-m", "init")
         _git(self.repo, "branch", "feature-a")
@@ -5306,9 +5301,8 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         subdir = worktree / "nested"
         subdir.mkdir()
 
-        sibling_tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(sibling_tmp.cleanup)
-        sibling = pathlib.Path(sibling_tmp.name) / "sibling-wt"
+        sibling_tmp = self.enterContext(tempfile.TemporaryDirectory())
+        sibling = pathlib.Path(sibling_tmp) / "sibling-wt"
         _git(
             self.repo,
             "worktree",
@@ -5369,9 +5363,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_unrelated_git_repo_working_dir_does_not_hijack_discovery(
         self,
     ) -> None:
-        other_tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(other_tmp.cleanup)
-        other_repo = pathlib.Path(other_tmp.name)
+        other_repo = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         _git(other_repo, "init", "--quiet", "--initial-branch=feature-b")
         _git(other_repo, "commit", "--quiet", "--allow-empty", "-m", "other")
         _git(other_repo, "remote", "add", "origin", "git@github.com:owner/repo.git")
@@ -5390,9 +5382,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_non_git_and_missing_working_dir_fall_back_to_project_dir(
         self,
     ) -> None:
-        plain_tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(plain_tmp.cleanup)
-        non_git = pathlib.Path(plain_tmp.name)
+        non_git = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         missing = non_git / "does-not-exist"
         regular_file = non_git / "note.txt"
         regular_file.write_text("hello")
@@ -5420,9 +5410,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         worktree = self.repo / ".claude" / "worktrees" / "wt-cwd"
         _git(self.repo, "worktree", "add", "--quiet", str(worktree), "feature-b")
 
-        other_tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(other_tmp.cleanup)
-        other_repo = pathlib.Path(other_tmp.name)
+        other_repo = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         _git(other_repo, "init", "--quiet", "--initial-branch=feature-b")
         _git(other_repo, "commit", "--quiet", "--allow-empty", "-m", "other")
 
@@ -5530,15 +5518,14 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.flush_pending().events, ())
 
     async def test_discover_logs_and_continues_outside_a_checkout(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
+        directory = self.enterContext(tempfile.TemporaryDirectory())
         github = await _mock_client(_discovery_responder(self.AUTHORED))
         self.addAsyncCleanup(github.close)
         state = ghark.session.SessionState()
 
         with self.assertLogs("ghark", "WARNING") as logs:
             await ghark.server.SessionService(state, github).discover(
-                pathlib.Path(directory.name)
+                pathlib.Path(directory)
             )
 
         self.assertEqual(state.subscriptions(), ())
@@ -5807,9 +5794,7 @@ class ClaudeChannelTests(unittest.IsolatedAsyncioTestCase):
 
 class SessionStoreTests(unittest.TestCase):
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.state_dir = pathlib.Path(directory.name)
+        self.state_dir = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def test_round_trip_preserves_all_watch_fields_and_leaves_no_staging_file(
         self,
@@ -6825,9 +6810,7 @@ class SessionStoreTests(unittest.TestCase):
 
 class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.state_dir = pathlib.Path(directory.name)
+        self.state_dir = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     async def test_restart_restores_watches_skips_discovery_and_catches_up_offline(
         self,
@@ -6841,14 +6824,13 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
         )
 
         seen_cursors: list[str | None] = []
-        polled = anyio.Event()
+        flagged = anyio.Event()
 
         class CatchUpGitHub(_SingleObservationGitHub):
             async def observation(
                 self, watch: ghark.models.WatchState
             ) -> ghark.models.PollResult:
                 seen_cursors.append(watch.cursors.timeline)
-                polled.set()
                 return ghark.models.PollResult(
                     snapshot=_snapshot(),
                     timeline_cursor="c2",
@@ -6869,7 +6851,10 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
                 "ghark.server.owned_pull_requests",
                 side_effect=AssertionError("git discovery should be skipped"),
             ) as discover_mock,
-            unittest.mock.patch("ghark.watcher.raise_flag"),
+            unittest.mock.patch(
+                "ghark.watcher.raise_flag",
+                side_effect=lambda *_, **__: flagged.set(),
+            ),
             self.assertLogs("ghark", "INFO") as logs,
         ):
             server = ghark.server.create_server(
@@ -6887,10 +6872,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
             )
             async with server.lifespan(server):
                 with anyio.fail_after(5):
-                    await polled.wait()
-                # Wait a beat so poller.poll() finishes recording events.
-                while not state.pending_triggers():
-                    await anyio.sleep(0.005)
+                    await flagged.wait()
 
         discover_mock.assert_not_called()
         self.assertTrue(any("Restored 1 watch(es)" in line for line in logs.output))
@@ -7153,8 +7135,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_state_dir_isolates_state_json_and_pending_flag_from_xdg(
         self,
     ) -> None:
-        global_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(global_dir.cleanup)
+        global_dir = self.enterContext(tempfile.TemporaryDirectory())
         cursor0 = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
         cursor1 = datetime.datetime(2026, 1, 1, 0, 5, tzinfo=datetime.UTC)
         pr = ghark.models.PullRequestRef("owner", "repo", 1)
@@ -7163,7 +7144,12 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
             self.state_dir, "s-iso", (saved_watch,), frozenset({"reviewer"})
         )
 
-        polled = anyio.Event()
+        flagged = anyio.Event()
+        real_raise_flag = ghark.watcher.raise_flag
+
+        def record_flag(*args: Any, **kwargs: Any) -> None:
+            real_raise_flag(*args, **kwargs)
+            flagged.set()
 
         class ReviewGitHub(_SingleObservationGitHub):
             async def observation(
@@ -7179,11 +7165,13 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
                     if watch.cursors.timeline == "c0"
                     else ()
                 )
-                polled.set()
                 return ghark.models.PollResult(_snapshot(), "c1", cursor1, entries, ())
 
         state = ghark.session.SessionState()
-        with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": global_dir.name}):
+        with (
+            unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": global_dir}),
+            unittest.mock.patch("ghark.watcher.raise_flag", side_effect=record_flag),
+        ):
             server = ghark.server.create_server(
                 state=state,
                 github=ReviewGitHub(),  # type: ignore[arg-type]
@@ -7202,13 +7190,11 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
             )
             async with server.lifespan(server):
                 with anyio.fail_after(5):
-                    await polled.wait()
-                while not flag_in_state_dir.exists():
-                    await anyio.sleep(0.005)
+                    await flagged.wait()
 
             self.assertTrue(flag_in_state_dir.exists())
             self.assertFalse(
-                (pathlib.Path(global_dir.name) / "ghark" / "s-iso.pending").exists()
+                (pathlib.Path(global_dir) / "ghark" / "s-iso.pending").exists()
             )
             ghark.server.SessionService(
                 state,
@@ -7264,9 +7250,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_discover_persists_watches_and_restart_restores_without_rediscovery(
         self,
     ) -> None:
-        repo_tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(repo_tmp.cleanup)
-        repo = pathlib.Path(repo_tmp.name)
+        repo = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         _git(repo, "init", "--quiet", "--initial-branch=feature-a")
         _git(repo, "commit", "--quiet", "--allow-empty", "-m", "init")
         _git(repo, "remote", "add", "origin", "git@github.com:owner/repo.git")
@@ -7394,9 +7378,8 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
 
 class MCPServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_stdio_server_lists_and_serves_tools(self) -> None:
-        log_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(log_dir.cleanup)
-        log_file = pathlib.Path(log_dir.name) / "ghark.log"
+        log_dir = self.enterContext(tempfile.TemporaryDirectory())
+        log_file = pathlib.Path(log_dir) / "ghark.log"
         # Discovery runs in a directory that is not a checkout: it must fail
         # quietly, before any GitHub request, and leave the tools serving.
         parameters = StdioServerParameters(
@@ -7406,13 +7389,13 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
             | {
                 "GH_TOKEN": "test-token",
                 "GHARK_LOG_FILE": str(log_file),
-                "CLAUDE_PROJECT_DIR": log_dir.name,
+                "CLAUDE_PROJECT_DIR": log_dir,
                 "CLAUDE_CODE_SESSION_ID": "s1",
-                "XDG_STATE_HOME": log_dir.name,
+                "XDG_STATE_HOME": log_dir,
             },
             cwd=str(pathlib.Path.cwd()),
         )
-        stale = pathlib.Path(log_dir.name) / "ghark" / "s1.pending"
+        stale = pathlib.Path(log_dir) / "ghark" / "s1.pending"
         stale.parent.mkdir()
         stale.write_text("owner/repo#1\n")
         async with (
@@ -7457,7 +7440,7 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(stale.exists())
         log = log_file.read_text()
         self.assertIn("ghark 0.1.0 started", log)
-        self.assertIn(f"Discovery skipped in {log_dir.name}", log)
+        self.assertIn(f"Discovery skipped in {log_dir}", log)
         self.assertIn("Client closed the connection; shutting down.", log)
         self.assertTrue(log.rstrip().endswith("ghark stopped."))
 
@@ -9379,9 +9362,7 @@ class AgentMarkerAndEnterpriseHostTests(unittest.IsolatedAsyncioTestCase):
 
 class StatusAndPollNowTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.state_dir = pathlib.Path(directory.name)
+        self.state_dir = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     async def test_poll_now_requires_attached_poller(self) -> None:
         service = ghark.server.SessionService(
@@ -9808,7 +9789,7 @@ class StatusAndPollNowTests(unittest.IsolatedAsyncioTestCase):
         state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
         state.subscribe(ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor))
 
-        first_failed = anyio.Event()
+        backed_off = anyio.Event()
         third_poll = anyio.Event()
         poll_times: list[float] = []
         fail = True
@@ -9819,7 +9800,6 @@ class StatusAndPollNowTests(unittest.IsolatedAsyncioTestCase):
             ) -> ghark.models.PollResult:
                 poll_times.append(anyio.current_time())
                 if fail:
-                    first_failed.set()
                     raise ghark.gh.GitHubError(
                         "429 Too Many Requests",
                         retry_after=3_600.0,
@@ -9840,13 +9820,25 @@ class StatusAndPollNowTests(unittest.IsolatedAsyncioTestCase):
             interval=0.05,
             batch_window=0,
         )
+        real_schedule = ghark.watcher.PullRequestPoller._schedule_next
 
-        with self.assertLogs("ghark", "WARNING"), anyio.fail_after(2):
+        def notify_scheduled(
+            self_poller: ghark.watcher.PullRequestPoller, delay: float
+        ) -> None:
+            real_schedule(self_poller, delay)
+            if self_poller.backoff.consecutive_failures > 0:
+                backed_off.set()
+
+        with (
+            self.assertLogs("ghark", "WARNING"),
+            unittest.mock.patch.object(
+                ghark.watcher.PullRequestPoller, "_schedule_next", notify_scheduled
+            ),
+            anyio.fail_after(2),
+        ):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(poller.run)
-                await first_failed.wait()
-                while poller.backoff.consecutive_failures == 0:
-                    await anyio.sleep(0.005)
+                await backed_off.wait()
                 self.assertGreater(
                     poller.status_dict()["backoff_remaining_seconds"], 3_000.0
                 )

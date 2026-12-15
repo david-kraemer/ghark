@@ -1,7 +1,5 @@
 """Command-line interface for ghark setup, diagnostics, and stdio serving."""
 
-from __future__ import annotations
-
 import dataclasses
 import json
 import os
@@ -320,7 +318,7 @@ def _hook_executable(name: str, bin_dir: pathlib.Path | None) -> str:
     if sibling.is_file() and os.access(sibling, os.X_OK):
         return shlex.quote(str(sibling))
     if found := shutil.which(name):
-        return shlex.quote(os.path.abspath(found))
+        return shlex.quote(os.path.normpath(pathlib.Path(found).absolute()))
     return shlex.quote(str(sibling))
 
 
@@ -624,7 +622,7 @@ def _is_executable_target(target: str) -> bool:
         try:
             path = pathlib.Path(target).expanduser()
             return path.is_file() and os.access(path, os.X_OK)
-        except (OSError, RuntimeError):
+        except OSError, RuntimeError:
             return False
     return shutil.which(target) is not None
 

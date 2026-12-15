@@ -1,14 +1,12 @@
 """Pure Layer-0 enums, constants, parsers, and stdlib utilities."""
 
-from __future__ import annotations
-
 import contextlib
 import datetime
 import enum
 import re
 import socket
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, TypeVar
+from typing import Any
 
 __all__ = [
     "AGENT_MARKER",
@@ -135,8 +133,6 @@ class CheckState(enum.StrEnum):
 
 # --- Shared pure utilities ----------------------------------------------------
 
-_EnumT = TypeVar("_EnumT", bound=enum.StrEnum)
-
 
 def parse_utc_iso(value: Any) -> datetime.datetime:
     """Parse a timezone-aware ISO 8601 timestamp string into UTC."""
@@ -162,13 +158,13 @@ def format_utc_iso(value: datetime.datetime, *, timespec: str = "auto") -> str:
     return utc_value.isoformat(timespec=timespec).replace("+00:00", "Z")
 
 
-def coerce_enum(
-    enum_type: type[_EnumT],
+def coerce_enum[E: enum.StrEnum](
+    enum_type: type[E],
     value: Any,
-    default: _EnumT,
+    default: E,
     *,
-    blank: _EnumT | None = None,
-) -> _EnumT:
+    blank: E | None = None,
+) -> E:
     """Coerce ``value`` to ``enum_type``, falling back to ``default`` (or ``blank``)."""
     if isinstance(value, enum_type):
         return value

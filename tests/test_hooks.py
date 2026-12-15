@@ -140,8 +140,13 @@ class SignatureHookCliTests(unittest.TestCase):
                     signed = f"gh pr comment 1 {flag}signed.md"
                     self.assertEqual(decision(plain, tmp), "deny")
                     self.assertEqual(decision(signed, tmp), "allow")
-            absolute = os.path.join(tmp, "plain.md")
+            absolute = pathlib.Path(tmp) / "plain.md"
             self.assertEqual(decision(f"gh pr review 1 -c -F {absolute}"), "deny")
+        self.assertIsNone(
+            ghark.hooks.unsigned_comment(
+                "gh pr comment 1 -F ~nonexistentuser12345/body.md", "/tmp"
+            )
+        )
 
     def test_denial_names_the_signature(self) -> None:
         reason = ghark.hooks._denial_reason("--body")
@@ -304,7 +309,10 @@ class SignatureHookApiTests(unittest.TestCase):
             self.assertEqual(decision(command, tmp), "deny")
 
     def test_graphql_comment_mutation(self) -> None:
-        query = "mutation($id: ID!, $body: String!) { addComment(input: {subjectId: $id, body: $body}) { clientMutationId } }"  # noqa: E501
+        query = (
+            "mutation($id: ID!, $body: String!) { "
+            "addComment(input: {subjectId: $id, body: $body}) { clientMutationId } }"
+        )
         command = f"gh api graphql -f query='{query}' -f id=X -f body='Fixed.'"
         self.assertEqual(decision(command), "deny")
         command = f"gh api graphql -f query='{query}' -f id=X -f body='{SIGNED}'"
@@ -337,7 +345,10 @@ class SignatureHookApiTests(unittest.TestCase):
         self.assertEqual(decision(command), "allow")
 
     def test_graphql_raw_field_at_mention_and_endpoint_variants(self) -> None:
-        query = "mutation($id: ID!, $body: String!) { addComment(input: {subjectId: $id, body: $body}) { clientMutationId } }"  # noqa: E501
+        query = (
+            "mutation($id: ID!, $body: String!) { "
+            "addComment(input: {subjectId: $id, body: $body}) { clientMutationId } }"
+        )
         self.assertEqual(
             decision(
                 f"gh api graphql -f query='{query}' -f id=X "
@@ -663,9 +674,7 @@ class SubscribeContextTests(unittest.TestCase):
         clean_env = {
             k: v for k, v in os.environ.items() if k not in {"GHARK_HOST", "GH_HOST"}
         }
-        patcher = mock.patch.dict(os.environ, clean_env, clear=True)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.enterContext(mock.patch.dict(os.environ, clean_env, clear=True))
 
     def test_repo_flag_and_new_alias_count_as_create(self) -> None:
         for command in (
@@ -1156,9 +1165,7 @@ class WaiterTests(unittest.TestCase):
     def setUp(self) -> None:
         self.env = _isolated_state(self)
         for name, value in (("POLL_SECONDS", 0.01), ("SERVER_GRACE", 0.2)):
-            patcher = mock.patch.object(ghark.wake, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+            self.enterContext(mock.patch.object(ghark.wake, name, value))
 
     def test_flag_under_a_live_server_wakes_with_its_prs(self) -> None:
         with ghark.wake.server_lease("s1"):
@@ -1941,12 +1948,9 @@ def _run_main(stdin: str) -> str:
 
 def _isolated_state(test: unittest.TestCase) -> dict[str, str]:
     """Point the state directory at a temporary one for ``test``; return the env."""
-    directory = tempfile.TemporaryDirectory()
-    test.addCleanup(directory.cleanup)
-    env = dict(os.environ, XDG_STATE_HOME=directory.name)
-    patcher = mock.patch.dict(os.environ, env)
-    patcher.start()
-    test.addCleanup(patcher.stop)
+    directory = test.enterContext(tempfile.TemporaryDirectory())
+    env = dict(os.environ, XDG_STATE_HOME=directory)
+    test.enterContext(mock.patch.dict(os.environ, env))
     return env
 
 

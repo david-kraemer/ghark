@@ -4,11 +4,10 @@ Hooks run as short-lived processes on matching tool calls, so this module
 uses the standard library only.
 """
 
-from __future__ import annotations
-
 import dataclasses
 import json
 import os
+import pathlib
 import re
 import sys
 from collections.abc import Iterator
@@ -50,11 +49,11 @@ def signature_hook() -> None:
         payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
         command = payload["tool_input"]["command"]
         raw_cwd = payload.get("cwd")
-    except (ValueError, KeyError, TypeError):
+    except ValueError, KeyError, TypeError:
         return
     if payload.get("tool_name") != "Bash" or not isinstance(command, str):
         return
-    cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else os.getcwd()
+    cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else str(pathlib.Path.cwd())
     problem = unsigned_comment(command, cwd)
     if problem is None:
         return
@@ -103,7 +102,7 @@ def subscribe_hook() -> None:
     """
     try:
         event = json.load(sys.stdin)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except json.JSONDecodeError, UnicodeDecodeError:
         return
     context = subscribe_context(event) if isinstance(event, dict) else None
     if context is None:
@@ -664,9 +663,10 @@ def _read_body_source(
     if command.count(path) > 1:
         return None  # The command itself writes or copies this file first.
     try:
-        with open(os.path.join(cwd, os.path.expanduser(path)), encoding="utf-8") as f:
-            return f.read()
-    except (OSError, UnicodeDecodeError):
+        return (pathlib.Path(cwd) / pathlib.Path(path).expanduser()).read_text(
+            encoding="utf-8"
+        )
+    except OSError, RuntimeError, UnicodeDecodeError:
         return None
 
 
@@ -808,7 +808,7 @@ class _GraphqlBody:
     source: str = "graphql"
 
 
-_Body = _LiteralBody | _FileBody | _GraphqlBody
+type _Body = _LiteralBody | _FileBody | _GraphqlBody
 
 _MAYBE_COMMENT = re.compile(r"\bgh\b.*\b(?:comment|review|api)\b", re.DOTALL)
 _SEPARATORS = frozenset("();<>|&\n")

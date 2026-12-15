@@ -1,7 +1,7 @@
 """GitHub GraphQL query builders and operations."""
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Protocol, TypeAlias
+from typing import Any, Protocol
 
 from graphql_query import (
     Argument,
@@ -27,7 +27,7 @@ __all__ = [
 ]
 
 
-FieldItem: TypeAlias = str | Field | InlineFragment | Fragment
+type FieldItem = str | Field | InlineFragment | Fragment
 
 
 class _BatchWatch(Protocol):

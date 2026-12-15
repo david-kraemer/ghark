@@ -20,8 +20,6 @@ short-lived processes, so this module imports only the standard library and
 ``ghark.models``.
 """
 
-from __future__ import annotations
-
 import contextlib
 import dataclasses
 import enum
@@ -107,7 +105,7 @@ def wake_hook() -> None:
     """Run the waiter as an ``asyncRewake`` hook and exit with its status."""
     try:
         event = json.load(sys.stdin)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except json.JSONDecodeError, UnicodeDecodeError:
         event = None
     session = hook_session_id(event, os.environ)
     if session is None:
@@ -186,7 +184,7 @@ def hook_timeout(argv: Sequence[str]) -> float:
     """The hook ``timeout`` named by the first argument, else the default."""
     try:
         timeout = float(argv[1])
-    except (IndexError, ValueError):
+    except IndexError, ValueError:
         return DEFAULT_TIMEOUT
     return timeout if math.isfinite(timeout) and timeout > 0 else DEFAULT_TIMEOUT
 
@@ -349,7 +347,7 @@ def write_text_atomic(path: pathlib.Path, content: str) -> None:
         ) as staging:
             staging_path = pathlib.Path(staging.name)
             staging.write(content)
-        os.replace(staging_path, path)
+        staging_path.replace(path)
     finally:
         if staging_path is not None:
             with contextlib.suppress(OSError):
@@ -470,7 +468,7 @@ def _read_flag(
         payload = json.loads(
             pending_flag(session, state_dir=state_dir).read_text(encoding="utf-8")
         )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except OSError, UnicodeDecodeError, json.JSONDecodeError:
         return None
     if not isinstance(payload, dict):
         return None
@@ -554,7 +552,7 @@ def _live_lease(
             return None
         try:
             text = lease.read()
-        except (OSError, UnicodeDecodeError):
+        except OSError, UnicodeDecodeError:
             return LiveLease(session=session, pid=None, ancestors=())
     pid, ancestors = _parse_lease(text)
     return LiveLease(session=session, pid=pid, ancestors=ancestors)
@@ -571,7 +569,7 @@ def _parent_pid(pid: int) -> int:
             text=True,
             timeout=5,
         )
-    except (OSError, subprocess.SubprocessError):
+    except OSError, subprocess.SubprocessError:
         return 0
     return _parse_ascii_pid(result.stdout.strip(), min_pid=1) or 0
 

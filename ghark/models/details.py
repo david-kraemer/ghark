@@ -1,10 +1,8 @@
 """Polymorphic typed activity detail payloads."""
 
-from __future__ import annotations
-
 import dataclasses
 import datetime
-from typing import Any, ClassVar, Self, TypeAlias
+from typing import Any, ClassVar, Self, override
 
 from .primitives import (
     ActivityKind,
@@ -64,6 +62,9 @@ class _Detail:
     def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
         return frozenset()
 
+    def summary_text(self) -> str:
+        raise NotImplementedError
+
     def wire_fields(self) -> dict[str, Any]:
         return {}
 
@@ -75,6 +76,7 @@ class CommitDetail(_Detail):
     actor: str = ""
     details_available: bool = True
 
+    @override
     def summary_text(self) -> str:
         if self.headline.strip():
             return self.headline
@@ -90,6 +92,7 @@ class _BodyDetail(_Detail):
     body: str
     signed: bool
 
+    @override
     def bounded(self) -> Self:
         return dataclasses.replace(
             self,
@@ -107,15 +110,19 @@ class CommentDetail(_BodyDetail):
     comment_id: int | None = None
     url: str = ""
 
+    @override
     def is_actionable(self, reviewers: frozenset[str]) -> bool:
         return _is_reviewer_request(self.actor, self.body, self.signed, reviewers)
 
+    @override
     def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
         return frozenset({WakeTrigger.REVIEW}) if actionable else frozenset()
 
+    @override
     def summary_text(self) -> str:
         return self.body
 
+    @override
     def wire_fields(self) -> dict[str, Any]:
         return {
             "body": self.body if self.body.strip() else None,
@@ -138,6 +145,7 @@ class ReviewDetail(_BodyDetail):
         if not isinstance(self.state, ReviewState):
             raise TypeError("ReviewDetail.state must be a ReviewState.")
 
+    @override
     def is_actionable(self, reviewers: frozenset[str]) -> bool:
         ignored = self.state is ReviewState.DISMISSED or (
             self.state is ReviewState.APPROVED and not self.body.strip()
@@ -146,6 +154,7 @@ class ReviewDetail(_BodyDetail):
             self.actor, self.body, self.signed, reviewers
         )
 
+    @override
     def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
         triggers: set[WakeTrigger] = set()
         if actionable:
@@ -156,9 +165,11 @@ class ReviewDetail(_BodyDetail):
             triggers.add(WakeTrigger.APPROVED)
         return frozenset(triggers)
 
+    @override
     def summary_text(self) -> str:
         return f"{self.state}: {self.body}" if self.body.strip() else str(self.state)
 
+    @override
     def wire_fields(self) -> dict[str, Any]:
         return {
             "body": self.body if self.body.strip() else None,
@@ -198,6 +209,7 @@ class ThreadCommentDetail(_BodyDetail):
             ActivityKind.COMMENT_EDITED if self.edited else ActivityKind.THREAD_COMMENT
         )
 
+    @override
     def bounded(self) -> Self:
         return dataclasses.replace(
             self,
@@ -206,18 +218,22 @@ class ThreadCommentDetail(_BodyDetail):
             diff_hunk=bound_diff_hunk(self.diff_hunk) if self.diff_hunk else "",
         )
 
+    @override
     def is_actionable(self, reviewers: frozenset[str]) -> bool:
         return _is_reviewer_request(self.actor, self.body, self.signed, reviewers)
 
+    @override
     def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
         if not actionable:
             return frozenset()
         trigger = WakeTrigger.COMMENT_EDITED if self.edited else WakeTrigger.REVIEW
         return frozenset({trigger})
 
+    @override
     def summary_text(self) -> str:
         return self.body
 
+    @override
     def wire_fields(self) -> dict[str, Any]:
         return {
             "body": self.body if self.body.strip() else None,
@@ -244,6 +260,7 @@ class ChecksDetail(_Detail):
         ):
             raise TypeError("ChecksDetail states must use CheckState.")
 
+    @override
     def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
         if self.current in {CheckState.FAILURE, CheckState.ERROR}:
             return frozenset({WakeTrigger.CI_FAILURE})
@@ -251,9 +268,11 @@ class ChecksDetail(_Detail):
             return frozenset({WakeTrigger.CI_SUCCESS})
         return frozenset()
 
+    @override
     def summary_text(self) -> str:
         return f"Checks: {self.previous} → {self.current}"
 
+    @override
     def wire_fields(self) -> dict[str, Any]:
         return {
             "failed_checks": [check.as_dict() for check in self.failed_checks] or None
@@ -274,6 +293,7 @@ class MergeabilityDetail(_Detail):
                 "MergeabilityDetail fields must use Mergeability and MergeState."
             )
 
+    @override
     def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
         if (
             self.mergeable is Mergeability.CONFLICTING
@@ -284,6 +304,7 @@ class MergeabilityDetail(_Detail):
             return frozenset({WakeTrigger.BEHIND})
         return frozenset()
 
+    @override
     def summary_text(self) -> str:
         return f"Merge state: {self.mergeable}, {self.merge_state}"
 
@@ -299,9 +320,11 @@ class LifecycleDetail(_Detail):
                 "LifecycleDetail.kind must be CLOSED, MERGED, or REOPENED."
             )
 
+    @override
     def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
         return frozenset({_LIFECYCLE_TRIGGERS[self.kind]})
 
+    @override
     def summary_text(self) -> str:
         return f"Pull request {_LIFECYCLE_VERBS[self.kind]}"
 
@@ -312,14 +335,17 @@ class ReviewRequestedDetail(_Detail):
     actor: str = ""
     requested_reviewer: str = ""
 
+    @override
     def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
         return frozenset({WakeTrigger.REVIEW_REQUESTED})
 
+    @override
     def summary_text(self) -> str:
         if self.requested_reviewer:
             return f"Review requested from {self.requested_reviewer}"
         return "Review requested"
 
+    @override
     def wire_fields(self) -> dict[str, Any]:
         return {"requested_reviewer": self.requested_reviewer or None}
 
@@ -329,9 +355,11 @@ class ReadyForReviewDetail(_Detail):
     kind: ClassVar[ActivityKind] = ActivityKind.READY_FOR_REVIEW
     actor: str = ""
 
+    @override
     def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
         return frozenset({WakeTrigger.READY_FOR_REVIEW})
 
+    @override
     def summary_text(self) -> str:
         return "Pull request marked ready for review"
 
@@ -342,19 +370,22 @@ class LabeledDetail(_Detail):
     label: str = ""
     actor: str = ""
 
+    @override
     def matching_triggers(self, *, actionable: bool) -> frozenset[WakeTrigger]:
         return frozenset({WakeTrigger.LABELED})
 
+    @override
     def summary_text(self) -> str:
         return (
             f"Labeled: {self.label}" if self.label.strip() else "Pull request labeled"
         )
 
+    @override
     def wire_fields(self) -> dict[str, Any]:
         return {"label": self.label or None}
 
 
-TimelineDetail: TypeAlias = (
+type TimelineDetail = (
     CommitDetail
     | CommentDetail
     | ReviewDetail
@@ -363,7 +394,7 @@ TimelineDetail: TypeAlias = (
     | ReadyForReviewDetail
     | LabeledDetail
 )
-ActivityDetail: TypeAlias = (
+type ActivityDetail = (
     CommitDetail
     | CommentDetail
     | ReviewDetail

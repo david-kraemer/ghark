@@ -1,11 +1,11 @@
 """Async GitHub GraphQL and REST client."""
 
-from __future__ import annotations
-
+import contextlib
 import dataclasses
 import datetime
 import email.utils
 import importlib.metadata
+import itertools
 import logging
 import math
 from collections.abc import Awaitable, Callable, Sequence
@@ -164,12 +164,12 @@ class GitHubClient:
             await _run_chunk(watches, results, lambda _, w: self.observation(w))
             return results
 
-        for start in range(0, len(watches), _BATCH_QUERY_SIZE):
-            chunk = watches[start : start + _BATCH_QUERY_SIZE]
+        batches = itertools.batched(watches, _BATCH_QUERY_SIZE, strict=False)
+        for chunk in batches:
             abort_error = await self._observe_chunk(chunk, results)
             if abort_error is not None:
                 results.update(
-                    (w.pr, abort_error) for w in watches[start + _BATCH_QUERY_SIZE :]
+                    (w.pr, abort_error) for w in itertools.chain.from_iterable(batches)
                 )
                 break
         return results
@@ -579,10 +579,8 @@ def _to_utc(parsed: datetime.datetime) -> datetime.datetime:
 def _response_time(response: httpx.Response) -> datetime.datetime:
     """Server time from an HTTP ``Date`` header in UTC, else the local clock."""
     if date := response.headers.get("Date"):
-        try:
+        with contextlib.suppress(TypeError, ValueError):
             return _to_utc(email.utils.parsedate_to_datetime(date))
-        except (TypeError, ValueError):
-            pass
     return datetime.datetime.now(datetime.UTC)
 
 
@@ -652,7 +650,7 @@ def _parse_retry_after_header(raw_retry: str, current: float) -> float | None:
         return seconds
     try:
         parsed = _to_utc(email.utils.parsedate_to_datetime(raw_retry))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     return max(0.0, parsed.timestamp() - current)
 

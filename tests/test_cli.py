@@ -1,7 +1,6 @@
 """Offline tests for the ghark Typer CLI (serve, setup, doctor)."""
 
-from __future__ import annotations
-
+import contextlib
 import json
 import os
 import pathlib
@@ -56,9 +55,7 @@ class CliDispatchTests(unittest.TestCase):
 
 class SetupCommandTests(unittest.TestCase):
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = pathlib.Path(directory.name)
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.runner = CliRunner()
 
     def test_install_hooks_fresh_and_idempotent(self) -> None:
@@ -271,9 +268,7 @@ class SetupCommandTests(unittest.TestCase):
         self.assertFalse(settings_path.exists())
 
     def test_setup_project_flag_targets_cwd_claude_settings(self) -> None:
-        old_cwd = pathlib.Path.cwd()
-        os.chdir(self.root)
-        self.addCleanup(os.chdir, old_cwd)
+        self.enterContext(contextlib.chdir(self.root))
 
         result = self.runner.invoke(ghark.cli.app, ["setup", "--project"])
         self.assertEqual(result.exit_code, 0, result.output)
@@ -366,9 +361,7 @@ class SetupCommandTests(unittest.TestCase):
 
 class DoctorCommandTests(unittest.TestCase):
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = pathlib.Path(directory.name)
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.settings_path = self.root / "settings.json"
         self.state_dir = self.root / "state"
         self.runner = CliRunner()
@@ -659,9 +652,7 @@ class DoctorCommandTests(unittest.TestCase):
         self.assertEqual(token_check.status, "fail")
 
         # Enterprise host resolves GH_ENTERPRISE_TOKEN and --project inspects cwd.
-        old_cwd = pathlib.Path.cwd()
-        os.chdir(self.root)
-        self.addCleanup(os.chdir, old_cwd)
+        self.enterContext(contextlib.chdir(self.root))
         project_settings = self.root / ".claude" / "settings.json"
         ghark.cli.install_hooks(project_settings, bin_dir=self._make_hook_bin_dir())
         env = {
@@ -926,9 +917,7 @@ class DoctorCommandTests(unittest.TestCase):
         user_settings = fake_home / ".claude" / "settings.json"
         project_settings = fake_project / ".claude" / "settings.json"
 
-        old_cwd = pathlib.Path.cwd()
-        os.chdir(fake_project)
-        self.addCleanup(os.chdir, old_cwd)
+        self.enterContext(contextlib.chdir(fake_project))
 
         # Split the 4 valid hooks across user (2) and project (2): must NOT pass OK.
         full = ghark.cli.install_hooks(self.root / "template.json", bin_dir=bin_dir)
@@ -1212,9 +1201,7 @@ class DoctorCommandTests(unittest.TestCase):
 
 class ActiveLeasesTests(unittest.TestCase):
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.state_dir = pathlib.Path(directory.name)
+        self.state_dir = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def test_active_leases_filters_invalid_and_unlocked_and_handles_missing_dir(
         self,

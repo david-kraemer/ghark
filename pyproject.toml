@@ -7,7 +7,7 @@ name = "ghark"
 version = "0.1.0"
 description = "Session-scoped GitHub pull request activity notifications over MCP"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 dependencies = [
   "graphql-query>=1.4,<2",
   "httpx>=0.27,<1",
@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["ruff>=0.12"]
+dev = ["ruff>=0.15"]
 
 [project.scripts]
 ghark = "ghark.cli:main"
@@ -31,10 +31,27 @@ packages = ["ghark"]
 
 [tool.ruff]
 line-length = 88
-target-version = "py311"
+target-version = "py314"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "C4", "C90", "PIE", "RET", "SIM", "PERF", "RUF"]
+select = [
+  "E",
+  "F",
+  "I",
+  "UP",
+  "B",
+  "C4",
+  "C90",
+  "PIE",
+  "RET",
+  "SIM",
+  "PERF",
+  "RUF",
+  "FURB",
+  "PTH",
+  "ASYNC",
+  "PYI",
+]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10

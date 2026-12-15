@@ -1,7 +1,5 @@
 """Claude Code channel messages and transport."""
 
-from __future__ import annotations
-
 import dataclasses
 import logging
 from typing import Any, Self

@@ -5,7 +5,7 @@ import datetime
 import enum
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from typing import Annotated, Any, Literal, TypeAlias, TypeVar, get_args
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
     AliasPath,
@@ -61,8 +61,6 @@ __all__ = [
 
 logger = logging.getLogger("ghark")
 
-EnumT = TypeVar("EnumT", bound=enum.StrEnum)
-
 
 # --- Public wire-boundary parsers (mirroring gh/gql.py) -----------------------
 
@@ -79,7 +77,7 @@ def gql_parse_viewer_login(data: Mapping[str, Any]) -> str:
 
 def gql_parse_viewer_pull_requests(
     data: Mapping[str, Any],
-) -> "_ViewerPullRequestsPage":
+) -> _ViewerPullRequestsPage:
     """Extract one page of authored PRs from ``gql_viewer_pull_requests()``."""
     connection = _ViewerPullRequests.model_validate(data).pull_requests
     authored = _parse_items(
@@ -96,7 +94,7 @@ def gql_parse_viewer_pull_requests(
 
 def gql_parse_pull_request(
     data: Mapping[str, Any], *, alias: str = "repository"
-) -> "PullRequestPayload | None":
+) -> PullRequestPayload | None:
     """Extract and validate ``data[alias].pullRequest``, or ``None`` if absent."""
     raw_pr = _pull_request_node(data, alias)
     return PullRequestPayload.model_validate(raw_pr) if raw_pr is not None else None
@@ -126,7 +124,7 @@ def gql_parse_timeline(
     return tuple(d for item in parsed if (d := item.to_detail()) is not None)
 
 
-def gql_parse_errors(raw_errors: Any) -> tuple["GraphqlError", ...]:
+def gql_parse_errors(raw_errors: Any) -> tuple[GraphqlError, ...]:
     """Normalize the ``errors`` field of a GraphQL response."""
     if not raw_errors:
         return ()
@@ -152,11 +150,11 @@ def rest_parse_review_comments(
 # --- Wire models --------------------------------------------------------------
 
 
-def _tolerant_enum(
-    enum_type: type[EnumT],
-    default: EnumT,
+def _tolerant_enum[E: enum.StrEnum](
+    enum_type: type[E],
+    default: E,
     *,
-    blank: EnumT | None = None,
+    blank: E | None = None,
 ) -> BeforeValidator:
     """Map unknown or invalid enum values to ``default`` (or ``blank``)."""
     return BeforeValidator(lambda v: coerce_enum(enum_type, v, default, blank=blank))
@@ -572,14 +570,14 @@ def _parse_items(
 
 
 def _literal_typenames(union_type: Any) -> frozenset[str]:
-    base = get_args(union_type)[0]
+    base = get_args(getattr(union_type, "__value__", union_type))[0]
     names: set[str] = set()
     for model in get_args(base):
         names.update(get_args(model.model_fields["typename"].annotation))
     return frozenset(names)
 
 
-_TimelineNode: TypeAlias = Annotated[
+type _TimelineNode = Annotated[
     _PullRequestCommitNode
     | _PullRequestReviewNode
     | _IssueCommentNode
@@ -589,7 +587,7 @@ _TimelineNode: TypeAlias = Annotated[
     | _LabeledEventNode,
     Field(discriminator="typename"),
 ]
-_CheckContextNode: TypeAlias = Annotated[
+type _CheckContextNode = Annotated[
     _CheckRunNode | _StatusContextNode,
     Field(discriminator="typename"),
 ]

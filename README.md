@@ -20,7 +20,7 @@ session ends.
 
 ## Requirements
 
-- Python 3.11 or later
+- Python 3.14 or later
 - A GitHub personal access token in `GH_TOKEN` or `GITHUB_TOKEN` (or
   `GH_ENTERPRISE_TOKEN` for GitHub Enterprise Server), or an active `gh` login
   (`gh auth token` is used as a fallback)

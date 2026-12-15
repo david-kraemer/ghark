@@ -1,7 +1,5 @@
 """Poll subscriptions and pass new activity to the session state and channel."""
 
-from __future__ import annotations
-
 import dataclasses
 import datetime
 import logging
@@ -10,7 +8,7 @@ import pathlib
 import random
 import time
 from collections.abc import Sequence
-from typing import Any, Protocol
+from typing import Any, Protocol, Self
 
 import anyio
 
@@ -419,7 +417,7 @@ class _PollOutcome:
         )
 
     @classmethod
-    def from_error(cls, exc: Exception) -> _PollOutcome:
+    def from_error(cls, exc: Exception) -> Self:
         if not isinstance(exc, GitHubError):
             return cls()
         retry = exc.retry_after
@@ -429,9 +427,9 @@ class _PollOutcome:
             had_rate_limit=exc.rate_limited,
         )
 
-    def merge(self, other: _PollOutcome) -> _PollOutcome:
+    def merge(self, other: Self) -> Self:
         active = tuple(dict.fromkeys((*self.active_prs, *other.active_prs)))
-        return _PollOutcome(
+        return type(self)(
             events=self.events + other.events,
             active_prs=active,
             succeeded=self.succeeded + other.succeeded,
@@ -440,7 +438,7 @@ class _PollOutcome:
             had_rate_limit=self.had_rate_limit or other.had_rate_limit,
         )
 
-    def with_followup(self, followup: _PollOutcome) -> _PollOutcome:
+    def with_followup(self, followup: Self) -> Self:
         merged = self.merge(followup)
         pass2_outage = followup.succeeded == 0 and followup.transient_failures > 0
         return dataclasses.replace(
