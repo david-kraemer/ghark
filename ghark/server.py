@@ -19,7 +19,7 @@ from typing import Any
 import anyio
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import CallToolResult, TextContent, Tool
+from mcp.types import CallToolResult, PingRequest, ServerResult, TextContent, Tool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .channel import ClaudeChannel
@@ -29,6 +29,7 @@ from .gh import GitHubClient, GitHubError
 from .models import (
     DEFAULT_GITHUB_HOST,
     PullRequestRef,
+    WakeTrigger,
     WatchPolicy,
     WatchState,
     is_valid_session_id,
@@ -124,12 +125,14 @@ def create_server(
         state, github, session, state_dir, host=settings.host, poller=poller
     )
     restored = service.restore()
+    should_discover = settings.discover and not restored
+    if should_discover:
+        service.discovered = anyio.Event()
 
     async def startup_discover() -> None:
         try:
-            if settings.discover and not restored:
-                candidates = _working_dir_candidates(settings.working_dir)
-                await service.discover(settings.project_dir, working_dir=candidates)
+            candidates = _working_dir_candidates(settings.working_dir)
+            await service.discover(settings.project_dir, working_dir=candidates)
         finally:
             service.discovered.set()
 
@@ -137,7 +140,8 @@ def create_server(
     async def lifespan(_: Server) -> AsyncIterator[None]:
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(poller.run)
-            tasks.start_soon(startup_discover)
+            if should_discover:
+                tasks.start_soon(startup_discover)
             try:
                 yield
             finally:
@@ -153,6 +157,15 @@ def create_server(
     def attach_channel() -> None:
         with contextlib.suppress(LookupError):
             channel.attach(server.request_context.session)
+
+    default_ping = server.request_handlers.get(PingRequest)
+    if default_ping is not None:
+
+        async def handle_ping(request: PingRequest) -> ServerResult:
+            attach_channel()
+            return await default_ping(request)
+
+        server.request_handlers[PingRequest] = handle_ping
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
@@ -179,8 +192,11 @@ class SessionService:
     state_dir: pathlib.Path | None = None
     host: str = DEFAULT_GITHUB_HOST
     poller: PullRequestPoller | None = None
-    discovered: anyio.Event = dataclasses.field(default_factory=anyio.Event)
+    discovered: anyio.Event = dataclasses.field(default_factory=lambda: _ready_event())
     _dirty: bool = False
+    _explicit_subscribes: dict[PullRequestRef, int] = dataclasses.field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         self.host = validate_github_host(self.host)
@@ -191,7 +207,10 @@ class SessionService:
         saved = load_session(self.state_dir, self.claude_session, host=self.host)
         if saved is None:
             return False
+        was_empty = not self.state.subscriptions()
         count = self.state.restore(saved.watches, saved.reviewers)
+        if count and was_empty and self.poller is not None:
+            self.poller.wake_now()
         logger.info(
             "Restored %d watch(es) for session %s from %s",
             count,
@@ -228,6 +247,18 @@ class SessionService:
         wake_on: Sequence[str] | str | None = None,
         reviewers: Sequence[str] | None = None,
     ) -> dict[str, Any]:
+        return await self._subscribe(
+            pr_input, wake_on=wake_on, reviewers=reviewers, from_discovery=False
+        )
+
+    async def _subscribe(
+        self,
+        pr_input: str | PullRequestRef,
+        *,
+        wake_on: Sequence[str] | str | None = None,
+        reviewers: Sequence[str] | None = None,
+        from_discovery: bool = False,
+    ) -> dict[str, Any]:
         pr = _parse_pr(pr_input, host=self.host)
         parsed_wake = (
             parse_wake_triggers(wake_on, base=self.state.wake_on, allow_empty=False)
@@ -235,19 +266,18 @@ class SessionService:
             else None
         )
         raw_reviewers = frozenset(reviewers) if reviewers is not None else None
-        if self.state.watch(pr) is not None:
+        if self._skip_subscribe(pr, from_discovery=from_discovery):
             return {"status": "already_subscribed", "pr": str(pr)}
-        if not self.state.reviewers:
-            viewer = await self.github.viewer_login()
-            self.state.set_default_reviewers(frozenset({viewer.lower()}))
-        watch = await self.github.baseline(pr)
-        if parsed_wake is not None or raw_reviewers is not None:
-            watch = dataclasses.replace(
-                watch, policy=WatchPolicy(wake_on=parsed_wake, reviewers=raw_reviewers)
-            )
-        if not self.state.subscribe(watch):
-            return {"status": "already_subscribed", "pr": str(pr)}
+        with self._track_explicit_subscribe(pr, enabled=not from_discovery):
+            watch = await self._fetch_baseline(pr, parsed_wake, raw_reviewers)
+            if from_discovery and pr in self._explicit_subscribes:
+                return {"status": "already_subscribed", "pr": str(pr)}
+            was_empty = not self.state.subscriptions()
+            if not self.state.subscribe(watch):
+                return {"status": "already_subscribed", "pr": str(pr)}
         self._save_change()
+        if was_empty and self.poller is not None:
+            self.poller.wake_now()
         effective_reviewers = watch.policy.effective_reviewers(self.state.reviewers)
         effective_wake = watch.policy.effective_wake_on(self.state.wake_on)
         return {
@@ -368,11 +398,49 @@ class SessionService:
             "reviewers": sorted(reviewers),
         }
 
+    def _skip_subscribe(self, pr: PullRequestRef, *, from_discovery: bool) -> bool:
+        return self.state.watch(pr) is not None or (
+            from_discovery and pr in self._explicit_subscribes
+        )
+
+    async def _fetch_baseline(
+        self,
+        pr: PullRequestRef,
+        wake_on: frozenset[WakeTrigger] | None,
+        reviewers: frozenset[str] | None,
+    ) -> WatchState:
+        if not self.state.reviewers:
+            viewer = await self.github.viewer_login()
+            self.state.set_default_reviewers(frozenset({viewer.lower()}))
+        watch = await self.github.baseline(pr)
+        if wake_on is not None or reviewers is not None:
+            return dataclasses.replace(
+                watch, policy=WatchPolicy(wake_on=wake_on, reviewers=reviewers)
+            )
+        return watch
+
+    @contextlib.contextmanager
+    def _track_explicit_subscribe(
+        self, pr: PullRequestRef, *, enabled: bool
+    ) -> Iterator[None]:
+        if not enabled:
+            yield
+            return
+        self._explicit_subscribes[pr] = self._explicit_subscribes.get(pr, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = self._explicit_subscribes[pr] - 1
+            if remaining <= 0:
+                del self._explicit_subscribes[pr]
+            else:
+                self._explicit_subscribes[pr] = remaining
+
     async def _discover_one(
         self, pr: PullRequestRef, subscribed: list[PullRequestRef]
     ) -> bool:
         try:
-            result = await self.subscribe(pr)
+            result = await self._subscribe(pr, from_discovery=True)
         except GitHubError as exc:
             if exc.rate_limited:
                 logger.warning(
@@ -487,6 +555,12 @@ _TOOLS = [
         _EmptyArgs,
     ),
 ]
+
+
+def _ready_event() -> anyio.Event:
+    event = anyio.Event()
+    event.set()
+    return event
 
 
 def _validated_session(claude_session: str | None) -> str | None:

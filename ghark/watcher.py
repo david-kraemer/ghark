@@ -84,32 +84,57 @@ class PullRequestPoller:
     _undelivered: list[ActivityEvent] = dataclasses.field(
         default_factory=list, init=False, repr=False
     )
-    _poll_generation: int = dataclasses.field(default=0, init=False, repr=False)
-    _backoff_until: float = dataclasses.field(default=0.0, init=False, repr=False)
+    _next_poll_at: float | None = dataclasses.field(
+        default=None, init=False, repr=False
+    )
+    _wake_event: anyio.Event = dataclasses.field(
+        default_factory=anyio.Event, init=False, repr=False
+    )
+    _coalesce_interrupt: anyio.Event | None = dataclasses.field(
+        default=None, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         self.backoff = BackoffPolicy(self.interval, self.max_backoff)
 
+    def wake_now(self) -> None:
+        """Schedule the next background poll immediately."""
+        self._schedule_next(0.0)
+
     async def run(self) -> None:
-        delay = 0.0 if self.state.subscriptions() else self.interval
+        if self._next_poll_at is None:
+            initial_delay = 0.0 if self.state.subscriptions() else self.interval
+            self._next_poll_at = _now() + initial_delay
         while True:
-            await self._wait_for_next_poll(delay)
-            delay = await self.poll()
+            self._wake_event = anyio.Event()
+            remaining = self._next_poll_at - _now()
+            if remaining > 0 and await self._wait_until_wake(remaining):
+                continue
+            await self.poll()
 
     async def poll(self) -> float:
         """Poll every watch once, coalesce bursts over ``batch_window``, then deliver.
 
         Nothing here may raise: an exception ends the server process.
         """
+        coalesce_event: anyio.Event | None = None
         async with self._poll_lock:
             outcome = await self._poll_once()
-            generation = self._record_pass(outcome)
-            coalesce = self._should_coalesce(outcome)
-            if not coalesce:
+            self._record_pass(outcome)
+            if self._should_coalesce(outcome):
+                coalesce_event = anyio.Event()
+                self._coalesce_interrupt = coalesce_event
+            else:
                 delay = self._finish_outcome(outcome)
-        if coalesce:
-            await anyio.sleep(self.batch_window)
-            delay = await self._finish_coalesced_poll(outcome, generation)
+        if coalesce_event is not None:
+            try:
+                with anyio.move_on_after(self.batch_window):
+                    await coalesce_event.wait()
+            except BaseException:
+                if self._coalesce_interrupt is coalesce_event:
+                    self._coalesce_interrupt = None
+                raise
+            delay = await self._finish_coalesced_poll(outcome, coalesce_event)
         await self._flush_channel()
         return delay
 
@@ -120,6 +145,8 @@ class PullRequestPoller:
             outcome = await self._poll_once(targets)
             self._record_pass(outcome)
             delay = self._finish_outcome(outcome)
+            if self._coalesce_interrupt is not None:
+                self._coalesce_interrupt.set()
             pending = self.state.pending_count()
         await self._flush_channel()
         return PollSummary(
@@ -139,43 +166,53 @@ class PullRequestPoller:
                 if self.last_polled_at is not None
                 else None
             ),
+            "backoff_remaining_seconds": self._backoff_remaining_seconds(),
             "backoff": self.backoff.status_dict(),
         }
 
-    async def _wait_for_next_poll(self, delay: float) -> None:
-        generation = self._poll_generation
-        await anyio.sleep(delay)
-        while self._poll_generation != generation:
-            generation = self._poll_generation
-            remaining = self._backoff_until - time.monotonic()
-            if remaining <= 0:
-                break
-            await anyio.sleep(remaining)
+    def _schedule_next(self, delay: float) -> None:
+        self._next_poll_at = _now() + max(0.0, delay)
+        self._wake_event.set()
+
+    def _backoff_remaining_seconds(self) -> float:
+        if self.backoff.consecutive_failures == 0 or self._next_poll_at is None:
+            return 0.0
+        return max(0.0, self._next_poll_at - _now())
+
+    async def _wait_until_wake(self, remaining: float) -> bool:
+        """Sleep up to ``remaining`` seconds; return ``True`` if woken early."""
+        event = self._wake_event
+        with anyio.move_on_after(remaining):
+            await event.wait()
+        return event.is_set()
 
     async def _finish_coalesced_poll(
-        self, first: _PollOutcome, generation: int
+        self, first: _PollOutcome, coalesce_event: anyio.Event
     ) -> float:
         async with self._poll_lock:
-            if self._poll_generation != generation:
-                self._flag_pending_activity()
-                return max(0.0, self._backoff_until - time.monotonic())
+            if self._coalesce_interrupt is coalesce_event:
+                self._coalesce_interrupt = None
+            if coalesce_event.is_set():
+                return (
+                    self.backoff.last_delay
+                    if self.backoff.last_delay is not None
+                    else self.interval
+                )
             more = await self._poll_followup_pass(first)
             if more is not None:
                 self._record_pass(more)
                 first = first.with_followup(more)
             return self._finish_outcome(first)
 
-    def _record_pass(self, outcome: _PollOutcome) -> int:
-        self._poll_generation += 1
+    def _record_pass(self, outcome: _PollOutcome) -> None:
         self.last_polled_at = _utc_now()
         self._undelivered.extend(outcome.events)
-        return self._poll_generation
 
     def _finish_outcome(self, outcome: _PollOutcome) -> float:
         self._flag_pending_activity()
         scope = f" for session {self.claude_session}" if self.claude_session else ""
         delay = self.backoff.next_delay(outcome, scope=scope)
-        self._backoff_until = time.monotonic() + delay
+        self._schedule_next(delay)
         return delay
 
     async def _flush_channel(self) -> None:
@@ -241,13 +278,16 @@ class PullRequestPoller:
     ) -> _PollOutcome:
         outcome = _PollOutcome()
         logged_errors: set[int] = set()
-        for watch in targets:
+        active_targets = tuple(
+            watch for watch in targets if self.state.watch(watch.pr) is watch
+        )
+        for watch in active_targets:
             if watch.pr not in results:
                 logger.warning("Batch poll omitted result for %s", watch.pr)
                 continue
             result = results[watch.pr]
             if isinstance(result, Exception):
-                _log_error_once(result, targets, results, logged_errors)
+                _log_error_once(result, active_targets, results, logged_errors)
                 outcome = outcome.merge(_PollOutcome.from_error(result))
                 continue
             outcome = outcome.merge(self._record_one(watch, result))
@@ -316,7 +356,6 @@ class BackoffPolicy:
 
     def status_dict(self) -> dict[str, Any]:
         return {
-            "interval_seconds": self.interval,
             "max_backoff_seconds": self.max_backoff,
             "consecutive_failures": self.consecutive_failures,
             "last_delay_seconds": self.last_delay,
@@ -425,6 +464,10 @@ def _log_error_once(
         str(watch.pr) for watch in targets if results.get(watch.pr) is error
     )
     logger.error("Poll failed for %s: %s", affected, error, exc_info=error)
+
+
+def _now() -> float:
+    return time.monotonic()
 
 
 def _utc_now() -> datetime.datetime:

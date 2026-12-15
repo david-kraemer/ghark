@@ -12,7 +12,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 import unittest.mock
 from collections.abc import Callable, Sequence
@@ -31,6 +30,7 @@ from mcp.types import (
     JSONRPCNotification,
     JSONRPCRequest,
     ListToolsRequest,
+    PingRequest,
     ServerCapabilities,
 )
 from pydantic import ValidationError
@@ -4814,10 +4814,14 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
 
+        poll_count = 0
+
         class StepGitHub(_SingleObservationGitHub):
             async def observation(
                 self, watch: ghark.models.WatchState
             ) -> ghark.models.PollResult:
+                nonlocal poll_count
+                poll_count += 1
                 outcome = next(outcomes)
                 if isinstance(outcome, Exception):
                     raise outcome
@@ -4832,24 +4836,36 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
             batch_window=0,
         )
         recorded_sleeps: list[float] = []
+        now = 1_000.0
 
         class _StopLoop(Exception):
             pass
 
-        async def fake_sleep(seconds: float) -> None:
+        @contextlib.contextmanager
+        def fake_move_on_after(seconds: float) -> Any:
+            nonlocal now
             recorded_sleeps.append(seconds)
-            if len(recorded_sleeps) >= 3:
+            if len(recorded_sleeps) >= 2:
                 raise _StopLoop
+            now += seconds
+            scope = anyio.CancelScope()
+            scope.cancel()
+            with scope:
+                yield scope
 
         with (
-            unittest.mock.patch("ghark.watcher.anyio.sleep", side_effect=fake_sleep),
+            unittest.mock.patch("ghark.watcher._now", side_effect=lambda: now),
+            unittest.mock.patch(
+                "ghark.watcher.anyio.move_on_after", side_effect=fake_move_on_after
+            ),
             unittest.mock.patch("ghark.watcher.random.uniform", return_value=2.0),
             self.assertLogs("ghark", "WARNING"),
             self.assertRaises(_StopLoop),
         ):
             await poller.run()
 
-        self.assertEqual(recorded_sleeps, [0.0, 92.0, 30])
+        self.assertEqual(poll_count, 2)
+        self.assertEqual(recorded_sleeps, [92.0, 30.0])
 
     async def test_run_initial_delay_depends_on_existing_subscriptions(
         self,
@@ -4857,15 +4873,25 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         class _StopLoop(Exception):
             pass
 
-        for subscribed, expected_first_delay in ((False, 30), (True, 0.0)):
+        for subscribed, expected_polls_before_wait in ((False, 0), (True, 1)):
             with self.subTest(subscribed=subscribed):
                 state = (
                     self.subscribed_state()
                     if subscribed
                     else ghark.session.SessionState()
                 )
+                polls_before_wait = 0
+
+                class CountingGitHub(_QuietGitHub):
+                    async def observation(
+                        self, watch: ghark.models.WatchState
+                    ) -> ghark.models.PollResult:
+                        nonlocal polls_before_wait
+                        polls_before_wait += 1
+                        return await super().observation(watch)
+
                 poller = ghark.watcher.PullRequestPoller(
-                    github=_QuietGitHub(),  # type: ignore[arg-type]
+                    github=CountingGitHub(),  # type: ignore[arg-type]
                     state=state,
                     channel=ghark.channel.ClaudeChannel(),
                     claude_session=None,
@@ -4874,21 +4900,25 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 delays: list[float] = []
 
-                async def fake_sleep(
+                @contextlib.contextmanager
+                def fake_move_on_after(
                     seconds: float, sink: list[float] = delays
-                ) -> None:
+                ) -> Any:
                     sink.append(seconds)
                     raise _StopLoop
 
                 with (
+                    unittest.mock.patch("ghark.watcher._now", return_value=1_000.0),
                     unittest.mock.patch(
-                        "ghark.watcher.anyio.sleep", side_effect=fake_sleep
+                        "ghark.watcher.anyio.move_on_after",
+                        side_effect=fake_move_on_after,
                     ),
                     self.assertRaises(_StopLoop),
                 ):
                     await poller.run()
 
-                self.assertEqual(delays, [expected_first_delay])
+                self.assertEqual(polls_before_wait, expected_polls_before_wait)
+                self.assertEqual(delays, [30.0])
 
     async def test_poller_resolves_default_reviewer_and_backs_off_on_failure(
         self,
@@ -5693,6 +5723,86 @@ class ClaudeChannelTests(unittest.IsolatedAsyncioTestCase):
         # Invoking the handler outside a request context must not raise.
         result = await server.request_handlers[ListToolsRequest](ListToolsRequest())
         self.assertEqual(len(result.root.tools), 6)
+
+    async def test_ping_attaches_channel_before_any_tool_request(self) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        event = ghark.models.ActivityEvent(
+            pr,
+            _snapshot(),
+            ghark.models.CommentDetail(actor="reviewer", body="Pinged"),
+        )
+        channel = ghark.channel.ClaudeChannel()
+        github = await _mock_client(lambda _: httpx.Response(200, json={"data": {}}))
+        self.addAsyncCleanup(github.close)
+        server = ghark.server.create_server(
+            state=ghark.session.SessionState(),
+            github=github,
+            channel=channel,
+            settings=ghark.config.Settings(
+                github_token="test-token", poll_interval=3600, discover=False
+            ),
+            claude_session=None,
+        )
+        options = server.create_initialization_options(
+            experimental_capabilities={"claude/channel": {}}
+        )
+        client_to_server_send, server_read = anyio.create_memory_object_stream[
+            SessionMessage | Exception
+        ](4)
+        server_write, server_to_client_read = anyio.create_memory_object_stream[
+            SessionMessage
+        ](4)
+
+        async with (
+            client_to_server_send,
+            server_read,
+            server_write,
+            server_to_client_read,
+            anyio.create_task_group() as tasks,
+        ):
+            tasks.start_soon(server.run, server_read, server_write, options)
+            await client_to_server_send.send(
+                SessionMessage(
+                    JSONRPCMessage(
+                        JSONRPCRequest(
+                            jsonrpc="2.0",
+                            id=1,
+                            method="initialize",
+                            params={
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {},
+                                "clientInfo": {"name": "test", "version": "0"},
+                            },
+                        )
+                    )
+                )
+            )
+            await server_to_client_read.receive()
+            await client_to_server_send.send(
+                SessionMessage(
+                    JSONRPCMessage(
+                        JSONRPCNotification(
+                            jsonrpc="2.0", method="notifications/initialized"
+                        )
+                    )
+                )
+            )
+            await client_to_server_send.send(
+                SessionMessage(
+                    JSONRPCMessage(JSONRPCRequest(jsonrpc="2.0", id=2, method="ping"))
+                )
+            )
+            await server_to_client_read.receive()
+            with self.assertNoLogs("ghark"):
+                await channel.send((event,))
+            sent = (await server_to_client_read.receive()).message.root
+            await client_to_server_send.aclose()
+
+        self.assertEqual(sent.method, "notifications/claude/channel")
+        self.assertIn("comment: Pinged (by reviewer)", sent.params["content"])
+
+        # Invoking PingRequest outside a request context must not raise.
+        await server.request_handlers[PingRequest](PingRequest())
 
 
 class SessionStoreTests(unittest.TestCase):
@@ -6812,6 +6922,20 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
                     target, _snapshot(), "c0", cursor0
                 )
 
+            async def observations(
+                self, watches: Sequence[ghark.models.WatchState]
+            ) -> dict[ghark.models.PullRequestRef, ghark.models.PollResult | Exception]:
+                return {
+                    watch.pr: ghark.models.PollResult(
+                        watch.snapshot,
+                        watch.cursors.timeline,
+                        watch.cursors.review,
+                        (),
+                        (),
+                    )
+                    for watch in watches
+                }
+
         state = ghark.session.SessionState()
         server = ghark.server.create_server(
             state=state,
@@ -7368,6 +7492,8 @@ def _discovery_responder(
     """Answer the viewer, viewer-PR and baseline queries."""
 
     def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=[])
         query = json.loads(request.read())["query"]
         if "ViewerPullRequests" in query:
             name = "ViewerPullRequests"
@@ -7381,15 +7507,27 @@ def _discovery_responder(
             ]
             page = {"nodes": nodes, "pageInfo": {"hasNextPage": False}}
             data: dict[str, Any] = {"viewer": {"pullRequests": page}}
-        elif "viewer" in query:
-            name = "viewer"
-            data = {"viewer": {"login": "Me"}}
-        else:
+        elif "PullRequestBatch" in query:
+            name = "PullRequestBatch"
+            pr_record = _pr_payload(
+                timeline_items={
+                    "nodes": [],
+                    "pageInfo": {"hasNextPage": False, "endCursor": "cursor-1"},
+                }
+            )
+            data = {"pr0": {"pullRequest": pr_record}}
+        elif "PullRequest" in query:
             name = "PullRequest"
             pr_record = _pr_payload(
-                timeline_items={"pageInfo": {"endCursor": "cursor-1"}}
+                timeline_items={
+                    "nodes": [],
+                    "pageInfo": {"hasNextPage": False, "endCursor": "cursor-1"},
+                }
             )
             data = {"repository": {"pullRequest": pr_record}}
+        else:
+            name = "viewer"
+            data = {"viewer": {"login": "Me"}}
         if requests is not None:
             requests.append(name)
         return httpx.Response(200, json={"data": data})
@@ -9512,21 +9650,43 @@ class StatusAndPollNowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(poller.backoff.last_retry_after, 90.0)
         self.assertGreaterEqual(poller.backoff.last_delay or 0.0, 90.0)
         self.assertGreater(poll_delays[0], 80.0)
+        self.assertGreater(poller.status_dict()["backoff_remaining_seconds"], 80.0)
+        self.assertNotIn("interval_seconds", poller.status_dict()["backoff"])
 
-        # run() must also sleep out remaining backoff if poll_now() backs off mid-sleep.
+        # run() must also reschedule immediately if poll_now() backs off mid-sleep.
+        poller2 = ghark.watcher.PullRequestPoller(
+            github=Pass1ThenRateLimitGitHub(),
+            state=state,
+            channel=ghark.channel.ClaudeChannel(),
+            claude_session=None,
+            interval=30,
+            batch_window=0,
+        )
+        now = 2_000.0
         recorded_sleeps: list[float] = []
 
-        async def fake_sleep(seconds: float) -> None:
+        class _StopLoop(Exception):
+            pass
+
+        @contextlib.contextmanager
+        def fake_move_on_after(seconds: float) -> Any:
             recorded_sleeps.append(seconds)
             if len(recorded_sleeps) == 1:
-                poller._poll_generation += 1
-                poller._backoff_until = time.monotonic() + 75.0
+                poller2._schedule_next(75.0)
+            else:
+                raise _StopLoop
+            yield anyio.CancelScope()
 
-        with unittest.mock.patch("ghark.watcher.anyio.sleep", side_effect=fake_sleep):
-            await poller._wait_for_next_poll(30.0)
-        self.assertEqual(len(recorded_sleeps), 2)
-        self.assertEqual(recorded_sleeps[0], 30.0)
-        self.assertGreater(recorded_sleeps[1], 70.0)
+        poller2._next_poll_at = now + 30.0
+        with (
+            unittest.mock.patch("ghark.watcher._now", side_effect=lambda: now),
+            unittest.mock.patch(
+                "ghark.watcher.anyio.move_on_after", side_effect=fake_move_on_after
+            ),
+            self.assertRaises(_StopLoop),
+        ):
+            await poller2.run()
+        self.assertEqual(recorded_sleeps, [30.0, 75.0])
 
     async def test_poll_now_survives_non_github_error_without_raising(self) -> None:
         cursor = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
@@ -9592,6 +9752,473 @@ class StatusAndPollNowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by_pr["owner/repo#1"]["reviewers"], [])
         self.assertEqual(by_pr["owner/repo#2"]["wake_on"], ["review"])
         self.assertEqual(by_pr["owner/repo#2"]["reviewers"], ["default-rev"])
+
+    async def test_poll_now_recovery_wakes_run_from_long_backoff_without_double_poll(
+        self,
+    ) -> None:
+        cursor = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
+        state.subscribe(ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor))
+
+        first_failed = anyio.Event()
+        third_poll = anyio.Event()
+        poll_times: list[float] = []
+        fail = True
+
+        class RecoveringGitHub(_SingleObservationGitHub):
+            async def observation(
+                self, watch: ghark.models.WatchState
+            ) -> ghark.models.PollResult:
+                poll_times.append(anyio.current_time())
+                if fail:
+                    first_failed.set()
+                    raise ghark.gh.GitHubError(
+                        "429 Too Many Requests",
+                        retry_after=3_600.0,
+                        transient=True,
+                        rate_limited=True,
+                    )
+                if len(poll_times) >= 3:
+                    third_poll.set()
+                return ghark.models.PollResult(
+                    watch.snapshot, f"c{len(poll_times)}", cursor, (), ()
+                )
+
+        poller = ghark.watcher.PullRequestPoller(
+            github=RecoveringGitHub(),  # type: ignore[arg-type]
+            state=state,
+            channel=ghark.channel.ClaudeChannel(),
+            claude_session=None,
+            interval=0.05,
+            batch_window=0,
+        )
+
+        with self.assertLogs("ghark", "WARNING"), anyio.fail_after(2):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(poller.run)
+                await first_failed.wait()
+                while poller.backoff.consecutive_failures == 0:
+                    await anyio.sleep(0.005)
+                self.assertGreater(
+                    poller.status_dict()["backoff_remaining_seconds"], 3_000.0
+                )
+
+                # Recovery via poll_now() resets backoff and wakes run() early.
+                fail = False
+                summary = await poller.poll_now()
+                self.assertFalse(summary.rate_limited)
+                self.assertEqual(poller.status_dict()["backoff_remaining_seconds"], 0.0)
+                # run() must wait ~interval rather than immediately double-polling.
+                await anyio.sleep(0.015)
+                self.assertEqual(len(poll_times), 2)
+
+                # And run() must wake after ~interval instead of sleeping 3600s.
+                await third_poll.wait()
+                tg.cancel_scope.cancel()
+
+        self.assertGreaterEqual(len(poll_times), 3)
+        self.assertGreaterEqual(poll_times[2] - poll_times[1], 0.03)
+
+    async def test_idle_poller_wakes_immediately_when_first_watch_is_subscribed(
+        self,
+    ) -> None:
+        cursor = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+        polled = anyio.Event()
+        polled_prs: list[ghark.models.PullRequestRef] = []
+
+        class WakeGitHub(_SingleObservationGitHub):
+            async def baseline(
+                self, pr: ghark.models.PullRequestRef
+            ) -> ghark.models.WatchState:
+                return ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor)
+
+            async def observation(
+                self, watch: ghark.models.WatchState
+            ) -> ghark.models.PollResult:
+                polled_prs.append(watch.pr)
+                polled.set()
+                return ghark.models.PollResult(watch.snapshot, "c1", cursor, (), ())
+
+        github = WakeGitHub()
+        state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
+        poller = ghark.watcher.PullRequestPoller(
+            github=github,  # type: ignore[arg-type]
+            state=state,
+            channel=ghark.channel.ClaudeChannel(),
+            claude_session=None,
+            interval=3_600.0,
+            batch_window=0,
+        )
+        service = ghark.server.SessionService(
+            state,
+            github,  # type: ignore[arg-type]
+            poller=poller,
+        )
+
+        with anyio.fail_after(2):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(poller.run)
+                # Let run() start idle and enter its 3600s wait.
+                await anyio.sleep(0.02)
+                self.assertFalse(polled.is_set())
+                result = await service.subscribe("owner/repo#12")
+                self.assertEqual(result["status"], "subscribed")
+                await polled.wait()
+                tg.cancel_scope.cancel()
+
+        self.assertEqual(polled_prs, [ghark.models.PullRequestRef("owner", "repo", 12)])
+
+    async def test_poll_now_during_batch_window_cuts_short_sleep_without_duplicate_flag(
+        self,
+    ) -> None:
+        cursor = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
+        state.subscribe(ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor))
+
+        pass1_done = anyio.Event()
+        calls = 0
+
+        class BurstGitHub(_SingleObservationGitHub):
+            async def observation(
+                self, watch: ghark.models.WatchState
+            ) -> ghark.models.PollResult:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    pass1_done.set()
+                return ghark.models.PollResult(
+                    watch.snapshot,
+                    f"c{calls}",
+                    cursor + datetime.timedelta(seconds=calls),
+                    (ghark.models.CommentDetail(actor="reviewer", body=f"E{calls}"),),
+                    (),
+                )
+
+        delivered: list[str] = []
+
+        class RecordingChannel(ghark.channel.ClaudeChannel):
+            async def send(
+                self, events: tuple[ghark.models.ActivityEvent, ...]
+            ) -> None:
+                delivered.extend(e.detail.body for e in events)  # type: ignore[union-attr]
+
+        poller = ghark.watcher.PullRequestPoller(
+            github=BurstGitHub(),  # type: ignore[arg-type]
+            state=state,
+            channel=RecordingChannel(),
+            claude_session="s-coalesce",
+            interval=30,
+            batch_window=5.0,
+            state_dir=self.state_dir,
+        )
+
+        async def call_poll_now_mid_window() -> None:
+            await pass1_done.wait()
+            await anyio.sleep(0.02)
+            await poller.poll_now()
+
+        with (
+            unittest.mock.patch(
+                "ghark.watcher.raise_flag", wraps=ghark.watcher.raise_flag
+            ) as flag_spy,
+            anyio.fail_after(2),
+        ):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(poller.poll)
+                tg.start_soon(call_poll_now_mid_window)
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(flag_spy.call_count, 1)
+        self.assertEqual(delivered, ["E1", "E2"])
+        self.assertIsNone(poller._coalesce_interrupt)
+
+    async def test_cancelled_poll_now_during_batch_window_preserves_poll_completion(
+        self,
+    ) -> None:
+        cursor = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
+        state.subscribe(ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor))
+
+        pass1_done = anyio.Event()
+        poll_now_entered = anyio.Event()
+        calls = 0
+
+        class CancelMidWindowGitHub(_SingleObservationGitHub):
+            async def observation(
+                self, watch: ghark.models.WatchState
+            ) -> ghark.models.PollResult:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise ghark.gh.GitHubError(
+                        "503 Service Unavailable", retry_after=90.0, transient=True
+                    )
+                if calls == 2:
+                    pass1_done.set()
+                    return ghark.models.PollResult(
+                        watch.snapshot,
+                        "c1",
+                        cursor + datetime.timedelta(seconds=1),
+                        (ghark.models.CommentDetail(actor="reviewer", body="E1"),),
+                        (),
+                    )
+                if calls == 3:
+                    poll_now_entered.set()
+                    await anyio.sleep(10)
+                return ghark.models.PollResult(
+                    watch.snapshot,
+                    "c2",
+                    cursor + datetime.timedelta(seconds=2),
+                    (ghark.models.CommentDetail(actor="reviewer", body="E2"),),
+                    (),
+                )
+
+        delivered: list[str] = []
+
+        class RecordingChannel(ghark.channel.ClaudeChannel):
+            async def send(
+                self, events: tuple[ghark.models.ActivityEvent, ...]
+            ) -> None:
+                delivered.extend(e.detail.body for e in events)  # type: ignore[union-attr]
+
+        poller = ghark.watcher.PullRequestPoller(
+            github=CancelMidWindowGitHub(),  # type: ignore[arg-type]
+            state=state,
+            channel=RecordingChannel(),
+            claude_session="s-cancel",
+            interval=30,
+            batch_window=0.05,
+            state_dir=self.state_dir,
+        )
+
+        # Put poller into backoff first.
+        with self.assertLogs("ghark", "WARNING"):
+            await poller.poll()
+        self.assertEqual(poller.backoff.consecutive_failures, 1)
+        self.assertGreater(poller.status_dict()["backoff_remaining_seconds"], 80.0)
+
+        async def run_cancelled_poll_now() -> None:
+            await pass1_done.wait()
+            await anyio.sleep(0.01)
+            with anyio.CancelScope() as scope:
+
+                async def cancel_once_in_flight() -> None:
+                    await poll_now_entered.wait()
+                    scope.cancel()
+
+                async with anyio.create_task_group() as inner:
+                    inner.start_soon(cancel_once_in_flight)
+                    await poller.poll_now()
+
+        with anyio.fail_after(3):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(poller.poll)
+                tg.start_soon(run_cancelled_poll_now)
+
+        # Call 1: backoff, call 2: pass 1, call 3: cancelled poll_now, call 4: pass 2.
+        self.assertEqual(calls, 4)
+        self.assertEqual(delivered, ["E1", "E2"])
+        self.assertTrue(
+            ghark.wake.pending_flag("s-cancel", state_dir=self.state_dir).exists()
+        )
+        self.assertEqual(poller.backoff.consecutive_failures, 0)
+        self.assertEqual(poller.status_dict()["backoff_remaining_seconds"], 0.0)
+        self.assertIsNone(poller._coalesce_interrupt)
+
+    async def test_mid_poll_unsubscribe_filters_error_from_backoff_policy(self) -> None:
+        cursor = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
+        state.subscribe(ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor))
+
+        class UnsubMidPollGitHub:
+            async def viewer_login(self) -> str:
+                return "reviewer"
+
+            async def observations(
+                self, watches: Sequence[ghark.models.WatchState]
+            ) -> dict[ghark.models.PullRequestRef, ghark.models.PollResult | Exception]:
+                state.unsubscribe(pr)
+                return {
+                    pr: ghark.gh.GitHubError(
+                        "429 Too Many Requests",
+                        retry_after=90.0,
+                        transient=True,
+                        rate_limited=True,
+                    )
+                }
+
+        poller = ghark.watcher.PullRequestPoller(
+            github=UnsubMidPollGitHub(),
+            state=state,
+            channel=ghark.channel.ClaudeChannel(),
+            claude_session=None,
+            interval=30,
+            batch_window=0,
+        )
+
+        with self.assertNoLogs("ghark"):
+            delay = await poller.poll()
+
+        self.assertEqual(delay, 30)
+        self.assertEqual(poller.backoff.consecutive_failures, 0)
+        self.assertFalse(poller.backoff.last_rate_limited)
+        self.assertIsNone(poller.backoff.last_retry_after)
+        self.assertEqual(poller.status_dict()["backoff_remaining_seconds"], 0.0)
+
+    async def test_session_service_subscriptions_does_not_block_outside_create_server(
+        self,
+    ) -> None:
+        service = ghark.server.SessionService(
+            ghark.session.SessionState(),
+            _QuietGitHub(),  # type: ignore[arg-type]
+        )
+        with anyio.fail_after(1):
+            result = await service.dispatch("subscriptions", {})
+        self.assertEqual(result, {"subscriptions": []})
+
+    async def test_explicit_subscribe_overrides_win_when_discovery_starts_first(
+        self,
+    ) -> None:
+        wt = ghark.models.WakeTrigger
+        cursor = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        discovery_in_baseline = anyio.Event()
+        release_discovery = anyio.Event()
+        explicit_in_baseline = anyio.Event()
+        release_explicit = anyio.Event()
+        baseline_calls = 0
+
+        class RacingGitHub:
+            async def viewer_login(self) -> str:
+                return "me"
+
+            async def baseline(
+                self, target: ghark.models.PullRequestRef
+            ) -> ghark.models.WatchState:
+                nonlocal baseline_calls
+                baseline_calls += 1
+                call = baseline_calls
+                if call == 1:
+                    discovery_in_baseline.set()
+                    await release_discovery.wait()
+                else:
+                    explicit_in_baseline.set()
+                    await release_explicit.wait()
+                return ghark.models.WatchState.initial(
+                    target, _snapshot(), f"c{call}", cursor
+                )
+
+        state = ghark.session.SessionState(reviewers=frozenset({"me"}))
+        service = ghark.server.SessionService(
+            state,
+            RacingGitHub(),  # type: ignore[arg-type]
+        )
+        explicit_result: list[dict[str, Any]] = []
+
+        async def run_discovery() -> None:
+            await service.discover(self.state_dir)
+
+        async def run_explicit() -> None:
+            await discovery_in_baseline.wait()
+            explicit_result.append(
+                await service.subscribe(
+                    "owner/repo#12",
+                    wake_on="+approved",
+                    reviewers=["alice"],
+                )
+            )
+
+        async def orchestrate() -> None:
+            await explicit_in_baseline.wait()
+            # Let discovery's baseline finish FIRST; it must yield to explicit.
+            release_discovery.set()
+            await anyio.sleep(0.02)
+            release_explicit.set()
+
+        with (
+            unittest.mock.patch(
+                "ghark.server.resolve_checkout_dir", return_value=self.state_dir
+            ),
+            unittest.mock.patch("ghark.server.owned_pull_requests", return_value=(pr,)),
+            anyio.fail_after(3),
+        ):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(run_discovery)
+                tg.start_soon(run_explicit)
+                tg.start_soon(orchestrate)
+
+        self.assertEqual(explicit_result[0]["status"], "subscribed")
+        watch = state.watch(pr)
+        assert watch is not None
+        self.assertEqual(
+            watch.policy.wake_on, ghark.models.DEFAULT_WAKE_TRIGGERS | {wt.APPROVED}
+        )
+        self.assertEqual(watch.policy.reviewers, frozenset({"alice"}))
+
+    async def test_discovery_skips_baseline_when_explicit_subscribe_in_flight(
+        self,
+    ) -> None:
+        wt = ghark.models.WakeTrigger
+        cursor = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        explicit_started = anyio.Event()
+        release_first = anyio.Event()
+        baseline_calls = 0
+
+        class ExplicitFirstGitHub:
+            async def viewer_login(self) -> str:
+                return "me"
+
+            async def baseline(
+                self, target: ghark.models.PullRequestRef
+            ) -> ghark.models.WatchState:
+                nonlocal baseline_calls
+                baseline_calls += 1
+                explicit_started.set()
+                await release_first.wait()
+                return ghark.models.WatchState.initial(
+                    target, _snapshot(), "c0", cursor
+                )
+
+        state = ghark.session.SessionState(reviewers=frozenset({"me"}))
+        service = ghark.server.SessionService(
+            state,
+            ExplicitFirstGitHub(),  # type: ignore[arg-type]
+        )
+
+        async def run_explicit() -> None:
+            res = await service.subscribe(
+                "owner/repo#12", wake_on="+labeled", reviewers=["bob"]
+            )
+            self.assertEqual(res["status"], "subscribed")
+
+        async def run_discovery() -> None:
+            await explicit_started.wait()
+            await service.discover(self.state_dir)
+            release_first.set()
+
+        with (
+            unittest.mock.patch(
+                "ghark.server.resolve_checkout_dir", return_value=self.state_dir
+            ),
+            unittest.mock.patch("ghark.server.owned_pull_requests", return_value=(pr,)),
+            anyio.fail_after(3),
+        ):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(run_explicit)
+                tg.start_soon(run_discovery)
+
+        self.assertEqual(baseline_calls, 1)
+        watch = state.watch(pr)
+        assert watch is not None
+        self.assertEqual(
+            watch.policy.wake_on, ghark.models.DEFAULT_WAKE_TRIGGERS | {wt.LABELED}
+        )
+        self.assertEqual(watch.policy.reviewers, frozenset({"bob"}))
 
 
 def _event(
