@@ -25,10 +25,12 @@ from .config import Settings, ghark_log_file, package_version, settings_from_env
 from .discovery import owned_pull_requests, resolve_checkout_dir
 from .gh import GitHubClient, GitHubError
 from .models import (
+    DEFAULT_GITHUB_HOST,
     PullRequestRef,
     WakeTrigger,
     is_valid_session_id,
     parse_wake_triggers,
+    validate_github_host,
 )
 from .session import SessionState
 from .store import format_validation_error, load_session, save_session
@@ -72,7 +74,7 @@ def main() -> None:
 
 async def serve() -> None:
     settings = settings_from_env()
-    github = GitHubClient(settings.github_token)
+    github = GitHubClient(settings.github_token, host=settings.host)
     state = SessionState(
         max_pending=settings.max_pending_events,
         reviewers=settings.reviewers,
@@ -106,7 +108,7 @@ def create_server(
     state_dir: pathlib.Path | None = None,
 ) -> Server:
     session = _validated_session(claude_session)
-    service = SessionService(state, github, session, state_dir)
+    service = SessionService(state, github, session, state_dir, host=settings.host)
     restored = service.restore()
     poller = PullRequestPoller(
         github=github,
@@ -170,8 +172,12 @@ class SessionService:
     github: GitHubClient
     claude_session: str | None = None
     state_dir: pathlib.Path | None = None
+    host: str = DEFAULT_GITHUB_HOST
     discovered: anyio.Event = dataclasses.field(default_factory=anyio.Event)
     _dirty: bool = False
+
+    def __post_init__(self) -> None:
+        self.host = validate_github_host(self.host)
 
     def restore(self) -> bool:
         if self.claude_session is None or self.state_dir is None:
@@ -198,7 +204,7 @@ class SessionService:
         checkout_dir = project_dir
         try:
             checkout_dir = await resolve_checkout_dir(project_dir, working_dir)
-            prs = await owned_pull_requests(checkout_dir, self.github)
+            prs = await owned_pull_requests(checkout_dir, self.github, host=self.host)
         except Exception as exc:
             logger.warning("Discovery skipped in %s: %s", checkout_dir, exc)
             return
@@ -216,7 +222,7 @@ class SessionService:
         wake_on: Sequence[str] | str | None = None,
         reviewers: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        pr = _parse_pr(pr_input)
+        pr = _parse_pr(pr_input, host=self.host)
         parsed_wake = (
             _parse_subscribe_wake_on(wake_on, self.state.wake_on)
             if wake_on is not None
@@ -253,7 +259,7 @@ class SessionService:
         }
 
     def unsubscribe(self, pr_input: str | PullRequestRef) -> dict[str, str]:
-        pr = _parse_pr(pr_input)
+        pr = _parse_pr(pr_input, host=self.host)
         removed = self.state.unsubscribe(pr)
         if removed:
             self._save_change()
@@ -439,11 +445,13 @@ def _parse_subscribe_wake_on(
     return parse_wake_triggers(wake_on, base=base)
 
 
-def _parse_pr(pr_input: str | PullRequestRef) -> PullRequestRef:
+def _parse_pr(
+    pr_input: str | PullRequestRef, *, host: str = DEFAULT_GITHUB_HOST
+) -> PullRequestRef:
     return (
         pr_input
         if isinstance(pr_input, PullRequestRef)
-        else PullRequestRef.from_input(pr_input)
+        else PullRequestRef.from_input(pr_input, host=host)
     )
 
 
@@ -529,8 +537,9 @@ checked out in this project's repository.
 
 Events marked actionable are review requests from the reviewer. Address each
 one: change the code, push, and reply on the pull request. End every comment
-you post with "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
-the server ignores signed comments, so your replies do not wake you again.
+you post with "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+(or "<!-- ghark:agent -->" for non-Claude agents); the server ignores comments
+ending with either marker, so your replies do not wake you again.
 
 When woken for failing CI checks or merge conflicts, inspect the failure or
 conflict details, fix the issue if it is caused by your changes, and push the

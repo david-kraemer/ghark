@@ -10,13 +10,19 @@ wake all of them.
 """
 
 import dataclasses
+import functools
 import pathlib
 import re
 from collections.abc import Sequence
 
 from .gh import GitHubClient
 from .git import git_branch, git_common_dir, git_remote_urls
-from .models import AuthoredPullRequest, PullRequestRef
+from .models import (
+    DEFAULT_GITHUB_HOST,
+    AuthoredPullRequest,
+    PullRequestRef,
+    validate_github_host,
+)
 
 __all__ = [
     "LocalCheckout",
@@ -49,6 +55,7 @@ async def owned_pull_requests(
     github: GitHubClient,
     *,
     working_dir: pathlib.Path | Sequence[pathlib.Path | None] | None = None,
+    host: str = DEFAULT_GITHUB_HOST,
 ) -> tuple[PullRequestRef, ...]:
     """Open PRs by the viewer from the checked-out branch of a local remote.
 
@@ -59,8 +66,9 @@ async def owned_pull_requests(
     Raises when the resolved checkout is not a git checkout or GitHub cannot be
     read; the caller decides how to fail.
     """
+    normalized_host = validate_github_host(host)
     checkout_dir = await resolve_checkout_dir(directory, working_dir)
-    checkout = await local_checkout(checkout_dir)
+    checkout = await local_checkout(checkout_dir, host=normalized_host)
     if not checkout.repositories or not checkout.branch:
         return ()
     authored = await github.viewer_pull_requests()
@@ -97,18 +105,24 @@ async def resolve_checkout_dir(
     return project_dir
 
 
-async def local_checkout(directory: pathlib.Path) -> LocalCheckout:
+async def local_checkout(
+    directory: pathlib.Path, *, host: str = DEFAULT_GITHUB_HOST
+) -> LocalCheckout:
     """Read the GitHub remotes and checked-out branch of a git checkout."""
+    normalized_host = validate_github_host(host)
     urls = await git_remote_urls(directory)
     repos = frozenset(
-        repo for url in urls if (repo := github_repository(url)) is not None
+        repo
+        for url in urls
+        if (repo := github_repository(url, host=normalized_host)) is not None
     )
     return LocalCheckout(repositories=repos, branch=await git_branch(directory))
 
 
-def github_repository(url: str) -> str | None:
-    """The lowercase ``owner/repo`` of a github.com remote URL, else None."""
-    match = _GITHUB_REMOTE.search(url.strip())
+def github_repository(url: str, *, host: str = DEFAULT_GITHUB_HOST) -> str | None:
+    """The lowercase ``owner/repo`` of a GitHub remote URL on ``host``, else None."""
+    normalized_host = validate_github_host(host)
+    match = _remote_pattern(normalized_host).search(url.strip())
     return f"{match['owner']}/{match['repo']}".lower() if match else None
 
 
@@ -137,7 +151,12 @@ def _candidate_dirs(
     return tuple(candidates)
 
 
-# git@github.com:o/r.git, ssh://git@github.com/o/r, https://github.com/o/r.git
-_GITHUB_REMOTE = re.compile(
-    r"github\.com[:/](?P<owner>[A-Za-z0-9-]+)/(?P<repo>[A-Za-z0-9._-]+?)(?:\.git)?/?$"
-)
+# git@<host>:o/r.git, ssh://git@<host>[:port]/o/r, https://<host>[:port]/o/r.git
+@functools.lru_cache(maxsize=16)
+def _remote_pattern(host: str) -> re.Pattern[str]:
+    escaped = re.escape(host)
+    return re.compile(
+        rf"^(?:[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#@\s]+@)?(?i:{escaped})(?::[1-9][0-9]*)?/"
+        rf"|(?:[^/?#@:\s]+@)?(?i:{escaped}):)"
+        r"(?P<owner>[A-Za-z0-9_-]+)/(?P<repo>[A-Za-z0-9._-]+?)(?:\.git)?/?$"
+    )

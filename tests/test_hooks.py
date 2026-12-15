@@ -125,6 +125,7 @@ class SignatureHookCliTests(unittest.TestCase):
         self.assertIn(
             "🤖 Generated with [Claude Code](https://claude.com/claude-code)", reason
         )
+        self.assertIn(ghark.models.AGENT_MARKER, reason)
 
     def test_quoted_signature_without_trailing_signature_is_denied(self) -> None:
         self.assertEqual(
@@ -156,6 +157,63 @@ class SignatureHookCliTests(unittest.TestCase):
                 decision(
                     "gh api repos/o/r/pulls/1/reviews --input quoted_signed.json", tmp
                 ),
+                "allow",
+            )
+
+    def test_agent_marker_accepted_across_cli_heredoc_file_and_api(self) -> None:
+        marker = ghark.models.AGENT_MARKER
+        signed_standalone = f"Done.\n\n{marker}"
+        signed_inline = f"Done. {marker}"
+        signed_upper = "Done.\n\n<!-- GHARK:AGENT -->"
+        quoted_unsigned = f"> {marker}\n\nFixed."
+        quoted_signed = f"{quoted_unsigned}\n\n{marker}"
+
+        for body in (signed_standalone, signed_inline, signed_upper, quoted_signed):
+            with self.subTest(body=body):
+                self.assertEqual(decision(f"gh pr comment 12 --body '{body}'"), "allow")
+        self.assertEqual(
+            decision(f"gh pr comment 12 --body '{quoted_unsigned}'"), "deny"
+        )
+        self.assertEqual(decision(HEREDOC.format(tail=signed_standalone)), "allow")
+        self.assertEqual(decision(HEREDOC.format(tail=quoted_unsigned)), "deny")
+
+        stdin_heredoc = f"gh pr comment 12 -F - <<'EOF'\n{signed_standalone}\nEOF\n"
+        self.assertEqual(decision(stdin_heredoc), "allow")
+        stdin_quoted = f"gh pr comment 12 -F - <<'EOF'\n{quoted_unsigned}\nEOF\n"
+        self.assertEqual(decision(stdin_quoted), "deny")
+
+        self.assertEqual(
+            decision(
+                f"gh api repos/o/r/issues/12/comments -f body='{signed_standalone}'"
+            ),
+            "allow",
+        )
+        gql_var = (
+            "gh api graphql -f query='mutation($b: String!) { "
+            'addComment(input: {subjectId: "x", body: $b}) '
+            "{ clientMutationId } }' "
+            f"-f b='{signed_standalone}'"
+        )
+        self.assertEqual(decision(gql_var), "allow")
+        gql_inline = (
+            "gh api graphql -f query='mutation { addComment(input: "
+            f'{{subjectId: "x", body: "Done. {marker}"}}) '
+            "{ clientMutationId } }'"
+        )
+        self.assertEqual(decision(gql_inline), "allow")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "marker.md").write_text(signed_standalone)
+            pathlib.Path(tmp, "quoted_marker.md").write_text(quoted_unsigned)
+            pathlib.Path(tmp, "marker.json").write_text(
+                json.dumps({"body": signed_standalone})
+            )
+            self.assertEqual(decision("gh pr comment 1 -F marker.md", tmp), "allow")
+            self.assertEqual(
+                decision("gh pr comment 1 -F quoted_marker.md", tmp), "deny"
+            )
+            self.assertEqual(
+                decision("gh api repos/o/r/pulls/1/reviews --input marker.json", tmp),
                 "allow",
             )
 
@@ -481,6 +539,14 @@ PR_URL = "https://github.com/owner/repo/pull/12"
 
 
 class SubscribeContextTests(unittest.TestCase):
+    def setUp(self) -> None:
+        clean_env = {
+            k: v for k, v in os.environ.items() if k not in {"GHARK_HOST", "GH_HOST"}
+        }
+        patcher = mock.patch.dict(os.environ, clean_env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_repo_flag_and_new_alias_count_as_create(self) -> None:
         for command in (
             "gh -R owner/repo pr create --fill",
@@ -549,15 +615,91 @@ class SubscribeContextTests(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertIsNone(ghark.hooks.subscribe_context(event))
 
+    def test_enterprise_host_extracts_matching_url_and_fails_open(self) -> None:
+        ghe_url = "https://ghe.example.com/owner/repo/pull/42"
+        upper_url = "https://GHE.EXAMPLE.COM/owner/repo/pull/42"
+        spoofed = "https://evil-ghe.example.com/owner/repo/pull/99\n"
+
+        ctx = ghark.hooks.subscribe_context(
+            _event(stdout=f"{PR_URL}\n{ghe_url}\n"), host="ghe.example.com"
+        )
+        assert ctx is not None
+        self.assertIn(f'"{ghe_url}"', ctx)
+        self.assertNotIn(PR_URL, ctx)
+
+        ctx_upper = ghark.hooks.subscribe_context(
+            _event(stdout=f"{upper_url}\n"), host="ghe.example.com"
+        )
+        assert ctx_upper is not None
+        self.assertIn(f'"{upper_url}"', ctx_upper)
+
+        ctx_spoofed = ghark.hooks.subscribe_context(
+            _event(stdout=spoofed), host="ghe.example.com"
+        )
+        assert ctx_spoofed is not None
+        self.assertNotIn("evil-ghe.example.com", ctx_spoofed)
+
+        with mock.patch.dict(
+            os.environ,
+            {"GHARK_HOST": "ghe.example.com", "GH_HOST": "other.example.com"},
+            clear=True,
+        ):
+            ctx_env = ghark.hooks.subscribe_context(_event(stdout=f"{ghe_url}\n"))
+            assert ctx_env is not None
+            self.assertIn(f'"{ghe_url}"', ctx_env)
+
+        with mock.patch.dict(os.environ, {"GH_HOST": "ghe.example.com"}, clear=True):
+            ctx_gh_host = ghark.hooks.subscribe_context(_event(stdout=f"{ghe_url}\n"))
+            assert ctx_gh_host is not None
+            self.assertIn(f'"{ghe_url}"', ctx_gh_host)
+
+        with mock.patch.dict(
+            os.environ, {"GHARK_HOST": "https://invalid host"}, clear=True
+        ):
+            ctx_fail_open = ghark.hooks.subscribe_context(_event(stdout=f"{PR_URL}\n"))
+            assert ctx_fail_open is not None
+            self.assertIn(f'"{PR_URL}"', ctx_fail_open)
+
+        http_url = "http://ghe.example.com/owner/repo/pull/42"
+        ctx_http = ghark.hooks.subscribe_context(
+            _event(stdout=f"Opened ({http_url}).\n"), host="ghe.example.com"
+        )
+        assert ctx_http is not None
+        self.assertIn(f'"{http_url}"', ctx_http)
+
+        for rejected in (
+            f"https://evil.com/{ghe_url}\n",
+            "https://ghe.example.com/owner/repo/pull/0\n",
+            "https://ghe.example.com/owner/repo/pull/42abc\n",
+            "https://ghe.example.com/owner/repo/pull/٠١٢\n",
+        ):
+            with self.subTest(rejected=rejected):
+                ctx_rejected = ghark.hooks.subscribe_context(
+                    _event(stdout=rejected), host="ghe.example.com"
+                )
+                assert ctx_rejected is not None
+                self.assertNotIn("ghe.example.com", ctx_rejected)
+
 
 class SubscribeHookTests(unittest.TestCase):
     def test_prints_post_tool_use_context(self) -> None:
-        output = _run_main(json.dumps(_event()))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            output = _run_main(json.dumps(_event()))
 
         payload = json.loads(output)
         specific = payload["hookSpecificOutput"]
         self.assertEqual(specific["hookEventName"], "PostToolUse")
         self.assertIn(PR_URL, specific["additionalContext"])
+
+    def test_prints_enterprise_host_context_from_env(self) -> None:
+        ghe_url = "https://ghe.example.com/owner/repo/pull/77"
+        with mock.patch.dict(os.environ, {"GHARK_HOST": "ghe.example.com"}, clear=True):
+            output = _run_main(json.dumps(_event(stdout=f"{ghe_url}\n")))
+
+        payload = json.loads(output)
+        specific = payload["hookSpecificOutput"]
+        self.assertEqual(specific["hookEventName"], "PostToolUse")
+        self.assertIn(ghe_url, specific["additionalContext"])
 
     def test_prints_nothing_for_other_commands(self) -> None:
         self.assertEqual(_run_main(json.dumps(_event(command="ls"))), "")

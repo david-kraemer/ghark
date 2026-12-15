@@ -7908,6 +7908,521 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(watch13.reviewers, frozenset())
 
 
+class AgentMarkerAndEnterpriseHostTests(unittest.IsolatedAsyncioTestCase):
+    def test_agent_marker_signature_predicates(self) -> None:
+        marker = ghark.models.AGENT_MARKER
+        self.assertEqual(marker, "<!-- ghark:agent -->")
+        self.assertTrue(ghark.models.contains_agent_signature(f"> {marker}\n\nFixed."))
+        self.assertTrue(ghark.models.contains_agent_signature("<!-- GHARK:AGENT -->"))
+        self.assertFalse(ghark.models.contains_agent_signature("<!-- ghark:other -->"))
+
+        for signed in (
+            f"Fixed.\n\n{marker}",
+            f"Fixed. {marker}",
+            f"Fixed.\n\n{marker.upper()}\n  \n",
+            f"Fixed.\n\n{marker}\n> quoted trailing line\n",
+            f"> {marker}\n\nFixed.\n\n{marker}",
+        ):
+            with self.subTest(signed=signed):
+                self.assertTrue(ghark.models.has_agent_signature(signed))
+
+        for unsigned in (
+            "",
+            "Fixed.",
+            f"> {marker}",
+            f"> {marker}\n\nFixed.",
+            f"Fixed.\n\n{marker}\n\nUnsigned follow-up.",
+        ):
+            with self.subTest(unsigned=unsigned):
+                self.assertFalse(ghark.models.has_agent_signature(unsigned))
+
+    def test_agent_marker_suppresses_actionable_and_wake_triggers(self) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        snap = _snapshot()
+        reviewers = frozenset({"reviewer"})
+        all_triggers = frozenset(ghark.models.WakeTrigger)
+        marker = ghark.models.AGENT_MARKER
+        created = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        updated = created + datetime.timedelta(minutes=5)
+
+        signed_events = (
+            ghark.models.ActivityEvent.from_timeline(
+                pr,
+                snap,
+                ghark.models.CommentDetail(actor="reviewer", body=f"Done.\n\n{marker}"),
+            ),
+            ghark.models.ActivityEvent.from_timeline(
+                pr,
+                snap,
+                ghark.models.ReviewDetail(
+                    actor="reviewer",
+                    state=ghark.models.ReviewState.CHANGES_REQUESTED,
+                    body=f"Reply. {marker}",
+                ),
+            ),
+            ghark.models.ActivityEvent.from_timeline(
+                pr,
+                snap,
+                ghark.models.ReviewDetail(
+                    actor="reviewer",
+                    state=ghark.models.ReviewState.APPROVED,
+                    body=f"Self approval\n\n{marker.upper()}",
+                ),
+            ),
+            ghark.models.ActivityEvent(
+                pr,
+                snap,
+                ghark.models.ThreadCommentDetail(
+                    comment_id=10,
+                    actor="reviewer",
+                    body=f"Fixed inline.\n\n{marker}",
+                    created_at=created,
+                ).bounded(),
+            ),
+            ghark.models.ActivityEvent(
+                pr,
+                snap,
+                ghark.models.ThreadCommentDetail(
+                    comment_id=11,
+                    actor="reviewer",
+                    body=f"Edited inline.\n\n{marker}",
+                    created_at=created,
+                    updated_at=updated,
+                    edited=True,
+                ).bounded(),
+            ),
+        )
+        for event in signed_events:
+            with self.subTest(kind=event.kind):
+                checked = event.for_reviewers(reviewers, all_triggers)
+                self.assertFalse(checked.actionable)
+                self.assertEqual(checked.wake_triggers, frozenset())
+
+        quoted_reply = ghark.models.ActivityEvent.from_timeline(
+            pr,
+            snap,
+            ghark.models.CommentDetail(
+                actor="reviewer", body=f"> {marker}\n\nPlease fix this too."
+            ),
+        ).for_reviewers(reviewers, all_triggers)
+        self.assertTrue(quoted_reply.actionable)
+        self.assertEqual(quoted_reply.wake_triggers, {ghark.models.WakeTrigger.REVIEW})
+
+        self.assertIn(marker, ghark.server.SERVER_INSTRUCTIONS)
+        self.assertIn(ghark.models.CLAUDE_SIGNATURE, ghark.server.SERVER_INSTRUCTIONS)
+
+    def test_validate_github_host(self) -> None:
+        validate = ghark.models.validate_github_host
+        self.assertEqual(validate("github.com"), "github.com")
+        self.assertEqual(validate("  GHE.Example.COM  "), "ghe.example.com")
+        self.assertEqual(validate("a.b"), "a.b")
+        self.assertEqual(
+            validate("sub-1.corp-2.example.co.uk"), "sub-1.corp-2.example.co.uk"
+        )
+        self.assertEqual(validate("foo.xn--p1ai"), "foo.xn--p1ai")
+        max_label = "a" * 63
+        self.assertEqual(validate(f"{max_label}.com"), f"{max_label}.com")
+        max_host = ".".join(["a" * 62, "b" * 62, "c" * 62, "d" * 62, "e"])
+        self.assertEqual(len(max_host), 253)
+        self.assertEqual(validate(max_host), max_host)
+
+        invalid_hosts: list[Any] = [
+            "",
+            "   ",
+            "localhost",
+            "https://github.com",
+            "http://ghe.example.com",
+            "github.com/org",
+            "github.com?x=1",
+            "github.com#frag",
+            "user@github.com",
+            "github.com:443",
+            "git hub.com",
+            ".github.com",
+            "github.com.",
+            "github..com",
+            "-github.com",
+            "github-.com",
+            "github.-com",
+            "foo_bar.com",
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "0.0.0.0",
+            "127.1",
+            "0177.0.0.1",
+            "0x7f.0.0.1",
+            "0x7f.0.0.0x1",
+            "[::1]",
+            "0.0",
+            "example.123",
+            f"{'a' * 64}.com",
+            f"{max_host}x",
+            "githüb.com",
+            123,
+        ]
+        for bad in invalid_hosts:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate(bad)
+
+    def test_pull_request_ref_from_input_with_enterprise_host(self) -> None:
+        expected = ghark.models.PullRequestRef("owner", "repo", 12)
+        self.assertEqual(
+            ghark.models.PullRequestRef.from_input(
+                "https://GITHUB.COM/owner/repo/pull/12"
+            ),
+            expected,
+        )
+        for value in (
+            "owner/repo#12",
+            "https://ghe.example.com/owner/repo/pull/12",
+            "https://GHE.EXAMPLE.COM/owner/repo/pull/12/files?w=1#diff-1",
+            "http://ghe.example.com/owner/repo/pull/12/commits/abc123",
+            "https://ghe.example.com/owner/repo/pull/12/checks#top",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    ghark.models.PullRequestRef.from_input(
+                        value, host="GHE.Example.com"
+                    ),
+                    expected,
+                )
+
+        with self.assertRaisesRegex(ValueError, "ghe.example.com"):
+            ghark.models.PullRequestRef.from_input(
+                "https://github.com/owner/repo/pull/12", host="ghe.example.com"
+            )
+        with self.assertRaisesRegex(ValueError, "github.com"):
+            ghark.models.PullRequestRef.from_input(
+                "https://ghe.example.com/owner/repo/pull/12"
+            )
+        with self.assertRaises(ValueError):
+            ghark.models.PullRequestRef.from_input(
+                "owner/repo#12", host="https://ghe.example.com"
+            )
+
+    def test_github_repository_enterprise_and_anti_spoofing(self) -> None:
+        repo = ghark.discovery.github_repository
+        self.assertEqual(
+            repo("git@GHE.Example.com:Owner/Repo.git", host="ghe.example.com"),
+            "owner/repo",
+        )
+        self.assertEqual(
+            repo("ssh://git@ghe.example.com/owner/repo/", host="GHE.Example.com"),
+            "owner/repo",
+        )
+        self.assertEqual(
+            repo(
+                "https://token@ghe.example.com/owner/re.po.git", host="ghe.example.com"
+            ),
+            "owner/re.po",
+        )
+        self.assertEqual(
+            repo("ssh://git@ghe.example.com:22/owner/repo.git", host="ghe.example.com"),
+            "owner/repo",
+        )
+        self.assertEqual(
+            repo("ssh://git@github.com:443/owner/repo.git"),
+            "owner/repo",
+        )
+        self.assertEqual(
+            repo(
+                "https://ghe.example.com:8443/emu_owner_1/repo.git",
+                host="ghe.example.com",
+            ),
+            "emu_owner_1/repo",
+        )
+        self.assertEqual(
+            repo("git@ghe.example.com:corp_team/service.git", host="ghe.example.com"),
+            "corp_team/service",
+        )
+        self.assertIsNone(
+            repo("https://github.com/owner/repo.git", host="ghe.example.com")
+        )
+
+        for spoofed in (
+            "https://evil-github.com/owner/repo.git",
+            "git@evil-github.com:owner/repo.git",
+            "ssh://git@evil-github.com/owner/repo",
+            "https://sub.github.com/owner/repo.git",
+            "https://github.com.evil.com/owner/repo.git",
+            "https://evil.com/git@github.com/owner/repo.git",
+            "https://evil.com?x=@github.com/owner/repo.git",
+            "https://evil.com#x@github.com/owner/repo.git",
+            "evil?x=@github.com:owner/repo.git",
+            "evil#x@github.com:owner/repo.git",
+            "https://github.com:0/owner/repo.git",
+            "https://github.com:bad/owner/repo.git",
+        ):
+            with self.subTest(spoofed=spoofed):
+                self.assertIsNone(repo(spoofed))
+
+        self.assertIsNone(
+            repo("https://evil-ghe.example.com/owner/repo.git", host="ghe.example.com")
+        )
+        self.assertIsNone(
+            repo(
+                "https://ghe.example.com:0/owner/repo.git",
+                host="ghe.example.com",
+            )
+        )
+        self.assertIsNone(
+            repo(
+                "https://ghe.example.com:bad/owner/repo.git",
+                host="ghe.example.com",
+            )
+        )
+        with self.assertRaises(ValueError):
+            repo(
+                "https://ghe.example.com/owner/repo.git", host="https://ghe.example.com"
+            )
+
+    def test_git_tokens_and_gh_auth_token_for_enterprise_host(self) -> None:
+        completed = subprocess.CompletedProcess(
+            ["gh", "auth", "token"], 0, stdout="cli-tok\n", stderr=""
+        )
+        with (
+            unittest.mock.patch.dict(
+                os.environ,
+                {"GH_ENTERPRISE_TOKEN": "ent-tok", "GH_TOKEN": "gh-tok"},
+                clear=True,
+            ),
+        ):
+            self.assertEqual(ghark.git.github_token(), "gh-tok")
+            self.assertEqual(ghark.git.github_token(host="GHE.Example.com"), "ent-tok")
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {
+                "GH_ENTERPRISE_TOKEN": "   \t ",
+                "GH_TOKEN": "  gh-tok  ",
+                "GITHUB_TOKEN": "github-tok",
+            },
+            clear=True,
+        ):
+            self.assertEqual(ghark.git.github_token(host="ghe.example.com"), "gh-tok")
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {"GH_TOKEN": "   ", "GITHUB_TOKEN": "github-tok"},
+            clear=True,
+        ):
+            self.assertEqual(
+                ghark.git.github_token(host="ghe.example.com"), "github-tok"
+            )
+
+        with (
+            unittest.mock.patch.dict(os.environ, {}, clear=True),
+            unittest.mock.patch.object(
+                ghark.git.subprocess, "run", return_value=completed
+            ) as run,
+        ):
+            self.assertEqual(ghark.git.github_token(), "cli-tok")
+            self.assertEqual(run.call_args.args[0], ["gh", "auth", "token"])
+
+            self.assertEqual(ghark.git.github_token(host="GHE.Example.com"), "cli-tok")
+            self.assertEqual(
+                run.call_args.args[0],
+                ["gh", "auth", "token", "--hostname", "ghe.example.com"],
+            )
+
+        with (
+            unittest.mock.patch.dict(
+                os.environ,
+                {"GHARK_HOST": "github.com", "GH_HOST": "ghe.example.com"},
+                clear=True,
+            ),
+            unittest.mock.patch.object(
+                ghark.git.subprocess, "run", return_value=completed
+            ) as run,
+        ):
+            self.assertEqual(ghark.git.github_token(host="github.com"), "cli-tok")
+            self.assertEqual(
+                run.call_args.args[0],
+                ["gh", "auth", "token", "--hostname", "github.com"],
+            )
+
+        failed = subprocess.CompletedProcess(
+            ["gh"], 1, stdout="", stderr="not logged in"
+        )
+        with (
+            unittest.mock.patch.dict(os.environ, {}, clear=True),
+            unittest.mock.patch.object(
+                ghark.git.subprocess, "run", return_value=failed
+            ),
+            self.assertRaisesRegex(
+                RuntimeError, "GH_ENTERPRISE_TOKEN.*--hostname ghe.example.com"
+            ),
+        ):
+            ghark.git.github_token(host="ghe.example.com")
+
+    def test_config_ghark_host_precedence_and_validation(self) -> None:
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(ghark.config.ghark_host(), "github.com")
+
+        with unittest.mock.patch.dict(
+            os.environ, {"GH_HOST": "GHE.Example.com"}, clear=True
+        ):
+            self.assertEqual(ghark.config.ghark_host(), "ghe.example.com")
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {
+                "GHARK_HOST": "primary.example.com",
+                "GH_HOST": "secondary.example.com",
+                "GH_ENTERPRISE_TOKEN": "ent-tok",
+            },
+            clear=True,
+        ):
+            self.assertEqual(ghark.config.ghark_host(), "primary.example.com")
+            settings = ghark.config.settings_from_env()
+            self.assertEqual(settings.host, "primary.example.com")
+            self.assertEqual(settings.github_token, "ent-tok")
+
+        with unittest.mock.patch.dict(
+            os.environ, {"GHARK_HOST": "   ", "GH_HOST": "ghe.example.com"}, clear=True
+        ):
+            self.assertEqual(ghark.config.ghark_host(), "ghe.example.com")
+
+        for env in (
+            {"GHARK_HOST": "https://ghe.example.com"},
+            {"GH_HOST": "bad host"},
+        ):
+            with (
+                self.subTest(env=env),
+                unittest.mock.patch.dict(os.environ, env, clear=True),
+                self.assertRaises(ValueError),
+            ):
+                ghark.config.ghark_host()
+
+        self.assertEqual(
+            ghark.config.Settings(github_token="tok", host="GHE.Example.com").host,
+            "ghe.example.com",
+        )
+        with self.assertRaises(ValueError):
+            ghark.config.Settings(github_token="tok", host="127.0.0.1")
+
+    async def test_github_client_routes_default_and_enterprise_urls(self) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        watch = ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor)
+
+        for configured_host, expected_gql, expected_rest in (
+            (
+                "github.com",
+                "https://api.github.com/graphql",
+                "https://api.github.com/repos/owner/repo/pulls/12/comments",
+            ),
+            (
+                "GHE.Example.com",
+                "https://ghe.example.com/api/graphql",
+                "https://ghe.example.com/api/v3/repos/owner/repo/pulls/12/comments",
+            ),
+        ):
+            seen_urls: list[str] = []
+
+            def respond(
+                request: httpx.Request, urls: list[str] = seen_urls
+            ) -> httpx.Response:
+                urls.append(str(request.url).split("?", 1)[0])
+                if request.method == "POST":
+                    payload = _pr_payload(
+                        timeline_items={
+                            "nodes": [],
+                            "pageInfo": {"hasNextPage": False, "endCursor": "c1"},
+                        },
+                        updated_at="2026-01-01T00:05:00Z",
+                    )
+                    return httpx.Response(
+                        200,
+                        json={"data": {"repository": {"pullRequest": payload}}},
+                    )
+                return httpx.Response(200, json=[])
+
+            client = ghark.gh.client.GitHubClient("test-token", host=configured_host)
+            self.assertEqual(client.host, configured_host.lower())
+            await client._client.aclose()
+            client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+            try:
+                await client.observation(watch)
+            finally:
+                await client.close()
+
+            self.assertEqual(seen_urls, [expected_gql, expected_rest])
+
+        with self.assertRaises(ValueError):
+            ghark.gh.client.GitHubClient("test-token", host="https://ghe.example.com")
+
+    async def test_session_service_and_discovery_use_configured_enterprise_host(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            _git(repo, "init", "--quiet", "--initial-branch=main")
+            _git(repo, "commit", "--quiet", "--allow-empty", "-m", "init")
+            _git(repo, "checkout", "--quiet", "-b", "feature-ghe")
+            _git(
+                repo,
+                "remote",
+                "add",
+                "origin",
+                "git@ghe.example.com:corp/service.git",
+            )
+            _git(
+                repo,
+                "remote",
+                "add",
+                "public",
+                "https://github.com/public/service.git",
+            )
+
+            github = await _mock_client(
+                _discovery_responder(
+                    [
+                        ("corp", "service", 7, "feature-ghe"),
+                        ("public", "service", 8, "feature-ghe"),
+                    ]
+                )
+            )
+            try:
+                state = ghark.session.SessionState()
+                service = ghark.server.SessionService(
+                    state, github, host="GHE.Example.com"
+                )
+                await service.discover(repo)
+                self.assertEqual(
+                    [str(w.pr) for w in state.subscriptions()], ["corp/service#7"]
+                )
+
+                sub = await service.dispatch(
+                    "subscribe",
+                    {"pr": "https://ghe.example.com/corp/other/pull/9"},
+                )
+                assert isinstance(sub, dict)
+                self.assertEqual(sub["status"], "subscribed")
+                self.assertEqual(sub["pr"], "corp/other#9")
+
+                bad = await service.dispatch(
+                    "subscribe",
+                    {"pr": "https://github.com/corp/other/pull/9"},
+                )
+                self.assertIsInstance(bad, CallToolResult)
+                assert isinstance(bad, CallToolResult)
+                self.assertTrue(bad.isError)
+
+                unsub = await service.dispatch(
+                    "unsubscribe",
+                    {"pr": "https://ghe.example.com/corp/other/pull/9"},
+                )
+                assert isinstance(unsub, dict)
+                self.assertEqual(unsub["status"], "unsubscribed")
+
+                with self.assertRaises(ValueError):
+                    ghark.server.SessionService(state, github, host="127.0.0.1")
+            finally:
+                await github.close()
+
+
 def _event(
     kind: str,
     body: str = "",

@@ -9,10 +9,12 @@ import pathlib
 
 from .git import github_token
 from .models import (
+    DEFAULT_GITHUB_HOST,
     DEFAULT_WAKE_TRIGGERS,
     WakeTrigger,
     normalize_reviewers,
     parse_wake_triggers,
+    validate_github_host,
 )
 from .wake import ghark_state_dir
 
@@ -20,6 +22,7 @@ __all__ = [
     "Settings",
     "ghark_batch_seconds",
     "ghark_discover",
+    "ghark_host",
     "ghark_log_file",
     "ghark_poll_seconds",
     "ghark_project_dir",
@@ -36,6 +39,7 @@ logger = logging.getLogger("ghark")
 @dataclasses.dataclass(frozen=True, slots=True)
 class Settings:
     github_token: str = dataclasses.field(repr=False)
+    host: str = DEFAULT_GITHUB_HOST
     poll_interval: float = 30
     batch_window: float = 5
     max_pending_events: int = 1_000
@@ -45,10 +49,15 @@ class Settings:
     project_dir: pathlib.Path = pathlib.Path()
     working_dir: pathlib.Path | None = None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "host", validate_github_host(self.host))
+
 
 def settings_from_env() -> Settings:
+    host = ghark_host()
     return Settings(
-        github_token=github_token(),
+        github_token=github_token(host=host),
+        host=host,
         poll_interval=ghark_poll_seconds(),
         batch_window=ghark_batch_seconds(),
         reviewers=ghark_reviewers(),
@@ -57,6 +66,15 @@ def settings_from_env() -> Settings:
         project_dir=ghark_project_dir(),
         working_dir=ghark_working_dir(),
     )
+
+
+def ghark_host() -> str:
+    """GitHub host from ``GHARK_HOST``, else ``GH_HOST``, else ``github.com``."""
+    raw = (
+        os.environ.get("GHARK_HOST", "").strip()
+        or os.environ.get("GH_HOST", "").strip()
+    )
+    return validate_github_host(raw) if raw else DEFAULT_GITHUB_HOST
 
 
 def ghark_poll_seconds(default: float = 30, minimum: float = 5) -> float:

@@ -6,6 +6,8 @@ import subprocess
 
 import anyio
 
+from .models import DEFAULT_GITHUB_HOST, validate_github_host
+
 __all__ = [
     "gh",
     "gh_auth_token",
@@ -17,15 +19,27 @@ __all__ = [
 ]
 
 
-def github_token() -> str:
+def github_token(*, host: str = DEFAULT_GITHUB_HOST) -> str:
     """Read the GitHub token from standard environment variables or ``gh``."""
-    if token := os.environ.get("GH_TOKEN"):
+    normalized = validate_github_host(host)
+    env_vars = (
+        ("GH_TOKEN", "GITHUB_TOKEN")
+        if normalized == DEFAULT_GITHUB_HOST
+        else ("GH_ENTERPRISE_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+    )
+    for var in env_vars:
+        if token := os.environ.get(var, "").strip():
+            return token
+    if token := gh_auth_token(host=normalized):
         return token
-    if token := os.environ.get("GITHUB_TOKEN"):
-        return token
-    if token := gh_auth_token():
-        return token
-    raise RuntimeError("Set GH_TOKEN or GITHUB_TOKEN, or log in with gh auth login.")
+    if normalized == DEFAULT_GITHUB_HOST:
+        raise RuntimeError(
+            "Set GH_TOKEN or GITHUB_TOKEN, or log in with gh auth login."
+        )
+    raise RuntimeError(
+        "Set GH_ENTERPRISE_TOKEN, GH_TOKEN, or GITHUB_TOKEN, or log in with "
+        f"gh auth login --hostname {normalized}."
+    )
 
 
 async def git_branch(directory: pathlib.Path) -> str:
@@ -63,9 +77,12 @@ async def git(directory: pathlib.Path, *args: str) -> str:
     return result.stdout.decode(errors="replace")
 
 
-def gh_auth_token() -> str:
+def gh_auth_token(*, host: str = DEFAULT_GITHUB_HOST) -> str:
     """Read the active ``gh`` CLI auth token, or empty string if unavailable."""
-    return gh("auth", "token")
+    normalized = validate_github_host(host)
+    if normalized == DEFAULT_GITHUB_HOST and not os.environ.get("GH_HOST", "").strip():
+        return gh("auth", "token")
+    return gh("auth", "token", "--hostname", normalized)
 
 
 def gh(*args: str) -> str:

@@ -15,7 +15,13 @@ import sys
 from collections.abc import Iterator
 from typing import Any
 
-from .models import contains_agent_signature, has_agent_signature
+from .models import (
+    AGENT_MARKER,
+    DEFAULT_GITHUB_HOST,
+    contains_agent_signature,
+    has_agent_signature,
+    validate_github_host,
+)
 
 __all__ = ["signature_hook", "subscribe_context", "subscribe_hook", "unsigned_comment"]
 
@@ -111,7 +117,7 @@ def subscribe_hook() -> None:
     json.dump(output, sys.stdout)
 
 
-def subscribe_context(event: dict[str, Any]) -> str | None:
+def subscribe_context(event: dict[str, Any], *, host: str | None = None) -> str | None:
     """Context for Claude after a successful ``gh pr create``, or ``None``."""
     if event.get("tool_name") != "Bash":
         return None
@@ -123,7 +129,7 @@ def subscribe_context(event: dict[str, Any]) -> str | None:
     if not isinstance(response, dict) or response.get("interrupted") is True:
         return None
 
-    url = _created_pr_url(response)
+    url = _created_pr_url(response, _resolve_host(host))
     if url is None:
         return (
             "A pull request was just created with `gh pr create`. Call the "
@@ -146,10 +152,11 @@ def _denial_reason(source: str) -> str:
         else "the end of the body"
     )
     return (
-        f"This command posts a GitHub comment without the Claude Code signature "
+        f"This command posts a GitHub comment without an agent signature "
         f"(unsigned body from {source}). ghark treats unsigned comments from the "
         f"reviewer's account as new review requests, so this session would wake "
-        f"on its own reply. Append this line to {where} and run it again:\n\n"
+        f"on its own reply. Append this line (or {AGENT_MARKER}) to {where} "
+        f"and run it again:\n\n"
         f"{SIGNATURE_LINE}"
     )
 
@@ -512,12 +519,33 @@ def _is_operator(token: str) -> bool:
     return bool(token) and set(token) <= _SEPARATORS
 
 
-def _created_pr_url(response: dict[str, Any]) -> str | None:
+def _resolve_host(host: str | None) -> str:
+    raw = (
+        host
+        if host is not None
+        else (
+            os.environ.get("GHARK_HOST", "").strip()
+            or os.environ.get("GH_HOST", "").strip()
+        )
+    )
+    if not raw:
+        return DEFAULT_GITHUB_HOST
+    try:
+        return validate_github_host(raw)
+    except ValueError:
+        return DEFAULT_GITHUB_HOST
+
+
+def _created_pr_url(response: dict[str, Any], host: str) -> str | None:
     """The last PR URL ``gh pr create`` printed on stdout, if any."""
     stdout = response.get("stdout")
     if not isinstance(stdout, str):
         return None
-    urls = _PR_URL.findall(stdout)
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9+.:/-])https?://(?i:{re.escape(host)})"
+        r"/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*(?![A-Za-z0-9])"
+    )
+    urls = pattern.findall(stdout)
     return urls[-1] if urls else None
 
 
@@ -609,4 +637,3 @@ _API_VALUE_FLAGS = frozenset(
 _PR_CREATE = re.compile(
     r"\bgh\s+(?:(?:-R(?:\s+|=)?|--repo[\s=])\S+\s+)?pr\s+(?:create|new)\b"
 )
-_PR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")

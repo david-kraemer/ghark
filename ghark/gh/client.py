@@ -15,6 +15,7 @@ from graphql_query import Operation
 
 from ..config import package_version
 from ..models import (
+    DEFAULT_GITHUB_HOST,
     AuthoredPullRequest,
     CheckFailure,
     CheckState,
@@ -25,6 +26,7 @@ from ..models import (
     TimelineDetail,
     WatchState,
     parse_utc_iso,
+    validate_github_host,
 )
 from .gql import (
     gql_activity,
@@ -73,12 +75,17 @@ class GitHubClient:
     """Own the HTTP client and read GitHub pull request activity."""
 
     token: str = dataclasses.field(repr=False)
+    host: str = DEFAULT_GITHUB_HOST
+    _graphql_url: str = dataclasses.field(init=False, repr=False)
+    _rest_url: str = dataclasses.field(init=False, repr=False)
     _client: httpx.AsyncClient = dataclasses.field(init=False, repr=False)
     _comment_etags: dict[tuple[PullRequestRef, str], str] = dataclasses.field(
         default_factory=dict, init=False, repr=False
     )
 
     def __post_init__(self) -> None:
+        self.host = validate_github_host(self.host)
+        self._graphql_url, self._rest_url = _api_urls(self.host)
         self._client = httpx.AsyncClient(
             headers={
                 "Authorization": f"Bearer {self.token}",
@@ -346,7 +353,8 @@ class GitHubClient:
     ) -> _GraphqlResponse:
         try:
             response = await self._client.post(
-                _GRAPHQL_URL, json={"query": query.render(), "variables": variables}
+                self._graphql_url,
+                json={"query": query.render(), "variables": variables},
             )
             response.raise_for_status()
             result = response.json()
@@ -376,7 +384,7 @@ class GitHubClient:
         self, pr: PullRequestRef, since: datetime.datetime
     ) -> _CommentPage:
         """Read all review-thread comments newer than the supplied cursor."""
-        url = f"{_REST_URL}/repos/{pr.owner}/{pr.repo}/pulls/{pr.number}/comments"
+        url = f"{self._rest_url}/repos/{pr.owner}/{pr.repo}/pulls/{pr.number}/comments"
         since_iso = _utc_iso(since)
         cache_key = (pr, since_iso)
         etag = self._comment_etags.get(cache_key)
@@ -643,6 +651,12 @@ def _parse_rate_limit_reset(
     raw_reset = (headers.get("X-RateLimit-Reset") or "").strip()
     reset = _parse_nonneg_float(raw_reset) if raw_reset else None
     return max(0.0, reset - current) + 1.0 if reset is not None else None
+
+
+def _api_urls(host: str) -> tuple[str, str]:
+    if host == DEFAULT_GITHUB_HOST:
+        return _GRAPHQL_URL, _REST_URL
+    return f"https://{host}/api/graphql", f"https://{host}/api/v3"
 
 
 _GRAPHQL_URL = "https://api.github.com/graphql"

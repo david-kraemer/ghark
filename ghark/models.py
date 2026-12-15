@@ -7,11 +7,14 @@ import dataclasses
 import datetime
 import enum
 import re
+import socket
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, ClassVar, Self, TypeAlias, TypeVar
 
 __all__ = [
+    "AGENT_MARKER",
     "CLAUDE_SIGNATURE",
+    "DEFAULT_GITHUB_HOST",
     "DEFAULT_WAKE_TRIGGERS",
     "MAX_BODY_CHARS",
     "ActivityDetail",
@@ -51,11 +54,14 @@ __all__ = [
     "normalize_reviewers",
     "parse_utc_iso",
     "parse_wake_triggers",
+    "validate_github_host",
     "validate_session_id",
 ]
 
 
 # --- Core domain records ------------------------------------------------------
+
+DEFAULT_GITHUB_HOST = "github.com"
 
 
 @dataclasses.dataclass(frozen=True, slots=True, eq=False)
@@ -87,12 +93,23 @@ class PullRequestRef:
         return f"{self.owner}/{self.repo}#{self.number}"
 
     @classmethod
-    def from_input(cls, value: str) -> Self:
+    def from_input(cls, value: str, *, host: str = DEFAULT_GITHUB_HOST) -> Self:
+        expected_host = validate_github_host(host)
         text = value.strip()
-        if (match := _PR_URL.fullmatch(text)) or (match := _PR_REF.fullmatch(text)):
+        if match := _PR_REF.fullmatch(text):
             owner, repo, number = match.groups()
             return cls(owner, repo, int(number))
-        raise ValueError("Use a GitHub PR URL or OWNER/REPO#NUMBER.")
+        if match := _PR_URL.fullmatch(text):
+            url_host, owner, repo, number = match.groups()
+            if url_host.lower() == expected_host:
+                return cls(owner, repo, int(number))
+            raise ValueError(
+                f"PR URL host {url_host!r} does not match configured GitHub host "
+                f"{expected_host!r}."
+            )
+        if expected_host == DEFAULT_GITHUB_HOST:
+            raise ValueError("Use a GitHub PR URL or OWNER/REPO#NUMBER.")
+        raise ValueError(f"Use a {expected_host} PR URL or OWNER/REPO#NUMBER.")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1011,6 +1028,7 @@ ActivityDetail: TypeAlias = (
 # --- Shared pure utilities ----------------------------------------------------
 
 
+AGENT_MARKER = "<!-- ghark:agent -->"
 CLAUDE_SIGNATURE = "Generated with [Claude Code]"
 MAX_BODY_CHARS = 8_000
 
@@ -1108,18 +1126,35 @@ def bound_diff_hunk(hunk: str, *, max_lines: int = 20, max_chars: int = 2_000) -
 
 
 def contains_agent_signature(text: str) -> bool:
-    """Whether ``CLAUDE_SIGNATURE`` appears anywhere in ``text``."""
-    return CLAUDE_SIGNATURE.lower() in text.lower()
+    """Whether an agent signature marker appears anywhere in ``text``."""
+    lowered = text.lower()
+    return any(marker in lowered for marker in _AGENT_SIGNATURES)
 
 
 def has_agent_signature(text: str) -> bool:
-    """Whether ``CLAUDE_SIGNATURE`` is on the last non-empty, non-quoted line."""
+    """Whether an agent signature marker is on the last non-empty, non-quoted line."""
     for line in reversed(text.splitlines()):
         stripped = line.strip()
         if not stripped or stripped.startswith(">"):
             continue
         return contains_agent_signature(stripped)
     return False
+
+
+def validate_github_host(host: str) -> str:
+    """Normalize and validate a GitHub hostname (e.g. ``github.com``)."""
+    if not isinstance(host, str):
+        raise ValueError("GitHub host must be a hostname string.")
+    normalized = host.strip().lower()
+    tld = normalized.rsplit(".", 1)[-1]
+    valid_syntax = len(normalized) <= 253 and bool(_GITHUB_HOST.fullmatch(normalized))
+    valid_tld = any("a" <= ch <= "z" for ch in tld)
+    if not valid_syntax or not valid_tld or _is_ipv4_literal(normalized):
+        raise ValueError(
+            f"Invalid GitHub host {host!r}; expected a bare DNS hostname "
+            f"such as {DEFAULT_GITHUB_HOST!r}."
+        )
+    return normalized
 
 
 def is_valid_session_id(session: str) -> bool:
@@ -1201,6 +1236,14 @@ def _is_newer_edit_iso(edit_iso: str, prev_iso: str | None) -> bool:
         return edit_iso > prev_iso
 
 
+def _is_ipv4_literal(host: str) -> bool:
+    try:
+        socket.inet_aton(host)
+    except OSError:
+        return False
+    return True
+
+
 def _keep_known(current: _EnumT, previous: _EnumT, unknown: _EnumT) -> _EnumT:
     return previous if current is unknown and previous is not unknown else current
 
@@ -1235,11 +1278,14 @@ _LIFECYCLE_TRIGGERS: dict[ActivityKind, WakeTrigger] = {
     ActivityKind.MERGED: WakeTrigger.MERGED,
     ActivityKind.REOPENED: WakeTrigger.REOPENED,
 }
+_AGENT_SIGNATURES = (CLAUDE_SIGNATURE.lower(), AGENT_MARKER.lower())
 _BODY_TRUNCATED = "\n… [truncated]"
+_DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_GITHUB_HOST = re.compile(rf"^{_DNS_LABEL}(?:\.{_DNS_LABEL})+$", re.ASCII)
 _SESSION_ID = re.compile(r"[\w-]{1,128}", re.ASCII)
 _SLUG = re.compile(r"[A-Za-z0-9_.-]+")
 _PR_URL = re.compile(
-    r"^https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9]\d*)"
+    r"^https?://([^/?#]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9]\d*)"
     r"(?:/(?:files|commits(?:/[0-9a-fA-F]+)?|checks))?/?(?:\?[^#]*)?(?:#.*)?$"
 )
 _PR_REF = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([1-9]\d*)$")
