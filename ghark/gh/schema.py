@@ -33,9 +33,9 @@ from ..models import (
     PullRequestRef,
     PullRequestSnapshot,
     PullRequestStatus,
-    ReviewComment,
     ReviewDetail,
     ReviewState,
+    ThreadCommentDetail,
     TimelineDetail,
     coerce_enum,
     parse_utc_iso,
@@ -137,12 +137,12 @@ def gql_parse_errors(raw_errors: Any) -> tuple["GraphqlError", ...]:
 
 def rest_parse_review_comments(
     records: Sequence[Any], *, pr: PullRequestRef | None = None
-) -> tuple[ReviewComment, ...]:
+) -> tuple[ThreadCommentDetail, ...]:
     """Project REST review comments, skipping malformed records with a warning."""
     parsed = _parse_items(
         _ReviewCommentNode.model_validate, records, label="review comment", pr=pr
     )
-    return tuple(item.to_comment() for item in parsed)
+    return tuple(item.to_detail() for item in parsed)
 
 
 def tolerant_enum(
@@ -425,18 +425,18 @@ class _ReviewCommentNode(_WireModel):
     in_reply_to_id: _OptInt = None
     html_url: _Str = ""
 
-    def to_comment(self) -> ReviewComment:
-        return ReviewComment(
+    def to_detail(self) -> ThreadCommentDetail:
+        return ThreadCommentDetail(
             comment_id=self.id,
-            created_at=self.created_at,
             body=self.body,
             actor=self.actor,
             review_id=self.pull_request_review_id,
+            in_reply_to_id=self.in_reply_to_id,
             path=self.path,
             line=self.line if self.line is not None else self.original_line,
             diff_hunk=self.diff_hunk,
-            in_reply_to_id=self.in_reply_to_id,
             url=self.html_url,
+            created_at=self.created_at,
         )
 
 

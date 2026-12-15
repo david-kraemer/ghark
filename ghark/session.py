@@ -7,7 +7,6 @@ from collections.abc import Iterable
 from .models import (
     ActivityEvent,
     ActivityKind,
-    Baseline,
     PendingBatch,
     PollResult,
     PullRequestRef,
@@ -45,12 +44,11 @@ class SessionState:
         self._committed = dict(self._watches)
         self._pending = collections.deque(maxlen=self.max_pending)
 
-    def subscribe(self, pr: PullRequestRef, baseline: Baseline) -> bool:
-        if pr in self._watches:
+    def subscribe(self, watch: WatchState) -> bool:
+        if watch.pr in self._watches:
             return False
-        watch = baseline.watch(pr)
-        self._watches[pr] = watch
-        self._committed.setdefault(pr, watch)
+        self._watches[watch.pr] = watch
+        self._committed.setdefault(watch.pr, watch)
         return True
 
     def unsubscribe(self, pr: PullRequestRef) -> bool:

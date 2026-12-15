@@ -17,7 +17,6 @@ __all__ = [
     "ActivityEvent",
     "ActivityKind",
     "AuthoredPullRequest",
-    "Baseline",
     "ChannelMessage",
     "CheckFailure",
     "CheckState",
@@ -33,7 +32,6 @@ __all__ = [
     "PullRequestRef",
     "PullRequestSnapshot",
     "PullRequestStatus",
-    "ReviewComment",
     "ReviewDetail",
     "ReviewState",
     "ThreadCommentDetail",
@@ -200,6 +198,27 @@ class WatchState:
         if self.review_cursor < self.subscribed_at:
             raise ValueError("Review cursor cannot predate the subscription.")
 
+    @classmethod
+    def initial(
+        cls,
+        pr: PullRequestRef,
+        snapshot: PullRequestSnapshot,
+        timeline_cursor: str | None,
+        review_cursor: datetime.datetime,
+        *,
+        pending_review_ids: frozenset[int] = frozenset(),
+        updated_at: str = "",
+    ) -> Self:
+        return cls(
+            pr=pr,
+            snapshot=snapshot,
+            timeline_cursor=timeline_cursor,
+            review_cursor=review_cursor,
+            subscribed_at=review_cursor,
+            pending_review_ids=pending_review_ids,
+            updated_at=updated_at,
+        )
+
     def events_from(
         self, result: PollResult, reviewers: frozenset[str]
     ) -> Iterator[ActivityEvent]:
@@ -217,20 +236,16 @@ class WatchState:
         events = [
             *(ActivityEvent.from_timeline(self.pr, reconciled, e) for e in timeline),
             *(ActivityEvent(self.pr, reconciled, change) for change in changes),
-            *(
-                ActivityEvent.from_review_comment(self.pr, reconciled, c)
-                for c in new_comments
-            ),
+            *(ActivityEvent(self.pr, reconciled, c.bounded()) for c in new_comments),
         ]
         return (event.for_reviewers(reviewers) for event in events)
 
-    def _is_new_review_comment(self, comment: ReviewComment) -> bool:
+    def _is_new_review_comment(self, comment: ThreadCommentDetail) -> bool:
         if comment.comment_id in self.seen_comment_ids:
             return False
         return (
-            comment.created_at >= self.subscribed_at
-            or comment.review_id in self.pending_review_ids
-        )
+            comment.created_at is not None and comment.created_at >= self.subscribed_at
+        ) or comment.review_id in self.pending_review_ids
 
     def after_poll(self, result: PollResult) -> Self:
         seen = self.seen_comment_ids.union(c.comment_id for c in result.review_comments)
@@ -252,32 +267,12 @@ class WatchState:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class Baseline:
-    snapshot: PullRequestSnapshot
-    timeline_cursor: str | None
-    review_cursor: datetime.datetime
-    pending_review_ids: frozenset[int] = frozenset()
-    updated_at: str = ""
-
-    def watch(self, pr: PullRequestRef) -> WatchState:
-        return WatchState(
-            pr=pr,
-            snapshot=self.snapshot,
-            timeline_cursor=self.timeline_cursor,
-            review_cursor=self.review_cursor,
-            subscribed_at=self.review_cursor,
-            pending_review_ids=self.pending_review_ids,
-            updated_at=self.updated_at,
-        )
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
 class PollResult:
     snapshot: PullRequestSnapshot
     timeline_cursor: str | None
     review_cursor: datetime.datetime
     timeline_entries: tuple[TimelineDetail, ...]
-    review_comments: tuple[ReviewComment, ...]
+    review_comments: tuple[ThreadCommentDetail, ...]
     failed_checks: tuple[CheckFailure, ...] = ()
     updated_at: str = ""
 
@@ -300,24 +295,6 @@ class ActivityEvent:
         if not isinstance(entry, TimelineDetail):
             raise TypeError("Timeline entry must be a TimelineDetail.")
         return cls(pr, snapshot, entry.bounded())
-
-    @classmethod
-    def from_review_comment(
-        cls, pr: PullRequestRef, snapshot: PullRequestSnapshot, comment: ReviewComment
-    ) -> Self:
-        detail = ThreadCommentDetail(
-            comment_id=comment.comment_id,
-            body=bound_body(comment.body) if comment.body.strip() else "",
-            actor=comment.actor,
-            signed=has_agent_signature(comment.body),
-            review_id=comment.review_id,
-            in_reply_to_id=comment.in_reply_to_id,
-            path=comment.path,
-            line=comment.line,
-            diff_hunk=bound_diff_hunk(comment.diff_hunk) if comment.diff_hunk else "",
-            url=comment.url,
-        )
-        return cls(pr, snapshot, detail)
 
     def for_reviewers(self, reviewers: frozenset[str]) -> Self:
         """Mark the event actionable when it is an unsigned reviewer request."""
@@ -438,26 +415,6 @@ class CheckFailure:
         if self.url:
             result["url"] = self.url
         return result
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class ReviewComment:
-    comment_id: int
-    created_at: datetime.datetime
-    body: str
-    actor: str
-    review_id: int | None = None
-    path: str = ""
-    line: int | None = None
-    diff_hunk: str = ""
-    in_reply_to_id: int | None = None
-    url: str = ""
-
-    def __post_init__(self) -> None:
-        if type(self.comment_id) is not int or self.comment_id < 1:
-            raise ValueError("Review comment ID must be positive.")
-        if self.created_at.utcoffset() is None:
-            raise ValueError("Review comment time must include a timezone.")
 
 
 # --- Enums --------------------------------------------------------------------
@@ -623,7 +580,7 @@ class ReviewDetail(_BodyDetail):
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class ThreadCommentDetail(_Detail):
+class ThreadCommentDetail(_BodyDetail):
     kind: ClassVar[ActivityKind] = ActivityKind.THREAD_COMMENT
     comment_id: int
     body: str = ""
@@ -635,10 +592,21 @@ class ThreadCommentDetail(_Detail):
     line: int | None = None
     diff_hunk: str = ""
     url: str = ""
+    created_at: datetime.datetime | None = None
 
     def __post_init__(self) -> None:
         if type(self.comment_id) is not int or self.comment_id < 1:
             raise ValueError("Thread comment ID must be positive.")
+        if self.created_at is not None and self.created_at.utcoffset() is None:
+            raise ValueError("Review comment time must include a timezone.")
+
+    def bounded(self) -> Self:
+        return dataclasses.replace(
+            self,
+            body=bound_body(self.body) if self.body.strip() else "",
+            signed=self.signed or has_agent_signature(self.body),
+            diff_hunk=bound_diff_hunk(self.diff_hunk) if self.diff_hunk else "",
+        )
 
     def is_actionable(self, reviewers: frozenset[str]) -> bool:
         return _is_reviewer_request(self.actor, self.body, self.signed, reviewers)

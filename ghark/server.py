@@ -209,15 +209,15 @@ class SessionService:
         if not self.state.reviewers:
             viewer = await self.github.viewer_login()
             self.state.set_default_reviewers(frozenset({viewer.lower()}))
-        baseline = await self.github.baseline(pr)
-        if not self.state.subscribe(pr, baseline):
+        watch = await self.github.baseline(pr)
+        if not self.state.subscribe(watch):
             return {"status": "already_subscribed", "pr": str(pr)}
         self._save_change()
         return {
             "status": "subscribed",
             "pr": str(pr),
-            "title": baseline.snapshot.title,
-            "url": baseline.snapshot.url,
+            "title": watch.snapshot.title,
+            "url": watch.snapshot.url,
             "baseline": "Current activity was not replayed.",
             "reviewers": sorted(self.state.reviewers),
         }

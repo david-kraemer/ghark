@@ -85,10 +85,14 @@ class PullRequestReferenceTests(unittest.TestCase):
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         state = ghark.session.SessionState()
         self.assertTrue(
-            state.subscribe(upper, ghark.models.Baseline(_snapshot(), None, cursor))
+            state.subscribe(
+                ghark.models.WatchState.initial(upper, _snapshot(), None, cursor)
+            )
         )
         self.assertFalse(
-            state.subscribe(lower, ghark.models.Baseline(_snapshot(), None, cursor))
+            state.subscribe(
+                ghark.models.WatchState.initial(lower, _snapshot(), None, cursor)
+            )
         )
         self.assertIsNotNone(state.watch(lower))
         self.assertTrue(state.unsubscribe(lower))
@@ -423,9 +427,8 @@ class DomainRecordTests(unittest.TestCase):
             "```\n\n" + ("Extra context explaining why this matters. " * 6)
         )
         long_hunk = "\n".join(f"+line {i}" for i in range(1, 30))
-        comment = ghark.models.ReviewComment(
+        comment = ghark.models.ThreadCommentDetail(
             comment_id=42,
-            created_at=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
             body=long_body,
             actor="reviewer",
             review_id=99,
@@ -434,10 +437,11 @@ class DomainRecordTests(unittest.TestCase):
             diff_hunk=long_hunk,
             in_reply_to_id=17,
             url="https://github.com/owner/repo/pull/12#discussion_r42",
+            created_at=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
         )
 
-        event = ghark.models.ActivityEvent.from_review_comment(
-            pr, _snapshot(), comment
+        event = ghark.models.ActivityEvent(
+            pr, _snapshot(), comment.bounded()
         ).for_reviewers(frozenset({"reviewer"}))
         payload = event.as_dict()
         (message,) = ghark.models.ChannelMessage.from_events((event,))
@@ -455,6 +459,7 @@ class DomainRecordTests(unittest.TestCase):
             "https://github.com/owner/repo/pull/12#discussion_r42",
         )
         self.assertTrue(payload["actionable"])
+        self.assertNotIn("created_at", payload)
         self.assertNotIn("review_state", payload)
         self.assertNotIn("failed_checks", payload)
 
@@ -464,11 +469,20 @@ class DomainRecordTests(unittest.TestCase):
         self.assertNotIn("ghark/models.py", message.content)
         self.assertNotIn(long_body, message.content)
 
-    def test_review_comment_rejects_bool_or_non_positive_id(self) -> None:
+    def test_thread_comment_rejects_bad_id_or_naive_created_at(self) -> None:
         now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         for bad_id in (0, -1, True, False):
             with self.subTest(comment_id=bad_id), self.assertRaises(ValueError):
-                ghark.models.ReviewComment(bad_id, now, "note", "alice")
+                ghark.models.ThreadCommentDetail(
+                    comment_id=bad_id, body="note", actor="alice", created_at=now
+                )
+        with self.assertRaises(ValueError):
+            ghark.models.ThreadCommentDetail(
+                comment_id=1,
+                body="note",
+                actor="alice",
+                created_at=datetime.datetime(2026, 1, 1),
+            )
 
     def test_review_and_comment_as_dict_fields(self) -> None:
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
@@ -663,8 +677,7 @@ class SessionStateTests(unittest.TestCase):
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         state = ghark.session.SessionState()
         state.subscribe(
-            pr,
-            ghark.models.Baseline(snapshot, "start", cursor),
+            ghark.models.WatchState.initial(pr, snapshot, "start", cursor),
         )
         watch = state.watch(pr)
         self.assertIsNotNone(watch)
@@ -694,7 +707,9 @@ class SessionStateTests(unittest.TestCase):
             ghark.models.PullRequestRef("owner", "Repo", 2),
             ghark.models.PullRequestRef("alpha", "repo", 1),
         ):
-            state.subscribe(pr, ghark.models.Baseline(_snapshot(), None, cursor))
+            state.subscribe(
+                ghark.models.WatchState.initial(pr, _snapshot(), None, cursor)
+            )
 
         expected = ["alpha/repo#1", "owner/Repo#2", "Owner/repo#10"]
         self.assertEqual([str(w.pr) for w in state.subscriptions()], expected)
@@ -705,7 +720,7 @@ class SessionStateTests(unittest.TestCase):
         snapshot = _snapshot()
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         state = ghark.session.SessionState()
-        state.subscribe(pr, ghark.models.Baseline(snapshot, None, cursor))
+        state.subscribe(ghark.models.WatchState.initial(pr, snapshot, None, cursor))
         watch = state.watch(pr)
         state.unsubscribe(pr)
         result = ghark.models.PollResult(
@@ -726,16 +741,22 @@ class SessionStateTests(unittest.TestCase):
         snapshot = _snapshot()
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         state = ghark.session.SessionState()
-        state.subscribe(pr, ghark.models.Baseline(snapshot, None, cursor))
-        first = ghark.models.ReviewComment(
-            1, cursor + datetime.timedelta(seconds=10), "Rename this.", "alice"
+        state.subscribe(ghark.models.WatchState.initial(pr, snapshot, None, cursor))
+        first = ghark.models.ThreadCommentDetail(
+            comment_id=1,
+            body="Rename this.",
+            actor="alice",
+            created_at=cursor + datetime.timedelta(seconds=10),
         )
-        second = ghark.models.ReviewComment(
-            2, cursor + datetime.timedelta(seconds=70), "And this.", "bob"
+        second = ghark.models.ThreadCommentDetail(
+            comment_id=2,
+            body="And this.",
+            actor="bob",
+            created_at=cursor + datetime.timedelta(seconds=70),
         )
 
         def poll(
-            seconds: int, *comments: ghark.models.ReviewComment
+            seconds: int, *comments: ghark.models.ThreadCommentDetail
         ) -> tuple[ghark.models.ActivityEvent, ...]:
             watch = state.watch(pr)
             assert watch is not None
@@ -762,9 +783,8 @@ class SessionStateTests(unittest.TestCase):
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         state = ghark.session.SessionState()
         state.subscribe(
-            pr,
-            ghark.models.Baseline(
-                snapshot, None, cursor, pending_review_ids=frozenset({50})
+            ghark.models.WatchState.initial(
+                pr, snapshot, None, cursor, pending_review_ids=frozenset({50})
             ),
         )
         watch = state.watch(pr)
@@ -777,9 +797,21 @@ class SessionStateTests(unittest.TestCase):
             timeline_entries=(),
             review_comments=(
                 # Drafted in a review that was pending at subscription.
-                ghark.models.ReviewComment(1, before, "Drafted.", "alice", 50),
+                ghark.models.ThreadCommentDetail(
+                    comment_id=1,
+                    body="Drafted.",
+                    actor="alice",
+                    review_id=50,
+                    created_at=before,
+                ),
                 # An edit to a comment from a review submitted earlier.
-                ghark.models.ReviewComment(2, before, "Edited.", "alice", 40),
+                ghark.models.ThreadCommentDetail(
+                    comment_id=2,
+                    body="Edited.",
+                    actor="alice",
+                    review_id=40,
+                    created_at=before,
+                ),
             ),
         )
 
@@ -796,13 +828,14 @@ class SessionStateTests(unittest.TestCase):
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         snapshot = _snapshot()
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
-        watch = ghark.models.Baseline(
+        watch = ghark.models.WatchState.initial(
+            pr,
             snapshot,
             "c0",
             cursor,
             pending_review_ids=frozenset({50, 60}),
             updated_at="2026-01-01T00:00:00Z",
-        ).watch(pr)
+        )
         self.assertEqual(watch.updated_at, "2026-01-01T00:00:00Z")
 
         after_first = watch.after_poll(
@@ -818,8 +851,12 @@ class SessionStateTests(unittest.TestCase):
                     ),
                 ),
                 review_comments=(
-                    ghark.models.ReviewComment(
-                        1, cursor, "Inline comment.", "reviewer", review_id=60
+                    ghark.models.ThreadCommentDetail(
+                        comment_id=1,
+                        body="Inline comment.",
+                        actor="reviewer",
+                        review_id=60,
+                        created_at=cursor,
                     ),
                 ),
                 updated_at="2026-01-01T00:01:00Z",
@@ -857,7 +894,7 @@ class SessionStateTests(unittest.TestCase):
         )
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         state = ghark.session.SessionState()
-        state.subscribe(pr, ghark.models.Baseline(clean, None, cursor))
+        state.subscribe(ghark.models.WatchState.initial(pr, clean, None, cursor))
 
         def poll(
             seconds: int, snapshot: ghark.models.PullRequestSnapshot
@@ -909,7 +946,7 @@ class SessionStateTests(unittest.TestCase):
         )
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         state = ghark.session.SessionState()
-        state.subscribe(pr, ghark.models.Baseline(blocked, None, cursor))
+        state.subscribe(ghark.models.WatchState.initial(pr, blocked, None, cursor))
 
         def poll(
             seconds: int, snapshot: ghark.models.PullRequestSnapshot
@@ -960,7 +997,7 @@ class SessionStateTests(unittest.TestCase):
         )
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         state = ghark.session.SessionState()
-        state.subscribe(pr, ghark.models.Baseline(passing, None, cursor))
+        state.subscribe(ghark.models.WatchState.initial(pr, passing, None, cursor))
 
         def poll(
             seconds: int,
@@ -1364,8 +1401,10 @@ class GitHubProjectionTests(unittest.TestCase):
             comment.url, "https://github.com/owner/repo/pull/12#discussion_r42"
         )
         self.assertEqual(comment.diff_hunk, long_hunk)
-        event = ghark.models.ActivityEvent.from_review_comment(
-            ghark.models.PullRequestRef("owner", "repo", 12), _snapshot(), comment
+        event = ghark.models.ActivityEvent(
+            ghark.models.PullRequestRef("owner", "repo", 12),
+            _snapshot(),
+            comment.bounded(),
         )
         assert isinstance(event.detail, ghark.models.ThreadCommentDetail)
         self.assertEqual(
@@ -1514,11 +1553,17 @@ class GraphQLQueryTests(unittest.TestCase):
     def test_batch_activity_query_syntax(self) -> None:
         now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         watches = [
-            ghark.models.Baseline(_snapshot(), "cur0", now).watch(
-                ghark.models.PullRequestRef("org-a", "repo-a", 10)
+            ghark.models.WatchState.initial(
+                ghark.models.PullRequestRef("org-a", "repo-a", 10),
+                _snapshot(),
+                "cur0",
+                now,
             ),
-            ghark.models.Baseline(_snapshot(), None, now).watch(
-                ghark.models.PullRequestRef("org-b", "repo-b", 20)
+            ghark.models.WatchState.initial(
+                ghark.models.PullRequestRef("org-b", "repo-b", 20),
+                _snapshot(),
+                None,
+                now,
             ),
         ]
         operation, variables = ghark.gh.gql.gql_batch_activity(watches)
@@ -1573,8 +1618,11 @@ class GraphQLQueryTests(unittest.TestCase):
     def test_batch_activity_query_is_compact_and_fresh(self) -> None:
         now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         watches = [
-            ghark.models.Baseline(_snapshot(), f"cur{idx}", now).watch(
-                ghark.models.PullRequestRef("org", "repo", idx + 1)
+            ghark.models.WatchState.initial(
+                ghark.models.PullRequestRef("org", "repo", idx + 1),
+                _snapshot(),
+                f"cur{idx}",
+                now,
             )
             for idx in range(20)
         ]
@@ -1953,7 +2001,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         try:
             baseline = await client.baseline(pr)
-            watch = baseline.watch(pr)
+            watch = baseline
             first = await client.observation(watch)
             watch = watch.after_poll(first)
             second = await client.observation(watch)
@@ -2079,8 +2127,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         client = await _mock_client(respond)
         try:
-            baseline = await client.baseline(pr)
-            watch = baseline.watch(pr)
+            watch = await client.baseline(pr)
             self.assertEqual(queries, ["PullRequest"])
 
             # SUCCESS poll does NOT query failed checks.
@@ -2196,8 +2243,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         client = await _mock_client(respond)
         try:
-            baseline = await client.baseline(pr)
-            watch = baseline.watch(pr)
+            watch = await client.baseline(pr)
             self.assertEqual(watch.pending_review_ids, frozenset({50}))
 
             # Unchanged updatedAt >= 1s older than server_now skips REST even when
@@ -2319,8 +2365,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         client = await _mock_client(respond)
         try:
-            baseline = await client.baseline(pr)
-            watch = baseline.watch(pr)
+            watch = await client.baseline(pr)
             t0 = datetime.datetime(2026, 1, 1, 0, 0, 10, tzinfo=datetime.UTC)
             self.assertEqual(watch.review_cursor, t0)
 
@@ -2420,12 +2465,13 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             )
 
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
-        watch = ghark.models.Baseline(
+        watch = ghark.models.WatchState.initial(
+            pr,
             _snapshot(),
             "c0",
             datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
             updated_at="2026-01-01T00:00:00Z",
-        ).watch(pr)
+        )
         client = await _mock_client(respond)
         try:
             with self.assertLogs("ghark", "WARNING") as logs:
@@ -2475,9 +2521,9 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         prs = [ghark.models.PullRequestRef("owner", "repo", n) for n in (1, 2, 3)]
         watches = [
-            ghark.models.Baseline(
-                _snapshot(), f"c{pr.number}", cursor, updated_at=updated_at
-            ).watch(pr)
+            ghark.models.WatchState.initial(
+                pr, _snapshot(), f"c{pr.number}", cursor, updated_at=updated_at
+            )
             for pr in prs
         ]
 
@@ -2596,12 +2642,12 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         pr_idle = ghark.models.PullRequestRef("owner", "repo", 1)
         pr_busy = ghark.models.PullRequestRef("owner", "repo", 2)
         watches = [
-            ghark.models.Baseline(
-                _snapshot(), "idle-c0", cursor, updated_at=updated_at
-            ).watch(pr_idle),
-            ghark.models.Baseline(
-                _snapshot(), "busy-c0", cursor, updated_at=updated_at
-            ).watch(pr_busy),
+            ghark.models.WatchState.initial(
+                pr_idle, _snapshot(), "idle-c0", cursor, updated_at=updated_at
+            ),
+            ghark.models.WatchState.initial(
+                pr_busy, _snapshot(), "busy-c0", cursor, updated_at=updated_at
+            ),
         ]
 
         client = await _mock_client(respond)
@@ -2679,12 +2725,14 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         pr_bad = ghark.models.PullRequestRef("owner", "repo", 2)
         state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
         state.subscribe(
-            pr_ok,
-            ghark.models.Baseline(_snapshot(), "c0", cursor, updated_at=updated_at),
+            ghark.models.WatchState.initial(
+                pr_ok, _snapshot(), "c0", cursor, updated_at=updated_at
+            ),
         )
         state.subscribe(
-            pr_bad,
-            ghark.models.Baseline(_snapshot(), "c0", cursor, updated_at=updated_at),
+            ghark.models.WatchState.initial(
+                pr_bad, _snapshot(), "c0", cursor, updated_at=updated_at
+            ),
         )
 
         client = await _mock_client(respond)
@@ -2722,9 +2770,9 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         pr1 = ghark.models.PullRequestRef("owner", "repo", 2)
         updated_at = "2026-01-01T00:00:00Z"
         watches = [
-            ghark.models.Baseline(
-                _snapshot(), "c0", cursor, updated_at=updated_at
-            ).watch(pr)
+            ghark.models.WatchState.initial(
+                pr, _snapshot(), "c0", cursor, updated_at=updated_at
+            )
             for pr in (pr0, pr1)
         ]
 
@@ -2833,9 +2881,9 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         prs = [ghark.models.PullRequestRef("owner", "repo", n) for n in (1, 2, 3)]
         watches = [
-            ghark.models.Baseline(
-                _snapshot(), f"c{pr.number}", cursor, updated_at=updated_at
-            ).watch(pr)
+            ghark.models.WatchState.initial(
+                pr, _snapshot(), f"c{pr.number}", cursor, updated_at=updated_at
+            )
             for pr in prs
         ]
 
@@ -2970,9 +3018,9 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         server_date = "Thu, 01 Jan 2026 00:00:00 GMT"
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
-        watch = ghark.models.Baseline(
-            _snapshot(), "c0", cursor, updated_at="2026-01-01T00:00:00Z"
-        ).watch(pr)
+        watch = ghark.models.WatchState.initial(
+            pr, _snapshot(), "c0", cursor, updated_at="2026-01-01T00:00:00Z"
+        )
 
         cases: list[tuple[str, httpx.Response, float | None, bool, bool]] = [
             (
@@ -3113,9 +3161,9 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         prs = [ghark.models.PullRequestRef("owner", "repo", n) for n in (1, 2, 3)]
         watches = [
-            ghark.models.Baseline(
-                _snapshot(), "c0", cursor, updated_at="2026-01-01T00:00:00Z"
-            ).watch(pr)
+            ghark.models.WatchState.initial(
+                pr, _snapshot(), "c0", cursor, updated_at="2026-01-01T00:00:00Z"
+            )
             for pr in prs
         ]
 
@@ -3202,9 +3250,9 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         prs = [ghark.models.PullRequestRef("owner", "repo", n) for n in (1, 2, 3, 4)]
         watches = [
-            ghark.models.Baseline(
-                _snapshot(), "c0", cursor, updated_at="2026-01-01T00:00:00Z"
-            ).watch(pr)
+            ghark.models.WatchState.initial(
+                pr, _snapshot(), "c0", cursor, updated_at="2026-01-01T00:00:00Z"
+            )
             for pr in prs
         ]
         return prs, watches
@@ -3391,9 +3439,9 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_pagination_non_advancing_cursor_and_null_error_message(self) -> None:
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
-        watch = ghark.models.Baseline(
-            _snapshot(), "c0", cursor, updated_at="2026-01-01T00:00:00Z"
-        ).watch(pr)
+        watch = ghark.models.WatchState.initial(
+            pr, _snapshot(), "c0", cursor, updated_at="2026-01-01T00:00:00Z"
+        )
 
         # GraphQL error with {"message": None} raises GitHubError, not TypeError.
         null_msg_client = await _mock_client(
@@ -3622,7 +3670,9 @@ class RecordedGitHubTests(unittest.IsolatedAsyncioTestCase):
             status=ghark.models.PullRequestStatus.OPEN,
         )
         state.subscribe(
-            self.PR, ghark.models.Baseline(open_snapshot, None, self.SUBSCRIBED_AT)
+            ghark.models.WatchState.initial(
+                self.PR, open_snapshot, None, self.SUBSCRIBED_AT
+            )
         )
         watch = state.watch(self.PR)
         assert watch is not None
@@ -3661,16 +3711,14 @@ class RecordedPendingReviewTests(unittest.IsolatedAsyncioTestCase):
         state = ghark.session.SessionState(reviewers=frozenset({"david-kraemer"}))
         client = await _mock_client(respond)
         try:
-            baseline = await client.baseline(self.PR)
-            state.subscribe(self.PR, baseline)
-            watch = state.watch(self.PR)
-            assert watch is not None
+            watch = await client.baseline(self.PR)
+            state.subscribe(watch)
             result = await client.observation(watch)
         finally:
             await client.close()
         events = state.record_poll(watch, result)
 
-        self.assertEqual(baseline.pending_review_ids, frozenset({5697166279}))
+        self.assertEqual(watch.pending_review_ids, frozenset({5697166279}))
         self.assertEqual(
             [(event.kind, event.summary, event.actionable) for event in events],
             [
@@ -3728,6 +3776,15 @@ class ReviewerRequestTests(unittest.TestCase):
         assert isinstance(signed_event.detail, ghark.models.CommentDetail)
         self.assertLessEqual(len(signed_event.detail.body), ghark.models.MAX_BODY_CHARS)
         self.assertTrue(signed_event.detail.body.endswith("\n… [truncated]"))
+
+        signed_thread = _event("THREAD_COMMENT", signed, "reviewer")
+        self.assertFalse(signed_thread.actionable)
+        self.assertFalse(signed_thread.for_reviewers(self.REVIEWERS).actionable)
+        assert isinstance(signed_thread.detail, ghark.models.ThreadCommentDetail)
+        self.assertLessEqual(
+            len(signed_thread.detail.body), ghark.models.MAX_BODY_CHARS
+        )
+        self.assertTrue(signed_thread.detail.body.endswith("\n… [truncated]"))
 
         unsigned_event = _event("COMMENT", prefix, "reviewer")
         self.assertTrue(unsigned_event.actionable)
@@ -3857,7 +3914,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
-        state.subscribe(pr, ghark.models.Baseline(_snapshot(), None, cursor))
+        state.subscribe(ghark.models.WatchState.initial(pr, _snapshot(), None, cursor))
         return state
 
     async def test_review_request_raises_the_flag_with_its_pr(self) -> None:
@@ -4066,7 +4123,9 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
 
         state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
         for pr in (pr_active, pr_quiet, pr_merged):
-            state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor))
+            state.subscribe(
+                ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor)
+            )
 
         polled_batches: list[list[ghark.models.PullRequestRef]] = []
 
@@ -4168,7 +4227,9 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         pr_limited = ghark.models.PullRequestRef("owner", "repo", 2)
         state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
         for pr in (pr_active, pr_limited):
-            state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor))
+            state.subscribe(
+                ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor)
+            )
 
         calls = 0
         retry_values = iter([90.0, 10_000.0])
@@ -4314,7 +4375,9 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         pr_missing = ghark.models.PullRequestRef("owner", "repo", 2)
         state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
         for pr in (pr_ok, pr_missing):
-            state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor))
+            state.subscribe(
+                ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor)
+            )
 
         class Partial404GitHub:
             async def viewer_login(self) -> str:
@@ -4440,7 +4503,7 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
         state = ghark.session.SessionState()
-        state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor))
+        state.subscribe(ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor))
 
         fail_viewer = True
         observation_calls = 0
@@ -4513,7 +4576,9 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         pr_limited = ghark.models.PullRequestRef("owner", "repo", 2)
         state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
         for pr in (pr_ok, pr_limited):
-            state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor))
+            state.subscribe(
+                ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor)
+            )
 
         calls = 0
 
@@ -4654,7 +4719,9 @@ class PollerWakeTests(unittest.IsolatedAsyncioTestCase):
         prs = [ghark.models.PullRequestRef("owner", "repo", n) for n in (1, 2, 3)]
         state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
         for pr in prs:
-            state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor))
+            state.subscribe(
+                ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor)
+            )
 
         shared_err = ghark.gh.GitHubError("502 Bad Gateway", transient=True)
 
@@ -5526,7 +5593,9 @@ class SessionStoreTests(unittest.TestCase):
 
         state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
         for pr, cur in ((pr1, "c1-init"), (pr2, "c2-init"), (pr4, "c4-init")):
-            state.subscribe(pr, ghark.models.Baseline(_snapshot(), cur, cursor0))
+            state.subscribe(
+                ghark.models.WatchState.initial(pr, _snapshot(), cur, cursor0)
+            )
 
         # PR #1 gets unread polled activity; cursor advances in _watches only.
         watch1 = state.watch(pr1)
@@ -5572,7 +5641,9 @@ class SessionStoreTests(unittest.TestCase):
 
         # Subscribe PR #3 and unsubscribe PR #4 before draining unread events.
         self.assertTrue(
-            state.subscribe(pr3, ghark.models.Baseline(_snapshot(), "c3-init", cursor1))
+            state.subscribe(
+                ghark.models.WatchState.initial(pr3, _snapshot(), "c3-init", cursor1)
+            )
         )
         self.assertTrue(state.unsubscribe(pr4))
 
@@ -5607,7 +5678,7 @@ class SessionStoreTests(unittest.TestCase):
     ) -> None:
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         pr = ghark.models.PullRequestRef("owner", "repo", 1)
-        watch = ghark.models.Baseline(_snapshot(), "c1", cursor).watch(pr)
+        watch = ghark.models.WatchState.initial(pr, _snapshot(), "c1", cursor)
 
         configured = ghark.session.SessionState(
             reviewers=frozenset({" Explicit ", "", "  "})
@@ -5632,7 +5703,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(state.reviewers, frozenset({"reviewer"}))
         self.assertFalse(state.has_uncommitted_changes())
 
-        state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c0", cursor0))
+        state.subscribe(ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor0))
         self.assertFalse(state.has_uncommitted_changes())
 
         # Poll marks PR terminal (CLOSED); removed from live watches, kept in committed.
@@ -5650,7 +5721,9 @@ class SessionStoreTests(unittest.TestCase):
 
         # Re-subscribing before flush_pending() must keep c0 in committed_watches().
         self.assertTrue(
-            state.subscribe(pr, ghark.models.Baseline(_snapshot(), "c2", cursor2))
+            state.subscribe(
+                ghark.models.WatchState.initial(pr, _snapshot(), "c2", cursor2)
+            )
         )
         self.assertTrue(state.has_uncommitted_changes())
         (committed_before,) = state.committed_watches()
@@ -5982,7 +6055,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
         cursor0 = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
         cursor1 = datetime.datetime(2026, 1, 1, 1, 0, tzinfo=datetime.UTC)
         pr = ghark.models.PullRequestRef("owner", "repo", 1)
-        saved_watch = ghark.models.Baseline(_snapshot(), "c1", cursor0).watch(pr)
+        saved_watch = ghark.models.WatchState.initial(pr, _snapshot(), "c1", cursor0)
         ghark.store.save_session(
             self.state_dir, "s-restart", (saved_watch,), frozenset({"reviewer"})
         )
@@ -6064,8 +6137,10 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
 
             async def baseline(
                 self, target: ghark.models.PullRequestRef
-            ) -> ghark.models.Baseline:
-                return ghark.models.Baseline(_snapshot(), "c0", cursor0)
+            ) -> ghark.models.WatchState:
+                return ghark.models.WatchState.initial(
+                    target, _snapshot(), "c0", cursor0
+                )
 
         state = ghark.session.SessionState()
         server = ghark.server.create_server(
@@ -6289,7 +6364,7 @@ class SessionPersistenceServerTests(unittest.IsolatedAsyncioTestCase):
         cursor0 = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
         cursor1 = datetime.datetime(2026, 1, 1, 0, 5, tzinfo=datetime.UTC)
         pr = ghark.models.PullRequestRef("owner", "repo", 1)
-        saved_watch = ghark.models.Baseline(_snapshot(), "c0", cursor0).watch(pr)
+        saved_watch = ghark.models.WatchState.initial(pr, _snapshot(), "c0", cursor0)
         ghark.store.save_session(
             self.state_dir, "s-iso", (saved_watch,), frozenset({"reviewer"})
         )
@@ -6663,15 +6738,15 @@ def _event(
             ghark.models.ReviewDetail(actor=actor, state=state, body=body),
         )
     elif activity_kind is ghark.models.ActivityKind.THREAD_COMMENT:
-        event = ghark.models.ActivityEvent.from_review_comment(
+        event = ghark.models.ActivityEvent(
             pr,
             snapshot,
-            ghark.models.ReviewComment(
+            ghark.models.ThreadCommentDetail(
                 comment_id=1,
-                created_at=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
                 body=body,
                 actor=actor,
-            ),
+                created_at=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
+            ).bounded(),
         )
     elif activity_kind is ghark.models.ActivityKind.CHECKS:
         event = ghark.models.ActivityEvent(

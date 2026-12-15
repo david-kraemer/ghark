@@ -16,13 +16,12 @@ from graphql_query import Operation
 from ..config import package_version
 from ..models import (
     AuthoredPullRequest,
-    Baseline,
     CheckFailure,
     CheckState,
     PollResult,
     PullRequestRef,
     PullRequestSnapshot,
-    ReviewComment,
+    ThreadCommentDetail,
     TimelineDetail,
     WatchState,
     parse_utc_iso,
@@ -123,16 +122,17 @@ class GitHubClient:
                 raise GitHubError("GitHub pagination cursor did not advance.")
             variables["after"] = next_cursor
 
-    async def baseline(self, pr: PullRequestRef) -> Baseline:
+    async def baseline(self, pr: PullRequestRef) -> WatchState:
         """Read the initial snapshot and timeline cursor for a subscription."""
         data, review_cursor = await self._graphql_with_time(
             gql_baseline(), _pr_vars(pr)
         )
         record = _require_pr_record(data, pr)
-        return Baseline(
-            snapshot=record.to_snapshot(),
-            timeline_cursor=record.timeline_page.end_cursor,
-            review_cursor=review_cursor,
+        return WatchState.initial(
+            pr,
+            record.to_snapshot(),
+            record.timeline_page.end_cursor,
+            review_cursor,
             pending_review_ids=record.pending_review_ids,
             updated_at=record.updated_at,
         )
@@ -308,7 +308,7 @@ class GitHubClient:
         timeline: tuple[TimelineDetail, ...],
         server_now: datetime.datetime,
         poll_started: datetime.datetime,
-    ) -> tuple[tuple[ReviewComment, ...], datetime.datetime]:
+    ) -> tuple[tuple[ThreadCommentDetail, ...], datetime.datetime]:
         if _is_pr_idle(watch, updated_at, timeline, server_now):
             return (), watch.review_cursor
         since = watch.review_cursor - datetime.timedelta(seconds=1)
