@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import email.utils
+import importlib.metadata
 import logging
 import math
 from collections.abc import Awaitable, Callable, Sequence
@@ -13,7 +14,6 @@ from typing import Any, TypeGuard
 import httpx
 from graphql_query import Operation
 
-from ..config import package_version
 from ..models import (
     DEFAULT_GITHUB_HOST,
     AuthoredPullRequest,
@@ -40,6 +40,7 @@ from .gql import (
 from .schema import (
     GraphqlError,
     PullRequestPayload,
+    gql_has_pull_request,
     gql_parse_errors,
     gql_parse_failed_checks,
     gql_parse_pull_request,
@@ -91,7 +92,7 @@ class GitHubClient:
             headers={
                 "Authorization": f"Bearer {self.token}",
                 "Accept": "application/vnd.github+json",
-                "User-Agent": f"ghark/{package_version()}",
+                "User-Agent": f"ghark/{_package_version()}",
             },
             timeout=httpx.Timeout(20),
         )
@@ -183,7 +184,7 @@ class GitHubClient:
             response = await self._post_graphql(query, variables)
         except Exception as exc:
             results.update((w.pr, exc) for w in chunk)
-            return exc if _is_abortable_chunk_error(exc) else None
+            return exc if _is_retryable_error(exc) else None
 
         if response.has_rate_limit_error:
             rate_error = response.rate_limit_error()
@@ -193,8 +194,7 @@ class GitHubClient:
         data = response.data or {}
         alias_errors, untargeted = _partition_batch_errors(response.errors, len(chunk))
         has_data = any(
-            gql_parse_pull_request(data, alias=f"pr{i}") is not None
-            for i in range(len(chunk))
+            gql_has_pull_request(data, alias=f"pr{i}") for i in range(len(chunk))
         )
         if not data or (untargeted and not has_data):
             return await self._fallback_chunk(chunk, results, untargeted)
@@ -235,10 +235,12 @@ class GitHubClient:
             alias = f"pr{index}"
             if messages := alias_errors.get(alias):
                 raise GitHubError("; ".join(messages))
-            record = gql_parse_pull_request(data, alias=alias)
-            if record is None:
-                detail = "; ".join(untargeted) or f"Pull request not found: {watch.pr}"
-                raise GitHubError(detail)
+            record = _require_pr_record(
+                data,
+                watch.pr,
+                alias=alias,
+                missing_detail="; ".join(untargeted),
+            )
             return await self._finish_observation(watch, record, server_now)
 
         return await _run_chunk(chunk, results, observe_one)
@@ -300,14 +302,17 @@ class GitHubClient:
     async def _failed_checks_for(self, pr: PullRequestRef) -> tuple[CheckFailure, ...]:
         try:
             data = await self._graphql(gql_failed_checks(), _pr_vars(pr))
-            if gql_parse_pull_request(data) is None:
+            if not gql_has_pull_request(data):
                 raise GitHubError(f"Pull request not found: {pr}")
+            return gql_parse_failed_checks(data)
         except GitHubError as exc:
-            if _is_abortable_limit_error(exc):
+            if _is_retryable_error(exc):
                 raise
             logger.warning("Could not fetch failed checks for %s: %s", pr, exc)
             return ()
-        return gql_parse_failed_checks(data)
+        except ValueError as exc:
+            logger.warning("Could not parse failed checks for %s: %s", pr, exc)
+            return ()
 
     async def _maybe_review_comments(
         self,
@@ -498,10 +503,21 @@ async def _run_chunk(
     return None
 
 
-def _require_pr_record(data: dict[str, Any], pr: PullRequestRef) -> PullRequestPayload:
-    record = gql_parse_pull_request(data)
+def _require_pr_record(
+    data: dict[str, Any],
+    pr: PullRequestRef,
+    *,
+    alias: str = "repository",
+    missing_detail: str = "",
+) -> PullRequestPayload:
+    try:
+        record = gql_parse_pull_request(data, alias=alias)
+    except ValueError as exc:
+        raise GitHubError(
+            f"GitHub pull request response is invalid for {pr}: {exc}"
+        ) from exc
     if record is None:
-        raise GitHubError(f"Pull request not found: {pr}")
+        raise GitHubError(missing_detail or f"Pull request not found: {pr}")
     return record
 
 
@@ -548,7 +564,7 @@ def _is_abortable_limit_error(exc: Exception) -> TypeGuard[GitHubError]:
     )
 
 
-def _is_abortable_chunk_error(exc: Exception) -> TypeGuard[GitHubError]:
+def _is_retryable_error(exc: Exception) -> TypeGuard[GitHubError]:
     return isinstance(exc, GitHubError) and (
         exc.rate_limited or exc.retry_after is not None or exc.transient
     )
@@ -656,6 +672,13 @@ def _api_urls(host: str) -> tuple[str, str]:
     if host == DEFAULT_GITHUB_HOST:
         return _GRAPHQL_URL, _REST_URL
     return f"https://{host}/api/graphql", f"https://{host}/api/v3"
+
+
+def _package_version() -> str:
+    try:
+        return importlib.metadata.version("ghark")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.0.0"
 
 
 _GRAPHQL_URL = "https://api.github.com/graphql"

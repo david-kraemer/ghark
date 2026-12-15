@@ -36,7 +36,7 @@ from .models import (
     validate_github_host,
 )
 from .session import SessionState
-from .store import format_validation_error, load_session, save_session
+from .store import load_session, save_session
 from .wake import (
     claude_session_id,
     clear_flag,
@@ -188,7 +188,7 @@ class SessionService:
     def restore(self) -> bool:
         if self.claude_session is None or self.state_dir is None:
             return False
-        saved = load_session(self.state_dir, self.claude_session)
+        saved = load_session(self.state_dir, self.claude_session, host=self.host)
         if saved is None:
             return False
         count = self.state.restore(saved.watches, saved.reviewers)
@@ -323,7 +323,7 @@ class SessionService:
         try:
             return await self._call_tool(_ToolName(name), args)
         except ValidationError as exc:
-            return _tool_error(format_validation_error(exc))
+            return _tool_error(_format_validation_error(exc))
         except (ValueError, GitHubError) as exc:
             return _tool_error(str(exc))
 
@@ -403,6 +403,7 @@ class SessionService:
                 self.claude_session,
                 self.state.committed_watches(),
                 self.state.reviewers,
+                host=self.host,
             )
         except OSError:
             logger.exception("Could not save session state for %s", self.claude_session)
@@ -524,6 +525,14 @@ def _tool_error(message: str) -> CallToolResult:
         content=[TextContent(type="text", text=message)],
         isError=True,
     )
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    parts = []
+    for err in exc.errors(include_url=False, include_input=False):
+        loc = ".".join(str(part) for part in err["loc"])
+        parts.append(f"{loc}: {err['msg']}" if loc else err["msg"])
+    return "; ".join(parts)
 
 
 @contextlib.contextmanager

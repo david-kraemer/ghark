@@ -5,10 +5,12 @@ import datetime
 import json
 import logging
 import pathlib
+import urllib.parse
 from collections.abc import Sequence
 from typing import Annotated, Any
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -19,6 +21,7 @@ from pydantic import (
 )
 
 from .models import (
+    DEFAULT_GITHUB_HOST,
     CheckState,
     Mergeability,
     MergeState,
@@ -33,6 +36,7 @@ from .models import (
     format_utc_iso,
     normalize_reviewers,
     parse_utc_iso,
+    validate_github_host,
     validate_session_id,
 )
 from .wake import write_text_atomic
@@ -40,7 +44,6 @@ from .wake import write_text_atomic
 __all__ = [
     "STATE_VERSION",
     "SavedSession",
-    "format_validation_error",
     "load_session",
     "save_session",
     "state_file",
@@ -67,8 +70,11 @@ def save_session(
     session: str,
     watches: Sequence[WatchState],
     reviewers: frozenset[str],
+    *,
+    host: str = DEFAULT_GITHUB_HOST,
 ) -> None:
     """Atomically write committed watches and reviewers for ``session``."""
+    normalized_host = validate_github_host(host)
     path = state_file(state_dir, session)
     unique: dict[PullRequestRef, WatchState] = {}
     for watch in watches:
@@ -76,20 +82,36 @@ def save_session(
     ordered = sorted(unique.values(), key=lambda watch: watch.pr.sort_key)
     payload = {
         "version": STATE_VERSION,
+        "host": normalized_host,
         "reviewers": sorted(normalize_reviewers(reviewers)),
         "watches": [_watch_to_disk(watch) for watch in ordered],
     }
     write_text_atomic(path, json.dumps(payload, indent=2) + "\n")
 
 
-def load_session(state_dir: pathlib.Path, session: str) -> SavedSession | None:
+def load_session(
+    state_dir: pathlib.Path,
+    session: str,
+    *,
+    host: str = DEFAULT_GITHUB_HOST,
+) -> SavedSession | None:
     """Load persisted watches and reviewers for ``session``, or ``None``."""
+    expected_host = validate_github_host(host)
     path = state_file(state_dir, session)
     envelope = _read_envelope(path, session)
     if envelope is None:
         return None
+    if envelope.host != expected_host:
+        logger.warning(
+            "Ignoring state file %s for session %s: saved for host %s, expected %s.",
+            path,
+            session,
+            envelope.host,
+            expected_host,
+        )
+        return None
     reviewers = _load_reviewers(envelope.reviewers, path, session)
-    watches = _load_watches(envelope.watches, path, session)
+    watches = _load_watches(envelope.watches, path, session, host=expected_host)
     if envelope.watches and not watches:
         logger.warning(
             "Ignoring state file %s for session %s: all watch entries were malformed.",
@@ -133,6 +155,7 @@ def _enum_field(enum_type: Any, default: Any) -> Any:
 
 _PositiveInt = Annotated[StrictInt, Field(ge=1)]
 _UtcIso = Annotated[datetime.datetime, BeforeValidator(parse_utc_iso)]
+_Host = Annotated[StrictStr, AfterValidator(validate_github_host)]
 
 
 class _Schema(BaseModel):
@@ -208,6 +231,7 @@ def _parse_saved_wake_on(raw: list[str] | None) -> frozenset[WakeTrigger] | None
 
 class _SessionEnvelope(_Schema):
     version: Annotated[StrictInt, Field(ge=STATE_VERSION, le=STATE_VERSION)]
+    host: _Host = DEFAULT_GITHUB_HOST
     reviewers: Any = Field(default_factory=list)
     watches: list[Any] = Field(default_factory=list)
 
@@ -225,7 +249,7 @@ def _read_envelope(path: pathlib.Path, session: str) -> _SessionEnvelope | None:
     try:
         return _SessionEnvelope.model_validate_json(raw)
     except ValidationError as exc:
-        detail = format_validation_error(exc)
+        detail = _format_validation_error(exc)
         logger.warning(
             "Ignoring state file %s for session %s: %s", path, session, detail
         )
@@ -240,25 +264,17 @@ def _load_reviewers(raw: Any, path: pathlib.Path, session: str) -> frozenset[str
 
 
 def _load_watches(
-    entries: Sequence[Any], path: pathlib.Path, session: str
+    entries: Sequence[Any],
+    path: pathlib.Path,
+    session: str,
+    *,
+    host: str,
 ) -> tuple[WatchState, ...]:
     watches: list[WatchState] = []
     seen: set[PullRequestRef] = set()
     for entry in entries:
-        try:
-            watch = _WatchSchema.model_validate(entry).to_watch()
-        except (ValidationError, ValueError) as exc:
-            detail = (
-                format_validation_error(exc)
-                if isinstance(exc, ValidationError)
-                else str(exc)
-            )
-            logger.warning(
-                "Skipping malformed watch entry in %s for session %s: %s",
-                path,
-                session,
-                detail,
-            )
+        watch = _parse_watch_entry(entry, path, session, host=host)
+        if watch is None:
             continue
         if watch.pr in seen:
             logger.warning(
@@ -273,8 +289,58 @@ def _load_watches(
     return tuple(watches)
 
 
-def format_validation_error(exc: ValidationError) -> str:
-    """Format a Pydantic ``ValidationError`` into a concise semicolon-separated line."""
+def _parse_watch_entry(
+    entry: Any,
+    path: pathlib.Path,
+    session: str,
+    *,
+    host: str,
+) -> WatchState | None:
+    try:
+        watch = _WatchSchema.model_validate(entry).to_watch()
+    except (ValidationError, ValueError) as exc:
+        detail = (
+            _format_validation_error(exc)
+            if isinstance(exc, ValidationError)
+            else str(exc)
+        )
+        logger.warning(
+            "Skipping malformed watch entry in %s for session %s: %s",
+            path,
+            session,
+            detail,
+        )
+        return None
+    if not _snapshot_url_matches_host(watch.snapshot.url, host):
+        logger.warning(
+            "Skipping watch %s in %s for session %s: "
+            "snapshot URL %r does not match host %s.",
+            watch.pr,
+            path,
+            session,
+            watch.snapshot.url,
+            host,
+        )
+        return None
+    return watch
+
+
+def _snapshot_url_matches_host(url: str, expected_host: str) -> bool:
+    if not url:
+        return True
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() in {"http", "https"}
+        and parsed.netloc.lower() == expected_host
+    )
+
+
+def _format_validation_error(exc: ValidationError) -> str:
     parts = []
     for err in exc.errors(include_url=False, include_input=False):
         loc = ".".join(str(part) for part in err["loc"])

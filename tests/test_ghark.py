@@ -33,6 +33,7 @@ from mcp.types import (
     ListToolsRequest,
     ServerCapabilities,
 )
+from pydantic import ValidationError
 
 import ghark.channel
 import ghark.config
@@ -1238,6 +1239,33 @@ class GitHubProjectionTests(unittest.TestCase):
             expected,
         )
         self.assertEqual(ghark.gh.gql_parse_failed_checks({}), ())
+        for empty_pr in (
+            {},
+            {"commits": None},
+            {"commits": {"nodes": []}},
+            {"commits": {"nodes": [None]}},
+            {"commits": {"nodes": [{"commit": None}]}},
+            {"commits": {"nodes": [{"commit": {"statusCheckRollup": None}}]}},
+            {
+                "commits": {
+                    "nodes": [{"commit": {"statusCheckRollup": {"contexts": None}}}]
+                }
+            },
+            {
+                "commits": {
+                    "nodes": [
+                        {"commit": {"statusCheckRollup": {"contexts": {"nodes": None}}}}
+                    ]
+                }
+            },
+        ):
+            with self.subTest(empty_pr=empty_pr):
+                self.assertEqual(
+                    ghark.gh.gql_parse_failed_checks(
+                        {"repository": {"pullRequest": empty_pr}}
+                    ),
+                    (),
+                )
         self.assertEqual(
             ghark.gh.gql_parse_failed_checks(
                 {
@@ -1247,16 +1275,47 @@ class GitHubProjectionTests(unittest.TestCase):
                                 "nodes": [
                                     {
                                         "commit": {
-                                            "statusCheckRollup": {"contexts": None}
+                                            "statusCheckRollup": {
+                                                "contexts": {
+                                                    "nodes": [
+                                                        {
+                                                            "__typename": "CheckRun",
+                                                            "name": "stale",
+                                                            "conclusion": "FAILURE",
+                                                        }
+                                                    ]
+                                                }
+                                            }
                                         }
-                                    }
+                                    },
+                                    {
+                                        "commit": {
+                                            "statusCheckRollup": {
+                                                "contexts": {
+                                                    "nodes": [
+                                                        {
+                                                            "__typename": "CheckRun",
+                                                            "name": "latest-fail",
+                                                            "conclusion": "FAILURE",
+                                                            "detailsUrl": "https://example.test/latest",
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    },
+                                    None,
                                 ]
                             }
                         }
                     }
                 }
             ),
-            (),
+            (
+                ghark.models.CheckFailure(
+                    "latest-fail", "FAILURE", "https://example.test/latest"
+                ),
+            ),
         )
 
     def test_null_safe_projections(self) -> None:
@@ -1279,6 +1338,38 @@ class GitHubProjectionTests(unittest.TestCase):
             )
         self.assertEqual(entries, ())
         self.assertIn("owner/repo#12", logs.output[0])
+
+    def test_gql_has_pull_request_and_tuple_checks_nodes(self) -> None:
+        self.assertTrue(
+            ghark.gh.gql_has_pull_request({"repository": {"pullRequest": {}}})
+        )
+        self.assertTrue(
+            ghark.gh.gql_has_pull_request(
+                {"pr0": {"pullRequest": {"state": "OPEN"}}}, alias="pr0"
+            )
+        )
+        for bad_data in (
+            {},
+            {"repository": None},
+            {"repository": "not-a-dict"},
+            {"repository": {}},
+            {"repository": {"pullRequest": None}},
+            {"repository": {"pullRequest": "not-a-dict"}},
+            {"repository": {"pullRequest": 123}},
+            {"repository": {"pullRequest": []}},
+        ):
+            with self.subTest(bad_data=bad_data):
+                self.assertFalse(ghark.gh.gql_has_pull_request(bad_data))
+
+        tuple_pr = _pr_payload(timeline_items={})
+        tuple_pr["commits"] = {
+            "nodes": ({"commit": {"statusCheckRollup": {"state": "FAILURE"}}},)
+        }
+        parsed = ghark.gh.gql_parse_pull_request(
+            {"repository": {"pullRequest": tuple_pr}}
+        )
+        assert parsed is not None
+        self.assertIs(parsed.checks, ghark.models.CheckState.FAILURE)
 
     def test_timeline_entry_preserves_review_state_urls_and_database_ids(self) -> None:
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
@@ -1904,6 +1995,25 @@ class GraphQLQueryTests(unittest.TestCase):
             side_effect=importlib.metadata.PackageNotFoundError("ghark"),
         ):
             self.assertEqual(ghark.config.package_version(), "0.0.0")
+            fallback_client = ghark.gh.client.GitHubClient("token")
+            try:
+                self.assertEqual(
+                    fallback_client._client.headers["User-Agent"], "ghark/0.0.0"
+                )
+            finally:
+                anyio.run(fallback_client.close)
+
+    def test_gh_package_import_isolation_and_public_exports(self) -> None:
+        script = (
+            "import sys, ghark.gh; "
+            "forbidden = {'ghark.config', 'ghark.git', 'ghark.wake', 'ghark.store'}; "
+            "loaded = sorted(forbidden.intersection(sys.modules)); "
+            "assert not loaded, loaded"
+        )
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
+        self.assertNotIn("tolerant_enum", ghark.gh.schema.__all__)
+        self.assertNotIn("ViewerPullRequestsPage", ghark.gh.schema.__all__)
+        self.assertNotIn("format_validation_error", ghark.store.__all__)
 
 
 class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
@@ -2094,7 +2204,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         poll_state: dict[str, Any] = {
             "checks": "SUCCESS",
             "head_oid": "commit-a",
-            "fail_contexts_query": False,
+            "contexts_error": None,
         }
 
         def respond(request: httpx.Request) -> httpx.Response:
@@ -2103,8 +2213,11 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             query = json.loads(request.read())["query"]
             if "PullRequestFailedChecks" in query:
                 queries.append("PullRequestFailedChecks")
-                if poll_state["fail_contexts_query"]:
-                    return httpx.Response(502)
+                error = poll_state["contexts_error"]
+                if error == "timeout":
+                    raise httpx.ConnectTimeout("timed out")
+                if isinstance(error, int):
+                    return httpx.Response(error)
                 check_run = {
                     "__typename": "CheckRun",
                     "name": "pytest",
@@ -2177,16 +2290,130 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(queries.count("PullRequestFailedChecks"), before_count)
             watch, _ = watch.apply_poll(repeat_result, frozenset())
 
-            # FAILURE on a new head_oid queries failed checks; errors degrade cleanly.
+            # Transient 502 and TransportError on a new head_oid re-raise so the
+            # watch does not advance and lock empty failed_checks.
             poll_state["head_oid"] = "commit-b"
-            poll_state["fail_contexts_query"] = True
-            with self.assertLogs("ghark", "WARNING") as logs:
-                degraded = await client.observation(watch)
-            self.assertEqual(degraded.failed_checks, ())
-            self.assertEqual(queries.count("PullRequestFailedChecks"), before_count + 1)
-            self.assertIn("owner/repo#12", logs.output[0])
+            for transient_err in (502, "timeout"):
+                poll_state["contexts_error"] = transient_err
+                with self.assertRaises(ghark.gh.GitHubError) as ctx:
+                    await client.observation(watch)
+                self.assertTrue(ctx.exception.transient)
+            self.assertEqual(watch.snapshot.head_oid, "commit-a")
+
+            # Non-transient 403/404 permissions/not-found errors degrade gracefully.
+            for status_code, head_oid in ((403, "commit-b"), (404, "commit-c")):
+                poll_state["head_oid"] = head_oid
+                poll_state["contexts_error"] = status_code
+                with self.assertLogs("ghark", "WARNING") as logs:
+                    degraded = await client.observation(watch)
+                self.assertEqual(degraded.failed_checks, ())
+                self.assertIn("owner/repo#12", logs.output[0])
+                watch, _ = watch.apply_poll(degraded, frozenset())
         finally:
             await client.close()
+
+    async def test_failed_checks_transient_error_retries_without_locking_wake(
+        self,
+    ) -> None:
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        attempts = 0
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            if request.url.path != "/graphql":
+                return httpx.Response(200, json=[])
+            query = json.loads(request.read())["query"]
+            if "PullRequestFailedChecks" in query:
+                attempts += 1
+                if attempts == 1:
+                    return httpx.Response(502)
+                check_run = {
+                    "__typename": "CheckRun",
+                    "name": "pytest",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://example.test/runs/9",
+                }
+                rollup = {"contexts": {"nodes": [check_run]}}
+                pr_data = {
+                    "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]}
+                }
+                return httpx.Response(
+                    200, json={"data": {"repository": {"pullRequest": pr_data}}}
+                )
+            pr_record = _pr_payload(
+                timeline_items={
+                    "nodes": [],
+                    "pageInfo": {"hasNextPage": False, "endCursor": "c1"},
+                },
+                updated_at="2026-01-01T00:00:00Z",
+            )
+            pr_record["headRefOid"] = "sha-broken"
+            pr_record["commits"] = {
+                "nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]
+            }
+            return httpx.Response(
+                200,
+                headers={"Date": "Thu, 01 Jan 2026 00:05:00 GMT"},
+                json={"data": {"repository": {"pullRequest": pr_record}}},
+            )
+
+        state = ghark.session.SessionState(reviewers=frozenset({"reviewer"}))
+        state.subscribe(
+            ghark.models.WatchState.initial(
+                pr,
+                dataclasses.replace(
+                    _snapshot(),
+                    head_oid="sha-ok",
+                    checks=ghark.models.CheckState.SUCCESS,
+                ),
+                "c0",
+                cursor,
+                updated_at="2026-01-01T00:00:00Z",
+            )
+        )
+        client = await _mock_client(respond)
+        try:
+            poller = ghark.watcher.PullRequestPoller(
+                github=client,
+                state=state,
+                channel=ghark.channel.ClaudeChannel(),
+                claude_session=None,
+                interval=30,
+                batch_window=0,
+            )
+            with self.assertLogs("ghark", "ERROR"):
+                await poller.poll()
+            watch_after_502 = state.watch(pr)
+            assert watch_after_502 is not None
+            self.assertEqual(watch_after_502.woken_ci_failure_oid, "")
+            self.assertIs(
+                watch_after_502.snapshot.checks, ghark.models.CheckState.SUCCESS
+            )
+            self.assertEqual(state.pending_count(), 0)
+
+            await poller.poll()
+        finally:
+            await client.close()
+
+        watch_after_retry = state.watch(pr)
+        assert watch_after_retry is not None
+        self.assertEqual(watch_after_retry.woken_ci_failure_oid, "sha-broken")
+        pending = state.flush_pending()
+        checks_events = [
+            e.detail
+            for e in pending.events
+            if isinstance(e.detail, ghark.models.ChecksDetail)
+        ]
+        self.assertEqual(len(checks_events), 1)
+        self.assertEqual(
+            checks_events[0].failed_checks,
+            (
+                ghark.models.CheckFailure(
+                    "pytest", "FAILURE", "https://example.test/runs/9"
+                ),
+            ),
+        )
 
     async def test_null_reviews_and_missing_graphql_data_are_handled(self) -> None:
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
@@ -2779,6 +3006,154 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pending.events[0].detail.body, "Please rename.")
         self.assertIn("owner/repo#2", logs.output[0])
         self.assertIn("Could not resolve to a Repository", logs.output[0])
+
+    async def test_observations_batch_validation_error_isolation_and_single_parse(
+        self,
+    ) -> None:
+        updated_at = "2026-01-01T00:00:00Z"
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path != "/graphql":
+                return httpx.Response(200, json=[])
+            return httpx.Response(
+                200,
+                headers={"Date": "Thu, 01 Jan 2026 00:05:00 GMT"},
+                json={
+                    "data": {
+                        "pr0": {"pullRequest": "not-an-object"},
+                        "pr1": {
+                            "pullRequest": _pr_payload(
+                                timeline_items={
+                                    "nodes": [
+                                        {
+                                            "__typename": "IssueComment",
+                                            "fullDatabaseId": "42",
+                                            "body": "Looks good!",
+                                            "url": "https://github.com/owner/repo/pull/2#issuecomment-42",
+                                            "author": {"login": "reviewer"},
+                                        }
+                                    ],
+                                    "pageInfo": {
+                                        "hasNextPage": False,
+                                        "endCursor": "c1",
+                                    },
+                                },
+                                updated_at="2026-01-01T00:05:00Z",
+                            )
+                        },
+                    }
+                },
+            )
+
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        pr_bad = ghark.models.PullRequestRef("owner", "repo", 1)
+        pr_ok = ghark.models.PullRequestRef("owner", "repo", 2)
+        watches = [
+            ghark.models.WatchState.initial(
+                pr, _snapshot(), "c0", cursor, updated_at=updated_at
+            )
+            for pr in (pr_bad, pr_ok)
+        ]
+
+        client = await _mock_client(respond)
+        try:
+            with unittest.mock.patch(
+                "ghark.gh.client.gql_parse_pull_request",
+                wraps=ghark.gh.schema.gql_parse_pull_request,
+            ) as parse_spy:
+                results = await client.observations(watches)
+        finally:
+            await client.close()
+
+        self.assertEqual(parse_spy.call_count, 2)
+        self.assertIsInstance(results[pr_bad], ghark.gh.GitHubError)
+        assert isinstance(results[pr_bad], ghark.gh.GitHubError)
+        self.assertIsInstance(results[pr_bad].__cause__, ValidationError)
+        self.assertIsInstance(results[pr_ok], ghark.models.PollResult)
+        assert isinstance(results[pr_ok], ghark.models.PollResult)
+        self.assertEqual(len(results[pr_ok].timeline_entries), 1)
+
+    async def test_observations_batch_isolates_failed_checks_502_to_one_pr(
+        self,
+    ) -> None:
+        cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        updated_at = "2026-01-01T00:00:00Z"
+        pr1 = ghark.models.PullRequestRef("owner", "repo", 1)
+        pr2 = ghark.models.PullRequestRef("owner", "repo", 2)
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path != "/graphql":
+                return httpx.Response(200, json=[])
+            payload = json.loads(request.read())
+            query = payload["query"]
+            if "PullRequestFailedChecks" in query:
+                if payload["variables"]["number"] == 1:
+                    return httpx.Response(502)
+                return httpx.Response(
+                    200, json={"data": {"repository": {"pullRequest": "not-a-dict"}}}
+                )
+            pr1_record = _pr_payload(
+                timeline_items={
+                    "nodes": [],
+                    "pageInfo": {"hasNextPage": False, "endCursor": "c1"},
+                },
+                updated_at=updated_at,
+            )
+            pr1_record["headRefOid"] = "sha-fail-1"
+            pr1_record["commits"] = {
+                "nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]
+            }
+            pr2_record = _pr_payload(
+                timeline_items={
+                    "nodes": [],
+                    "pageInfo": {"hasNextPage": False, "endCursor": "c2"},
+                },
+                updated_at=updated_at,
+            )
+            pr2_record["headRefOid"] = "sha-fail-2"
+            pr2_record["commits"] = {
+                "nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]
+            }
+            return httpx.Response(
+                200,
+                headers={"Date": "Thu, 01 Jan 2026 00:05:00 GMT"},
+                json={
+                    "data": {
+                        "pr0": {"pullRequest": pr1_record},
+                        "pr1": {"pullRequest": pr2_record},
+                    }
+                },
+            )
+
+        watches = [
+            ghark.models.WatchState.initial(
+                pr,
+                dataclasses.replace(
+                    _snapshot(),
+                    head_oid="sha-ok",
+                    checks=ghark.models.CheckState.SUCCESS,
+                ),
+                "c0",
+                cursor,
+                updated_at=updated_at,
+            )
+            for pr in (pr1, pr2)
+        ]
+
+        client = await _mock_client(respond)
+        try:
+            with self.assertLogs("ghark", "WARNING") as logs:
+                results = await client.observations(watches)
+        finally:
+            await client.close()
+
+        self.assertIsInstance(results[pr1], ghark.gh.GitHubError)
+        assert isinstance(results[pr1], ghark.gh.GitHubError)
+        self.assertTrue(results[pr1].transient)
+        self.assertIsInstance(results[pr2], ghark.models.PollResult)
+        assert isinstance(results[pr2], ghark.models.PollResult)
+        self.assertEqual(results[pr2].failed_checks, ())
+        self.assertTrue(any("owner/repo#2" in msg for msg in logs.output))
 
     async def test_observations_http_failure_and_untargeted_error_fallback(
         self,
@@ -5476,6 +5851,267 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIs(watch.snapshot.checks, ghark.models.CheckState.UNKNOWN)
         self.assertEqual(watch.cursors.seen_comment_ids, frozenset({5}))
         self.assertEqual(watch.cursors.pending_review_ids, frozenset({9}))
+
+    def test_host_scoped_state_roundtrip_mismatch_legacy_and_snapshot_url(
+        self,
+    ) -> None:
+        cursor = datetime.datetime(2026, 1, 1, 0, 5, tzinfo=datetime.UTC)
+        sub_at = datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC)
+        ghe_host = "ghe.example.com"
+        ghe_pr = ghark.models.PullRequestRef("corp", "service", 7)
+        ghe_watch = ghark.models.WatchState.initial(
+            ghe_pr,
+            dataclasses.replace(
+                _snapshot(), url="https://ghe.example.com/corp/service/pull/7"
+            ),
+            "c-ghe",
+            cursor,
+        )
+
+        # Round-trip on GHES normalizes and persists host.
+        ghark.store.save_session(
+            self.state_dir,
+            "s-ghe",
+            [ghe_watch],
+            frozenset({"reviewer"}),
+            host="GHE.Example.com",
+        )
+        raw = json.loads(ghark.store.state_file(self.state_dir, "s-ghe").read_text())
+        self.assertEqual(raw["host"], ghe_host)
+
+        loaded = ghark.store.load_session(self.state_dir, "s-ghe", host=ghe_host)
+        assert loaded is not None
+        self.assertEqual(loaded.watches, (ghe_watch,))
+
+        # Mismatched host returns None with a warning.
+        with self.assertLogs("ghark", "WARNING") as logs:
+            self.assertIsNone(
+                ghark.store.load_session(
+                    self.state_dir, "s-ghe", host=ghark.models.DEFAULT_GITHUB_HOST
+                )
+            )
+        self.assertIn(ghe_host, logs.output[0])
+
+        # Invalid host in envelope warns and returns None.
+        bad_host_path = ghark.store.state_file(self.state_dir, "s-bad-host")
+        for bad_host in ("https://ghe.example.com", "127.0.0.1", 123, None):
+            with self.subTest(bad_host=bad_host):
+                bad_host_path.write_text(
+                    json.dumps({"version": 1, "host": bad_host, "watches": []}),
+                    encoding="utf-8",
+                )
+                with self.assertLogs("ghark", "WARNING"):
+                    self.assertIsNone(
+                        ghark.store.load_session(self.state_dir, "s-bad-host")
+                    )
+
+        # Legacy v1 file without "host" defaults to github.com and is ignored on GHES.
+        legacy_path = ghark.store.state_file(self.state_dir, "s-legacy")
+        legacy_entry = {
+            "pr": {"owner": "owner", "repo": "repo", "number": 1},
+            "snapshot": {
+                "status": "OPEN",
+                "mergeable": "MERGEABLE",
+                "merge_state": "CLEAN",
+                "head_oid": "abc",
+                "checks": "SUCCESS",
+                "title": "Legacy",
+                "url": "https://github.com/owner/repo/pull/1",
+            },
+            "timeline_cursor": "c1",
+            "review_cursor": "2026-01-01T00:05:00Z",
+            "subscribed_at": "2026-01-01T00:00:00Z",
+        }
+        legacy_path.write_text(
+            json.dumps({"version": 1, "reviewers": [], "watches": [legacy_entry]}),
+            encoding="utf-8",
+        )
+        legacy_loaded = ghark.store.load_session(self.state_dir, "s-legacy")
+        assert legacy_loaded is not None
+        self.assertEqual(len(legacy_loaded.watches), 1)
+        with self.assertLogs("ghark", "WARNING"):
+            self.assertIsNone(
+                ghark.store.load_session(self.state_dir, "s-legacy", host=ghe_host)
+            )
+
+        # Watch with mismatched snapshot.url host is skipped while matching and
+        # empty-URL watches are preserved.
+        mixed_path = ghark.store.state_file(self.state_dir, "s-url-host")
+        mismatched_watch = {
+            **legacy_entry,
+            "pr": {"owner": "corp", "repo": "service", "number": 1},
+            "snapshot": {
+                **legacy_entry["snapshot"],
+                "url": "https://github.com/corp/service/pull/1",
+            },
+        }
+        matching_watch = {
+            **legacy_entry,
+            "pr": {"owner": "corp", "repo": "service", "number": 2},
+            "snapshot": {
+                **legacy_entry["snapshot"],
+                "url": "https://ghe.example.com/corp/service/pull/2",
+            },
+        }
+        empty_url_watch = {
+            **legacy_entry,
+            "pr": {"owner": "corp", "repo": "service", "number": 3},
+            "snapshot": {**legacy_entry["snapshot"], "url": ""},
+        }
+        mixed_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "host": ghe_host,
+                    "reviewers": [],
+                    "watches": [mismatched_watch, matching_watch, empty_url_watch],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertLogs("ghark", "WARNING") as logs:
+            mixed = ghark.store.load_session(
+                self.state_dir, "s-url-host", host=ghe_host
+            )
+        assert mixed is not None
+        self.assertEqual([w.pr.number for w in mixed.watches], [2, 3])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("corp/service#1", logs.output[0])
+
+        # SessionService persists and restores using its configured host.
+        ghe_state = ghark.session.SessionState()
+        ghe_state.subscribe(
+            ghark.models.WatchState.initial(
+                ghe_pr,
+                dataclasses.replace(
+                    _snapshot(), url="https://ghe.example.com/corp/service/pull/7"
+                ),
+                "c0",
+                sub_at,
+            )
+        )
+        ghe_service = ghark.server.SessionService(
+            ghe_state,
+            _QuietGitHub(),  # type: ignore[arg-type]
+            claude_session="s-svc-host",
+            state_dir=self.state_dir,
+            host=ghe_host,
+        )
+        ghe_service._save_change()
+
+        restored_ghe = ghark.session.SessionState()
+        self.assertTrue(
+            ghark.server.SessionService(
+                restored_ghe,
+                _QuietGitHub(),  # type: ignore[arg-type]
+                claude_session="s-svc-host",
+                state_dir=self.state_dir,
+                host=ghe_host,
+            ).restore()
+        )
+        self.assertEqual([w.pr for w in restored_ghe.subscriptions()], [ghe_pr])
+
+        wrong_host_state = ghark.session.SessionState()
+        with self.assertLogs("ghark", "WARNING"):
+            self.assertFalse(
+                ghark.server.SessionService(
+                    wrong_host_state,
+                    _QuietGitHub(),  # type: ignore[arg-type]
+                    claude_session="s-svc-host",
+                    state_dir=self.state_dir,
+                    host=ghark.models.DEFAULT_GITHUB_HOST,
+                ).restore()
+            )
+        self.assertEqual(wrong_host_state.subscriptions(), ())
+
+    def test_snapshot_url_host_validation_and_invalid_host_arg(self) -> None:
+        ghe_host = "ghe.example.com"
+        base_entry = {
+            "pr": {"owner": "corp", "repo": "service", "number": 1},
+            "snapshot": {
+                "status": "OPEN",
+                "mergeable": "MERGEABLE",
+                "merge_state": "CLEAN",
+                "head_oid": "abc",
+                "checks": "SUCCESS",
+                "title": "PR",
+                "url": "",
+            },
+            "timeline_cursor": "c1",
+            "review_cursor": "2026-01-01T00:05:00Z",
+            "subscribed_at": "2026-01-01T00:00:00Z",
+        }
+        rejected_urls = (
+            "https://ghe.example.com:8443/corp/service/pull/1",
+            "https://ghe.example.com:notaport/corp/service/pull/1",
+            "https://user@ghe.example.com/corp/service/pull/1",
+            "https://user:pass@ghe.example.com/corp/service/pull/1",
+            "https://ghe.example.com\n/corp/service/pull/1",
+            "https://ghe.\nexample.com/corp/service/pull/1",
+            "https://ghe.example.com\r/corp/service/pull/1",
+            "https://ghe.example.com\t/corp/service/pull/1",
+        )
+        for bad_url in rejected_urls:
+            with self.subTest(bad_url=bad_url):
+                self.assertFalse(
+                    ghark.store._snapshot_url_matches_host(bad_url, ghe_host)
+                )
+
+        self.assertTrue(
+            ghark.store._snapshot_url_matches_host(
+                "http://GHE.EXAMPLE.COM/corp/service/pull/2", ghe_host
+            )
+        )
+
+        # Mixed-case envelope host normalizes cleanly; rejected snapshot URLs
+        # are skipped while http:// + uppercase host is accepted.
+        watches_payload = [
+            {
+                **base_entry,
+                "pr": {"owner": "corp", "repo": "service", "number": idx},
+                "snapshot": {**base_entry["snapshot"], "url": url},
+            }
+            for idx, url in enumerate(
+                (*rejected_urls, "http://GHE.EXAMPLE.COM/corp/service/pull/99"),
+                start=1,
+            )
+        ]
+        path = ghark.store.state_file(self.state_dir, "s-strict-urls")
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "host": "GHE.Example.COM",
+                    "reviewers": [],
+                    "watches": watches_payload,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertLogs("ghark", "WARNING") as logs:
+            loaded = ghark.store.load_session(
+                self.state_dir, "s-strict-urls", host="GHE.example.com"
+            )
+        assert loaded is not None
+        self.assertEqual(
+            [w.pr.number for w in loaded.watches], [len(rejected_urls) + 1]
+        )
+        self.assertEqual(len(logs.output), len(rejected_urls))
+
+        # Invalid host argument raises ValueError in save_session and load_session.
+        for bad_host in (
+            "",
+            "https://ghe.example.com",
+            "127.0.0.1",
+            "ghe.example.com:8443",
+        ):
+            with self.subTest(bad_host=bad_host):
+                with self.assertRaises(ValueError):
+                    ghark.store.save_session(
+                        self.state_dir, "s-arg", (), frozenset(), host=bad_host
+                    )
+                with self.assertRaises(ValueError):
+                    ghark.store.load_session(self.state_dir, "s-arg", host=bad_host)
 
     def test_invalid_session_id_raises_value_error(self) -> None:
         for bad in ("", "../escape", "a/b", "a.b", "café", "x" * 129):

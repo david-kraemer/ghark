@@ -17,7 +17,6 @@ from pydantic import (
     StrictStr,
     TypeAdapter,
     ValidationError,
-    model_validator,
 )
 
 from ..models import (
@@ -50,7 +49,7 @@ __all__ = [
     "GraphqlError",
     "PageInfo",
     "PullRequestPayload",
-    "ViewerPullRequestsPage",
+    "gql_has_pull_request",
     "gql_parse_errors",
     "gql_parse_failed_checks",
     "gql_parse_pull_request",
@@ -58,7 +57,6 @@ __all__ = [
     "gql_parse_viewer_login",
     "gql_parse_viewer_pull_requests",
     "rest_parse_review_comments",
-    "tolerant_enum",
 ]
 
 logger = logging.getLogger("ghark")
@@ -69,23 +67,30 @@ EnumT = TypeVar("EnumT", bound=enum.StrEnum)
 # --- Public wire-boundary parsers (mirroring gh/gql.py) -----------------------
 
 
+def gql_has_pull_request(data: Mapping[str, Any], *, alias: str = "repository") -> bool:
+    """Return whether ``data[alias].pullRequest`` is a mapping without validating it."""
+    return isinstance(_pull_request_node(data, alias), Mapping)
+
+
 def gql_parse_viewer_login(data: Mapping[str, Any]) -> str:
     """Extract the viewer's login from a ``gql_viewer_login()`` response."""
     return _ViewerLogin.model_validate(data).login
 
 
-def gql_parse_viewer_pull_requests(data: Mapping[str, Any]) -> "ViewerPullRequestsPage":
+def gql_parse_viewer_pull_requests(
+    data: Mapping[str, Any],
+) -> "_ViewerPullRequestsPage":
     """Extract one page of authored PRs from ``gql_viewer_pull_requests()``."""
-    page = _ViewerPullRequests.model_validate(data)
+    connection = _ViewerPullRequests.model_validate(data).pull_requests
     authored = _parse_items(
         _AuthoredPullRequestNode.model_validate,
-        page.nodes,
+        connection.nodes,
         label="authored pull request",
         skip_none=True,
     )
-    return ViewerPullRequestsPage(
+    return _ViewerPullRequestsPage(
         pull_requests=tuple(item.to_authored() for item in authored),
-        page_info=page.page_info,
+        page_info=connection.page_info,
     )
 
 
@@ -93,7 +98,7 @@ def gql_parse_pull_request(
     data: Mapping[str, Any], *, alias: str = "repository"
 ) -> "PullRequestPayload | None":
     """Extract and validate ``data[alias].pullRequest``, or ``None`` if absent."""
-    raw_pr = _raw_pr(data, alias)
+    raw_pr = _pull_request_node(data, alias)
     return PullRequestPayload.model_validate(raw_pr) if raw_pr is not None else None
 
 
@@ -101,14 +106,10 @@ def gql_parse_failed_checks(
     data: Mapping[str, Any], *, alias: str = "repository"
 ) -> tuple[CheckFailure, ...]:
     """Extract failing check runs and status contexts from a failed-checks response."""
-    raw_pr = _raw_pr(data, alias)
+    raw_pr = _pull_request_node(data, alias)
     if raw_pr is None:
         return ()
-    rollup = _latest_rollup(raw_pr.get("commits"))
-    contexts = rollup.get("contexts")
-    nodes = contexts.get("nodes") if isinstance(contexts, Mapping) else None
-    if not isinstance(nodes, list):
-        return ()
+    nodes = _FailedChecksPayload.model_validate(raw_pr).context_nodes()
     parsed = _parse_items(
         _CHECK_CONTEXT_ADAPTER.validate_python, nodes, label="check context", quiet=True
     )
@@ -148,7 +149,10 @@ def rest_parse_review_comments(
     return tuple(item.to_detail() for item in parsed)
 
 
-def tolerant_enum(
+# --- Wire models --------------------------------------------------------------
+
+
+def _tolerant_enum(
     enum_type: type[EnumT],
     default: EnumT,
     *,
@@ -158,13 +162,9 @@ def tolerant_enum(
     return BeforeValidator(lambda v: coerce_enum(enum_type, v, default, blank=blank))
 
 
-# --- Wire models --------------------------------------------------------------
-
-
-def _raw_pr(data: Mapping[str, Any], alias: str) -> Mapping[str, Any] | None:
+def _pull_request_node(data: Mapping[str, Any], alias: str) -> Any:
     repo = data.get(alias)
-    raw_pr = repo.get("pullRequest") if isinstance(repo, Mapping) else None
-    return raw_pr if isinstance(raw_pr, Mapping) else None
+    return repo.get("pullRequest") if isinstance(repo, Mapping) else None
 
 
 def _parse_bigint(value: Any) -> int | None:
@@ -176,29 +176,6 @@ def _parse_bigint(value: Any) -> int | None:
     return None
 
 
-def _latest_rollup(commits: Any) -> Mapping[str, Any]:
-    nodes = commits.get("nodes") if isinstance(commits, Mapping) else None
-    if not isinstance(nodes, list):
-        return {}
-    dicts = [node for node in nodes if isinstance(node, Mapping)]
-    commit = dicts[-1].get("commit") if dicts else None
-    rollup = commit.get("statusCheckRollup") if isinstance(commit, Mapping) else None
-    return rollup if isinstance(rollup, Mapping) else {}
-
-
-def _pending_review_ids(reviews: Any) -> frozenset[int]:
-    nodes = reviews.get("nodes") if isinstance(reviews, Mapping) else None
-    if not isinstance(nodes, list):
-        return frozenset()
-    return frozenset(
-        rid
-        for node in nodes
-        if isinstance(node, Mapping)
-        and (rid := _parse_bigint(node.get("fullDatabaseId"))) is not None
-        and rid > 0
-    )
-
-
 def _parse_optional_utc_iso(value: Any) -> datetime.datetime | None:
     if not isinstance(value, str) or not value:
         return None
@@ -207,14 +184,26 @@ def _parse_optional_utc_iso(value: Any) -> datetime.datetime | None:
     return None
 
 
-def _requested_reviewer_name(value: Any) -> str:
-    if not isinstance(value, Mapping):
-        return ""
-    for key in ("login", "name"):
-        name = value.get(key)
-        if isinstance(name, str) and name.strip():
-            return name.strip()
-    return ""
+def _parse_checks_state(value: Any) -> CheckState:
+    if isinstance(value, (list, tuple)):
+        rollup = _latest_rollup(value)
+        return rollup.state if rollup is not None else CheckState.UNKNOWN
+    return coerce_enum(CheckState, value, CheckState.UNKNOWN)
+
+
+def _parse_pending_review_ids(value: Any) -> frozenset[int]:
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        return frozenset()
+    ids: set[int] = set()
+    for item in value:
+        rid = (
+            _PendingReviewNode.model_validate(item).review_id
+            if isinstance(item, Mapping)
+            else _parse_bigint(item)
+        )
+        if rid is not None and rid > 0:
+            ids.add(rid)
+    return frozenset(ids)
 
 
 _Str = Annotated[str, BeforeValidator(lambda v: v if isinstance(v, str) else "")]
@@ -244,6 +233,12 @@ class PageInfo(_WireModel):
     ] = Field(default=None, alias="endCursor")
 
 
+_PageInfoField = Annotated[
+    PageInfo,
+    BeforeValidator(lambda v: v if isinstance(v, (Mapping, PageInfo)) else {}),
+]
+
+
 class GraphqlError(_WireModel):
     message: Annotated[
         str,
@@ -269,40 +264,38 @@ class PullRequestPayload(_WireModel):
         ),
     ] = "(untitled)"
     state: Annotated[
-        PullRequestStatus, tolerant_enum(PullRequestStatus, PullRequestStatus.UNKNOWN)
+        PullRequestStatus, _tolerant_enum(PullRequestStatus, PullRequestStatus.UNKNOWN)
     ] = PullRequestStatus.UNKNOWN
     merged: _Bool = False
     mergeable: Annotated[
-        Mergeability, tolerant_enum(Mergeability, Mergeability.UNKNOWN)
+        Mergeability, _tolerant_enum(Mergeability, Mergeability.UNKNOWN)
     ] = Mergeability.UNKNOWN
     merge_state: Annotated[
-        MergeState, tolerant_enum(MergeState, MergeState.UNKNOWN)
+        MergeState, _tolerant_enum(MergeState, MergeState.UNKNOWN)
     ] = Field(default=MergeState.UNKNOWN, alias="mergeStateStatus")
     head_oid: _Str = Field(default="", alias="headRefOid")
     updated_at: _Str = Field(default="", alias="updatedAt")
-    checks: Annotated[CheckState, tolerant_enum(CheckState, CheckState.UNKNOWN)] = (
-        CheckState.UNKNOWN
+    checks: Annotated[CheckState, BeforeValidator(_parse_checks_state)] = Field(
+        default=CheckState.UNKNOWN,
+        validation_alias=AliasPath("commits", "nodes"),
     )
-    timeline_nodes: tuple[Any, ...] = ()
-    timeline_page: PageInfo = PageInfo()
-    pending_review_ids: frozenset[int] = frozenset()
-
-    @model_validator(mode="before")
-    @classmethod
-    def _flatten_connections(cls, data: Any) -> Any:
-        if not isinstance(data, Mapping):
-            return data
-        timeline = data.get("timelineItems")
-        tl_map = timeline if isinstance(timeline, Mapping) else {}
-        tl_nodes = tl_map.get("nodes")
-        tl_page = tl_map.get("pageInfo")
-        defaults = {
-            "checks": _latest_rollup(data.get("commits")).get("state"),
-            "timeline_nodes": tuple(tl_nodes) if isinstance(tl_nodes, list) else (),
-            "timeline_page": tl_page if isinstance(tl_page, Mapping) else {},
-            "pending_review_ids": _pending_review_ids(data.get("reviews")),
-        }
-        return {**defaults, **data}
+    timeline_nodes: Annotated[
+        tuple[Any, ...],
+        BeforeValidator(lambda v: tuple(v) if isinstance(v, (list, tuple)) else ()),
+    ] = Field(
+        default=(),
+        validation_alias=AliasPath("timelineItems", "nodes"),
+    )
+    timeline_page: _PageInfoField = Field(
+        default_factory=PageInfo,
+        validation_alias=AliasPath("timelineItems", "pageInfo"),
+    )
+    pending_review_ids: Annotated[
+        frozenset[int], BeforeValidator(_parse_pending_review_ids)
+    ] = Field(
+        default_factory=frozenset,
+        validation_alias=AliasPath("reviews", "nodes"),
+    )
 
     def to_snapshot(self) -> PullRequestSnapshot:
         return PullRequestSnapshot(
@@ -316,7 +309,44 @@ class PullRequestPayload(_WireModel):
         )
 
 
-class ViewerPullRequestsPage(_WireModel):
+class _StatusCheckRollup(_WireModel):
+    state: Annotated[CheckState, _tolerant_enum(CheckState, CheckState.UNKNOWN)] = (
+        CheckState.UNKNOWN
+    )
+    context_nodes: _RawList = Field(
+        default_factory=list, validation_alias=AliasPath("contexts", "nodes")
+    )
+
+
+class _CommitNode(_WireModel):
+    rollup: Annotated[
+        _StatusCheckRollup | None,
+        BeforeValidator(lambda v: v if isinstance(v, Mapping) else None),
+    ] = Field(default=None, validation_alias=AliasPath("commit", "statusCheckRollup"))
+
+
+def _latest_rollup(commit_nodes: Sequence[Any]) -> _StatusCheckRollup | None:
+    for node in reversed(commit_nodes):
+        if isinstance(node, Mapping):
+            return _CommitNode.model_validate(node).rollup
+    return None
+
+
+class _FailedChecksPayload(_WireModel):
+    commit_nodes: _RawList = Field(
+        default_factory=list, validation_alias=AliasPath("commits", "nodes")
+    )
+
+    def context_nodes(self) -> list[Any]:
+        rollup = _latest_rollup(self.commit_nodes)
+        return rollup.context_nodes if rollup is not None else []
+
+
+class _PendingReviewNode(_WireModel):
+    review_id: _BigInt = Field(default=None, alias="fullDatabaseId")
+
+
+class _ViewerPullRequestsPage(_WireModel):
     pull_requests: tuple[AuthoredPullRequest, ...] = ()
     page_info: PageInfo = PageInfo()
 
@@ -327,26 +357,15 @@ class _ViewerLogin(_WireModel):
     )
 
 
-class _ViewerPullRequests(_WireModel):
-    nodes: _RawList = Field(
-        default_factory=list,
-        validation_alias=AliasPath("viewer", "pullRequests", "nodes"),
-    )
-    page_info: Annotated[
-        PageInfo, BeforeValidator(lambda v: v if isinstance(v, Mapping) else {})
-    ] = Field(
-        default_factory=PageInfo,
-        validation_alias=AliasPath("viewer", "pullRequests", "pageInfo"),
-    )
+class _PullRequestsConnection(_WireModel):
+    nodes: _RawList = Field(default_factory=list)
+    page_info: _PageInfoField = Field(default_factory=PageInfo, alias="pageInfo")
 
-    @model_validator(mode="before")
-    @classmethod
-    def _require_connection(cls, data: Any) -> Any:
-        viewer = data.get("viewer") if isinstance(data, Mapping) else None
-        prs = viewer.get("pullRequests") if isinstance(viewer, Mapping) else None
-        if not isinstance(prs, Mapping):
-            raise ValueError("Missing viewer.pullRequests connection.")
-        return data
+
+class _ViewerPullRequests(_WireModel):
+    pull_requests: _PullRequestsConnection = Field(
+        validation_alias=AliasPath("viewer", "pullRequests")
+    )
 
 
 class _PullRequestCommitNode(_WireModel):
@@ -367,7 +386,7 @@ class _PullRequestReviewNode(_WireModel):
     review_id: _BigInt = Field(default=None, alias="fullDatabaseId")
     state: Annotated[
         ReviewState,
-        tolerant_enum(ReviewState, ReviewState.UNKNOWN, blank=ReviewState.REVIEWED),
+        _tolerant_enum(ReviewState, ReviewState.UNKNOWN, blank=ReviewState.REVIEWED),
     ] = ReviewState.REVIEWED
     body: _Str = ""
     url: _Str = ""
@@ -408,16 +427,27 @@ class _LifecycleEventNode(_WireModel):
         return LifecycleDetail(_LIFECYCLE_EVENTS[self.typename], self.actor)
 
 
+class _RequestedReviewer(_WireModel):
+    login: _Str = ""
+    name: _Str = ""
+
+    @property
+    def display_name(self) -> str:
+        return self.login.strip() or self.name.strip()
+
+
 class _ReviewRequestedEventNode(_WireModel):
     typename: Literal["ReviewRequestedEvent"] = Field(alias="__typename")
     actor: _Str = Field(default="", validation_alias=AliasPath("actor", "login"))
-    requested_reviewer: Annotated[str, BeforeValidator(_requested_reviewer_name)] = (
-        Field(default="", alias="requestedReviewer")
-    )
+    requested_reviewer: Annotated[
+        _RequestedReviewer,
+        BeforeValidator(lambda v: v if isinstance(v, Mapping) else {}),
+    ] = Field(default_factory=_RequestedReviewer, alias="requestedReviewer")
 
     def to_detail(self) -> ReviewRequestedDetail:
         return ReviewRequestedDetail(
-            actor=self.actor, requested_reviewer=self.requested_reviewer
+            actor=self.actor,
+            requested_reviewer=self.requested_reviewer.display_name,
         )
 
 
