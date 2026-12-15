@@ -611,15 +611,41 @@ class SignatureHookFailOpenTests(unittest.TestCase):
                 'gh pr comment 1 --body "$(echo "foo -b bar")"', "."
             )
         )
-        self.assertEqual(
+        self.assertIsNone(
             ghark.hooks.unsigned_comment(
                 "echo $'it\\'s ok' && gh pr comment 1 -b 'unsigned'", "."
-            ),
-            "--body",
+            )
         )
         self.assertIsNone(
             ghark.hooks.unsigned_comment('gh pr comment 1 --body "$$"', ".")
         )
+
+    def test_empty_and_whitespace_bodies_are_allowed(self) -> None:
+        for command in (
+            'gh pr review 3 --approve --body ""',
+            'gh pr review 3 --approve -b "   "',
+            'gh api repos/o/r/pulls/1/reviews -f event=APPROVE -f body=""',
+            "gh api graphql -f query='mutation($b: String!) { "
+            'addPullRequestReview(input: {pullRequestId: "x", body: $b}) '
+            "{ clientMutationId } }' -f b=''",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(decision(command), "allow")
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "empty_approve.json").write_text(
+                json.dumps({"event": "APPROVE", "body": ""})
+            )
+            pathlib.Path(tmp, "blank.md").write_text("  \n\t ")
+            self.assertEqual(
+                decision(
+                    "gh api repos/o/r/pulls/1/reviews --input empty_approve.json", tmp
+                ),
+                "allow",
+            )
+            self.assertEqual(
+                decision("gh pr review 3 --approve --body-file blank.md", tmp),
+                "allow",
+            )
 
     def test_unrelated_input_is_allowed(self) -> None:
         self.assertEqual(decision("git commit -m 'gh pr comment -b x'"), "allow")
@@ -1137,12 +1163,69 @@ class WakeDecisionTests(unittest.TestCase):
                     ghark.models.validate_session_id(bad)
 
     def test_server_ancestors_stop_at_depth_and_at_init(self) -> None:
-        parents = {100: 200, 200: 300, 300: 1, 50: 1}
+        parents = {
+            100: 200,
+            200: 300,
+            300: 400,
+            400: 500,
+            500: 600,
+            600: 700,
+            700: 800,
+            50: 1,
+            70: 71,
+            71: 70,
+        }
         with mock.patch.object(ghark.wake, "_parent_pid", parents.__getitem__):
             with mock.patch.object(ghark.wake.os, "getppid", return_value=100):
-                self.assertEqual(ghark.wake.server_ancestors(), (100, 200))
+                self.assertEqual(
+                    ghark.wake.server_ancestors(), (100, 200, 300, 400, 500, 600)
+                )
             with mock.patch.object(ghark.wake.os, "getppid", return_value=50):
                 self.assertEqual(ghark.wake.server_ancestors(), (50,))
+            with mock.patch.object(ghark.wake.os, "getppid", return_value=70):
+                self.assertEqual(ghark.wake.server_ancestors(), (70, 71))
+
+    def test_exclusive_retries_if_locked_file_was_unlinked_during_sweep(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "race.alive"
+            path.write_text("old\n", encoding="utf-8")
+            unlinked = False
+            real_lock = ghark.wake._lock
+
+            def unlink_once(lock: Any, deadline: float) -> bool:
+                nonlocal unlinked
+                won = real_lock(lock, deadline)
+                if won and not unlinked:
+                    unlinked = True
+                    path.unlink()
+                return won
+
+            with (
+                mock.patch.object(ghark.wake, "_lock", side_effect=unlink_once),
+                ghark.wake._exclusive(path) as held,
+            ):
+                self.assertIsNotNone(held)
+                assert held is not None
+                self.assertTrue(path.exists())
+                self.assertEqual(os.fstat(held.fileno()).st_ino, path.stat().st_ino)
+
+    def test_served_session_prefers_shallowest_matching_ancestor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = pathlib.Path(tmp)
+            with (
+                ghark.wake.server_lease(
+                    "deep-session", (10, 20, 999), pid=101, state_dir=state_dir
+                ),
+                ghark.wake.server_lease(
+                    "near-session", (30, 999), pid=102, state_dir=state_dir
+                ),
+            ):
+                served = ghark.wake._served_session(
+                    "resumed-session", 999, state_dir=state_dir
+                )
+            self.assertIsNotNone(served)
+            assert served is not None
+            self.assertEqual(served.session, "near-session")
 
     def test_server_ancestors_of_this_process(self) -> None:
         ancestors = ghark.wake.server_ancestors()

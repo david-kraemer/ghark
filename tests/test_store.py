@@ -1011,7 +1011,7 @@ class SessionStoreTests(unittest.TestCase):
     def test_store_and_hook_layer_import_isolation(self) -> None:
         store_script = (
             "import sys, ghark.store; "
-            "forbidden = {'graphql_query', 'jinja2', 'typer', 'ghark.cli', "
+            "forbidden = {'graphql', 'typer', 'ghark.cli', "
             "'ghark.gh', 'ghark.gh.gql', 'ghark.gh.client', 'ghark.git', "
             "'ghark.session', 'ghark.server', 'ghark.config', "
             "'httpx', 'anyio', 'mcp'}; "
@@ -1022,7 +1022,7 @@ class SessionStoreTests(unittest.TestCase):
 
         hooks_wake_script = (
             "import sys, ghark.hooks, ghark.wake; "
-            "forbidden = {'pydantic', 'graphql_query', 'jinja2', 'httpx', 'mcp', "
+            "forbidden = {'pydantic', 'graphql', 'httpx', 'mcp', "
             "'anyio', 'typer', 'ghark.cli', 'ghark.store', 'ghark.git', 'ghark.gh', "
             "'ghark.gh.client', 'ghark.gh.gql', 'ghark.gh.schema', 'ghark.config', "
             "'ghark.session', 'ghark.server'}; "
@@ -1035,7 +1035,7 @@ class SessionStoreTests(unittest.TestCase):
 
         core_script = (
             "import sys, ghark.models, ghark.session; "
-            "forbidden = {'pydantic', 'graphql_query', 'jinja2', 'httpx', 'mcp', "
+            "forbidden = {'pydantic', 'graphql', 'httpx', 'mcp', "
             "'anyio', 'typer', 'ghark.cli', 'ghark.store', 'ghark.git', 'ghark.gh', "
             "'ghark.gh.client', 'ghark.gh.gql', 'ghark.gh.schema', 'ghark.config', "
             "'ghark.server'}; "

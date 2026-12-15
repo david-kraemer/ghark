@@ -1,5 +1,7 @@
 """Poll subscriptions and pass new activity to the session state and channel."""
 
+from __future__ import annotations
+
 import dataclasses
 import datetime
 import logging

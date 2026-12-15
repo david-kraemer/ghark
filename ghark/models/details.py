@@ -1,7 +1,6 @@
 """Polymorphic typed activity detail payloads."""
 
 import dataclasses
-import datetime
 from typing import Any, ClassVar, Self, override
 
 from .primitives import (
@@ -21,6 +20,7 @@ __all__ = [
     "CheckFailure",
     "ChecksDetail",
     "CommentDetail",
+    "CommentEditedDetail",
     "CommitDetail",
     "LabeledDetail",
     "LifecycleDetail",
@@ -192,6 +192,7 @@ class ReviewDetail(_BodyDetail):
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class ThreadCommentDetail(_BodyDetail):
+    kind: ClassVar[ActivityKind] = ActivityKind.THREAD_COMMENT
     comment_id: int
     body: str = ""
     actor: str = ""
@@ -202,22 +203,24 @@ class ThreadCommentDetail(_BodyDetail):
     line: int | None = None
     diff_hunk: str = ""
     url: str = ""
-    created_at: datetime.datetime | None = None
-    updated_at: datetime.datetime | None = None
-    edited: bool = False
 
     def __post_init__(self) -> None:
         if type(self.comment_id) is not int or self.comment_id < 1:
             raise ValueError("Thread comment ID must be positive.")
-        if self.created_at is not None and self.created_at.utcoffset() is None:
-            raise ValueError("Review comment time must include a timezone.")
-        if self.updated_at is not None and self.updated_at.utcoffset() is None:
-            raise ValueError("Review comment update time must include a timezone.")
 
-    @property
-    def kind(self) -> ActivityKind:
-        return (
-            ActivityKind.COMMENT_EDITED if self.edited else ActivityKind.THREAD_COMMENT
+    def as_edited(self) -> "CommentEditedDetail":
+        """Return an edited-comment detail carrying the same thread metadata."""
+        return CommentEditedDetail(
+            comment_id=self.comment_id,
+            body=self.body,
+            actor=self.actor,
+            signed=self.signed,
+            review_id=self.review_id,
+            in_reply_to_id=self.in_reply_to_id,
+            path=self.path,
+            line=self.line,
+            diff_hunk=self.diff_hunk,
+            url=self.url,
         )
 
     @override
@@ -238,10 +241,7 @@ class ThreadCommentDetail(_BodyDetail):
         self, *, actionable: bool, reviewers: frozenset[str] = frozenset()
     ) -> frozenset[WakeTrigger]:
         del reviewers
-        if not actionable:
-            return frozenset()
-        trigger = WakeTrigger.COMMENT_EDITED if self.edited else WakeTrigger.REVIEW
-        return frozenset({trigger})
+        return frozenset({WakeTrigger.REVIEW}) if actionable else frozenset()
 
     @override
     def summary_text(self) -> str:
@@ -259,6 +259,18 @@ class ThreadCommentDetail(_BodyDetail):
             "diff_hunk": self.diff_hunk or None,
             "comment_url": self.url or None,
         }
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class CommentEditedDetail(ThreadCommentDetail):
+    kind: ClassVar[ActivityKind] = ActivityKind.COMMENT_EDITED
+
+    @override
+    def matching_triggers(
+        self, *, actionable: bool, reviewers: frozenset[str] = frozenset()
+    ) -> frozenset[WakeTrigger]:
+        del reviewers
+        return frozenset({WakeTrigger.COMMENT_EDITED}) if actionable else frozenset()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -431,6 +443,7 @@ type ActivityDetail = (
     | CommentDetail
     | ReviewDetail
     | ThreadCommentDetail
+    | CommentEditedDetail
     | ChecksDetail
     | MergeabilityDetail
     | LifecycleDetail

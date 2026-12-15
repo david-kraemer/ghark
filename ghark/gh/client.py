@@ -1,5 +1,7 @@
 """Async GitHub GraphQL and REST client."""
 
+from __future__ import annotations
+
 import contextlib
 import dataclasses
 import datetime
@@ -12,17 +14,16 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, TypeGuard
 
 import httpx
-from graphql_query import Operation
 
 from ..models import (
     DEFAULT_GITHUB_HOST,
     AuthoredPullRequest,
     CheckFailure,
     CheckState,
+    ObservedReviewComment,
     PollResult,
     PullRequestRef,
     PullRequestSnapshot,
-    ThreadCommentDetail,
     TimelineDetail,
     WatchState,
     format_utc_iso,
@@ -41,10 +42,10 @@ from .schema import (
     GraphqlError,
     PullRequestPayload,
     gql_has_pull_request,
+    gql_parse_check_contexts,
     gql_parse_errors,
-    gql_parse_failed_checks,
     gql_parse_pull_request,
-    gql_parse_timeline,
+    gql_parse_timeline_with_timestamps,
     gql_parse_viewer_login,
     gql_parse_viewer_pull_requests,
     rest_parse_review_comments,
@@ -164,7 +165,7 @@ class GitHubClient:
             await _run_chunk(watches, results, lambda _, w: self.observation(w))
             return results
 
-        batches = itertools.batched(watches, _BATCH_QUERY_SIZE, strict=False)
+        batches = itertools.batched(watches, _BATCH_QUERY_SIZE)
         for chunk in batches:
             abort_error = await self._observe_chunk(chunk, results)
             if abort_error is not None:
@@ -226,15 +227,19 @@ class GitHubClient:
         self,
         chunk: Sequence[WatchState],
         data: dict[str, Any],
-        alias_errors: dict[str, list[str]],
+        alias_errors: dict[str, list[GraphqlError]],
         untargeted: list[str],
         server_now: datetime.datetime,
         results: dict[PullRequestRef, PollResult | Exception],
     ) -> GitHubError | None:
         async def observe_one(index: int, watch: WatchState) -> PollResult:
             alias = f"pr{index}"
-            if messages := alias_errors.get(alias):
-                raise GitHubError("; ".join(messages))
+            if errors := alias_errors.get(alias):
+                detail = "; ".join(error.message for error in errors)
+                raise GitHubError(
+                    detail,
+                    transient=any(error.is_transient for error in errors),
+                )
             record = _require_pr_record(
                 data,
                 watch.pr,
@@ -252,9 +257,13 @@ class GitHubClient:
         server_now: datetime.datetime,
     ) -> PollResult:
         poll_started = max(watch.cursors.review, server_now)
-        record, timeline, cursor = await self._collect_timeline(watch, initial_record)
+        record, timeline, timestamps, cursor = await self._collect_timeline(
+            watch, initial_record
+        )
         snapshot = record.to_snapshot()
-        failed_checks = await self._maybe_failed_checks(watch, snapshot)
+        failed_checks, has_pending_checks = await self._maybe_failed_checks(
+            watch, snapshot
+        )
         comments, review_cursor = await self._maybe_review_comments(
             watch, record.updated_at, timeline, server_now, poll_started
         )
@@ -266,11 +275,19 @@ class GitHubClient:
             review_comments=comments,
             failed_checks=failed_checks,
             updated_at=record.updated_at,
+            has_pending_checks=has_pending_checks,
+            timeline_timestamps=timestamps,
+            polled_at=server_now,
         )
 
     async def _collect_timeline(
         self, watch: WatchState, initial_record: PullRequestPayload
-    ) -> tuple[PullRequestPayload, tuple[TimelineDetail, ...], str | None]:
+    ) -> tuple[
+        PullRequestPayload,
+        tuple[TimelineDetail, ...],
+        tuple[datetime.datetime | None, ...],
+        str | None,
+    ]:
         record = initial_record
         nodes: list[Any] = list(record.timeline_nodes)
         page = record.timeline_page
@@ -285,34 +302,37 @@ class GitHubClient:
             record = _require_pr_record(data, watch.pr)
             nodes.extend(record.timeline_nodes)
             page = record.timeline_page
-        return record, gql_parse_timeline(nodes, pr=watch.pr), page.end_cursor or cursor
+        timeline, timestamps = gql_parse_timeline_with_timestamps(nodes, pr=watch.pr)
+        return record, timeline, timestamps, page.end_cursor or cursor
 
     async def _maybe_failed_checks(
         self, watch: WatchState, snapshot: PullRequestSnapshot
-    ) -> tuple[CheckFailure, ...]:
+    ) -> tuple[tuple[CheckFailure, ...], bool]:
         entered_failure = snapshot.checks in {CheckState.FAILURE, CheckState.ERROR}
         changed = (
             watch.snapshot.checks != snapshot.checks
             or watch.snapshot.head_oid != snapshot.head_oid
         )
-        if not (entered_failure and changed):
-            return ()
+        if not (entered_failure and (changed or watch.has_pending_checks)):
+            return (), False
         return await self._failed_checks_for(watch.pr)
 
-    async def _failed_checks_for(self, pr: PullRequestRef) -> tuple[CheckFailure, ...]:
+    async def _failed_checks_for(
+        self, pr: PullRequestRef
+    ) -> tuple[tuple[CheckFailure, ...], bool]:
         try:
             data = await self._graphql(gql_failed_checks(), _pr_vars(pr))
             if not gql_has_pull_request(data):
                 raise GitHubError(f"Pull request not found: {pr}")
-            return gql_parse_failed_checks(data)
+            return gql_parse_check_contexts(data)
         except GitHubError as exc:
             if _is_retryable_error(exc):
                 raise
             logger.warning("Could not fetch failed checks for %s: %s", pr, exc)
-            return ()
+            return (), False
         except ValueError as exc:
             logger.warning("Could not parse failed checks for %s: %s", pr, exc)
-            return ()
+            return (), False
 
     async def _maybe_review_comments(
         self,
@@ -321,7 +341,7 @@ class GitHubClient:
         timeline: tuple[TimelineDetail, ...],
         server_now: datetime.datetime,
         poll_started: datetime.datetime,
-    ) -> tuple[tuple[ThreadCommentDetail, ...], datetime.datetime]:
+    ) -> tuple[tuple[ObservedReviewComment, ...], datetime.datetime]:
         if _is_pr_idle(watch, updated_at, timeline, server_now):
             return (), watch.cursors.review
         since = watch.cursors.review - datetime.timedelta(seconds=1)
@@ -335,32 +355,33 @@ class GitHubClient:
         )
         return comments, poll_started
 
-    async def _graphql(
-        self, query: Operation, variables: dict[str, Any]
-    ) -> dict[str, Any]:
+    async def _graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         data, _ = await self._graphql_with_time(query, variables)
         return data
 
     async def _graphql_with_time(
-        self, query: Operation, variables: dict[str, Any]
+        self, query: str, variables: dict[str, Any]
     ) -> tuple[dict[str, Any], datetime.datetime]:
         response = await self._post_graphql(query, variables)
         if response.errors:
             if response.has_rate_limit_error:
                 raise response.rate_limit_error()
             detail = "; ".join(error.message for error in response.errors)
-            raise GitHubError(detail or "GraphQL error")
+            raise GitHubError(
+                detail or "GraphQL error",
+                transient=response.has_transient_error,
+            )
         if response.data is None:
             raise GitHubError("GitHub GraphQL response is missing data.")
         return response.data, response.server_now
 
     async def _post_graphql(
-        self, query: Operation, variables: dict[str, Any]
+        self, query: str, variables: dict[str, Any]
     ) -> _GraphqlResponse:
         try:
             response = await self._client.post(
                 self._graphql_url,
-                json={"query": query.render(), "variables": variables},
+                json={"query": query, "variables": variables},
             )
             response.raise_for_status()
             result = response.json()
@@ -471,6 +492,10 @@ class _GraphqlResponse:
     def has_rate_limit_error(self) -> bool:
         return any(error.is_rate_limited for error in self.errors)
 
+    @property
+    def has_transient_error(self) -> bool:
+        return any(error.is_transient for error in self.errors)
+
     def rate_limit_error(self) -> GitHubError:
         detail = "; ".join(error.message for error in self.errors)
         return GitHubError(
@@ -546,13 +571,13 @@ def _is_pr_idle(
 
 def _partition_batch_errors(
     errors: Sequence[GraphqlError], count: int
-) -> tuple[dict[str, list[str]], list[str]]:
+) -> tuple[dict[str, list[GraphqlError]], list[str]]:
     aliases = {f"pr{i}" for i in range(count)}
-    alias_errors: dict[str, list[str]] = {}
+    alias_errors: dict[str, list[GraphqlError]] = {}
     untargeted: list[str] = []
     for error in errors:
         if error.path and isinstance(error.path[0], str) and error.path[0] in aliases:
-            alias_errors.setdefault(error.path[0], []).append(error.message)
+            alias_errors.setdefault(error.path[0], []).append(error)
         else:
             untargeted.append(error.message)
     return alias_errors, untargeted
@@ -650,7 +675,7 @@ def _parse_retry_after_header(raw_retry: str, current: float) -> float | None:
         return seconds
     try:
         parsed = _to_utc(email.utils.parsedate_to_datetime(raw_retry))
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         return None
     return max(0.0, parsed.timestamp() - current)
 

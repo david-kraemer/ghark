@@ -142,6 +142,8 @@ def _watch_to_disk(watch: WatchState) -> dict[str, Any]:
         "reviewers": sorted(policy.reviewers) if policy.reviewers is not None else None,
         "woken_ci_failure_oid": watch.woken_ci_failure_oid,
         "woken_conflict_oid": watch.woken_conflict_oid,
+        "reported_failed_checks": sorted(watch.reported_failed_checks),
+        "has_pending_checks": watch.has_pending_checks,
         "seen_comment_edits": [
             [comment_id, format_utc_iso(edited_at)]
             for comment_id, edited_at in sorted(cursors.seen_comment_edits)
@@ -203,6 +205,8 @@ class _WatchSchema(_Schema):
     reviewers: list[StrictStr] | None = None
     woken_ci_failure_oid: StrictStr = ""
     woken_conflict_oid: StrictStr = ""
+    reported_failed_checks: list[StrictStr] = Field(default_factory=list)
+    has_pending_checks: bool = False
     seen_comment_edits: list[tuple[_PositiveInt, _UtcIso]] = Field(default_factory=list)
 
     def to_watch(self) -> WatchState:
@@ -226,6 +230,8 @@ class _WatchSchema(_Schema):
             ),
             woken_ci_failure_oid=self.woken_ci_failure_oid,
             woken_conflict_oid=self.woken_conflict_oid,
+            reported_failed_checks=frozenset(self.reported_failed_checks),
+            has_pending_checks=self.has_pending_checks,
         )
 
 

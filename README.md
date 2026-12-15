@@ -20,7 +20,8 @@ session ends.
 
 ## Requirements
 
-- Python 3.14 or later
+- Python 3.12 or later
+- A POSIX OS (macOS or Linux; uses `fcntl.flock` and `ps`)
 - A GitHub personal access token in `GH_TOKEN` or `GITHUB_TOKEN` (or
   `GH_ENTERPRISE_TOKEN` for GitHub Enterprise Server), or an active `gh` login
   (`gh auth token` is used as a fallback)
@@ -40,19 +41,20 @@ Install the project in editable mode:
 uv sync
 ```
 
-Install `ghark`'s Claude Code hooks automatically:
+Install `ghark`'s Claude Code hooks and MCP server automatically:
 
 ```sh
 uv run ghark setup
 ```
 
-Verify your GitHub authentication, `gh` CLI, hook wiring, and state directory:
+Verify your GitHub authentication, `gh` CLI, hook wiring, MCP server
+registration, and state directory:
 
 ```sh
 uv run ghark doctor
 ```
 
-Add `ghark` to Claude Code as a local MCP server:
+Or add `ghark` to Claude Code manually via `claude mcp add`:
 
 ```sh
 claude mcp add --scope user ghark -- uv run --directory /path/to/checkout ghark
@@ -86,16 +88,18 @@ Running `ghark` with no subcommand (or `ghark serve`) starts the stdio MCP
 server. Two additional subcommands manage setup and diagnostics:
 
 - `ghark setup` idempotently installs or updates `ghark`'s four Claude Code
-  hooks in `~/.claude/settings.json` using direct console-script paths (no
-  per-call `uv run` overhead), preserving all unrelated settings and hooks.
-  - `--project`: target `./.claude/settings.json` instead of user settings
-  - `--settings PATH`: target an explicit settings JSON file
+  hooks in `~/.claude/settings.json` and registers the `ghark` stdio MCP server
+  in `~/.claude.json` using direct console-script paths (no per-call `uv run`
+  overhead), preserving all unrelated settings, hooks, and MCP servers.
+  - `--project`: target `./.claude/settings.json` and `./.mcp.json` instead of
+    user config
+  - `--settings PATH`: target an explicit settings JSON file (hooks only)
   - `--timeout SECONDS`: wake hook timeout in seconds (default `86400`)
-  - `--dry-run`: print resulting hook commands without writing
+  - `--dry-run`: print resulting hook and MCP config without writing
 - `ghark doctor` checks the configured GitHub host, token resolution source,
-  live GitHub API connectivity, `gh` CLI availability, hook wiring, and
-  state-directory permissions / active session leases.
-  - `--project` / `--settings PATH`: choose which settings file to inspect
+  live GitHub API connectivity, `gh` CLI availability, hook wiring, Claude Code
+  MCP server registration, and state-directory permissions / active leases.
+  - `--project` / `--settings PATH`: choose which config files to inspect
   - `--offline`: skip the live GitHub API check
 
 ## Tools
@@ -110,10 +114,10 @@ server. Two additional subcommands manage setup and diagnostics:
 - `unsubscribe` takes the same `pr` argument and stops watching it.
 - `subscriptions` lists this process's active PRs. It waits up to 30 seconds
   for startup discovery to finish.
-- `pending_events` drains unread events with full bounded context (comment and
-  review bodies, inline thread file/line/diff hunk, failing check names and
-  URLs), commits watch checkpoints to disk, lowers the wake flag, and reports
-  any events dropped at the queue limit.
+- `pending_events` drains unread events with full bounded context (`wake_triggers`,
+  UTC `timestamp`, comment and review bodies, inline thread file/line/diff hunk,
+  failing check names and URLs), commits watch checkpoints to disk, lowers the
+  wake flag, and reports any events dropped at the queue limit.
 - `status` inspects watched PR snapshots, effective `wake_on`/`reviewers`,
   pending/dropped event counts, pending wake triggers, and poller backoff /
   rate-limit state.
@@ -150,7 +154,7 @@ session defaults with `GHARK_WAKE_ON` (either an explicit list, `none`, or
 
 | Tier | Triggers | Default | Notes |
 |---|---|---|---|
-| **Core & autonomous action** | `review`, `merged`, `closed`, `ci_failure`, `conflict` | **ON** | `ci_failure` and `conflict` wake at most once per `head_oid` commit transition. |
+| **Core & autonomous action** | `review`, `merged`, `closed`, `ci_failure`, `conflict` | **ON** | `ci_failure` and `conflict` suppress repeated wakes on the same `head_oid` until checks recover to `SUCCESS` or conflicts clear; additional checks failing while jobs remain in progress are still reported. |
 | **Workflow opt-in** | `approved`, `ci_success`, `behind`, `reopened`, `review_requested`, `ready_for_review`, `labeled`, `comment_edited` | **OFF** | Enable via `GHARK_WAKE_ON` or per-PR `subscribe(..., wake_on=...)`. `approved` and `comment_edited` apply to configured reviewers (`comment_edited` covers inline review-thread comments); `reopened` keeps closed PRs watched until reopened. |
 
 Comments from anyone other than a configured reviewer are never a default-on

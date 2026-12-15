@@ -45,7 +45,7 @@ class CliDispatchTests(unittest.TestCase):
     def test_cli_import_does_not_eagerly_load_http_or_mcp_stack(self) -> None:
         script = (
             "import sys, ghark.cli; "
-            "forbidden = {'httpx', 'pydantic', 'graphql_query', 'mcp', "
+            "forbidden = {'httpx', 'pydantic', 'graphql', 'mcp', "
             "'ghark.server', 'ghark.gh', 'ghark.gh.client'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"
@@ -276,6 +276,33 @@ class SetupCommandTests(unittest.TestCase):
         self.assertTrue(target.exists())
         data = json.loads(target.read_text(encoding="utf-8"))
         self.assertIn("PreToolUse", data["hooks"])
+        mcp_target = self.root / ".mcp.json"
+        self.assertTrue(mcp_target.exists())
+        mcp_data = json.loads(mcp_target.read_text(encoding="utf-8"))
+        self.assertEqual(mcp_data["mcpServers"]["ghark"]["type"], "stdio")
+        self.assertTrue(mcp_data["mcpServers"]["ghark"]["command"].endswith("ghark"))
+
+    def test_install_mcp_server_preserves_other_servers_and_keys(self) -> None:
+        mcp_path = self.root / ".claude.json"
+        mcp_path.write_text(
+            json.dumps(
+                {
+                    "theme": "dark",
+                    "mcpServers": {"other": {"type": "stdio", "command": "other-mcp"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        bin_dir = self.root / "bin"
+        updated = ghark.cli.install_mcp_server(mcp_path, bin_dir=bin_dir)
+        self.assertEqual(updated["theme"], "dark")
+        self.assertEqual(
+            updated["mcpServers"]["other"], {"type": "stdio", "command": "other-mcp"}
+        )
+        self.assertEqual(
+            updated["mcpServers"]["ghark"],
+            {"type": "stdio", "command": str(bin_dir / "ghark")},
+        )
 
     def test_setup_rejects_corrupt_json_without_overwriting(self) -> None:
         settings_path = self.root / "settings.json"
@@ -362,6 +389,11 @@ class SetupCommandTests(unittest.TestCase):
 class DoctorCommandTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.fake_home = self.root / "home"
+        self.fake_home.mkdir()
+        self.enterContext(
+            mock.patch.object(pathlib.Path, "home", return_value=self.fake_home)
+        )
         self.settings_path = self.root / "settings.json"
         self.state_dir = self.root / "state"
         self.runner = CliRunner()
@@ -370,6 +402,7 @@ class DoctorCommandTests(unittest.TestCase):
         bin_dir = self.root / name
         bin_dir.mkdir(parents=True, exist_ok=True)
         for binary in (
+            "ghark",
             "ghark-hook-signature",
             "ghark-hook-subscribe",
             "ghark-hook-wake",
@@ -404,7 +437,9 @@ class DoctorCommandTests(unittest.TestCase):
         return next(c for c in checks if c.name == "hooks")
 
     def test_doctor_all_ok_with_live_probe_and_active_lease(self) -> None:
-        ghark.cli.install_hooks(self.settings_path, bin_dir=self._make_hook_bin_dir())
+        bin_dir = self._make_hook_bin_dir()
+        ghark.cli.install_hooks(self.settings_path, bin_dir=bin_dir)
+        ghark.cli.install_mcp_server(self.fake_home / ".claude.json", bin_dir=bin_dir)
         self.state_dir.mkdir()
         env = {"GH_TOKEN": "ghp_super_secret_value_123"}
 
@@ -422,11 +457,64 @@ class DoctorCommandTests(unittest.TestCase):
             )
 
         by_name = {check.name: check for check in checks}
-        self.assertEqual([c.status for c in checks], ["ok"] * 6)
+        self.assertEqual([c.status for c in checks], ["ok"] * 7)
         self.assertIn("GH_TOKEN", by_name["github_token"].detail)
         self.assertNotIn("ghp_super_secret_value_123", by_name["github_token"].detail)
         self.assertIn("@octocat", by_name["github_api"].detail)
         self.assertIn("1 active lease: s-active (pid 202)", by_name["state_dir"].detail)
+        self.assertIn(".claude.json", by_name["mcp_server"].detail)
+
+    def test_doctor_reports_mcp_server_missing_registered_and_broken(self) -> None:
+        bin_dir = self._make_hook_bin_dir()
+        ghark.cli.install_hooks(self.settings_path, bin_dir=bin_dir)
+
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "tok"}, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+        ):
+            unregistered = ghark.cli.run_doctor(
+                settings_path=self.settings_path,
+                offline=True,
+                state_dir=self.state_dir,
+            )
+        mcp_warn = next(c for c in unregistered if c.name == "mcp_server")
+        self.assertEqual(mcp_warn.status, "warn")
+        self.assertIn("not registered", mcp_warn.detail)
+
+        # Broken command path fails doctor.
+        claude_json = self.fake_home / ".claude.json"
+        claude_json.write_text(
+            json.dumps(
+                {"mcpServers": {"ghark": {"type": "stdio", "command": "/no/ghark"}}}
+            ),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "tok"}, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+        ):
+            broken = ghark.cli.run_doctor(
+                settings_path=self.settings_path,
+                offline=True,
+                state_dir=self.state_dir,
+            )
+        mcp_fail = next(c for c in broken if c.name == "mcp_server")
+        self.assertEqual(mcp_fail.status, "fail")
+        self.assertIn("/no/ghark", mcp_fail.detail)
+
+        # Project-scoped .mcp.json passes with --project.
+        self.enterContext(contextlib.chdir(self.root))
+        ghark.cli.install_mcp_server(self.root / ".mcp.json", bin_dir=bin_dir)
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "tok"}, clear=True),
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+        ):
+            project_checks = ghark.cli.run_doctor(
+                project=True, offline=True, state_dir=self.state_dir
+            )
+        mcp_ok = next(c for c in project_checks if c.name == "mcp_server")
+        self.assertEqual(mcp_ok.status, "ok")
+        self.assertIn(".mcp.json", mcp_ok.detail)
 
     def test_doctor_cli_offline_exits_zero_and_never_leaks_token(self) -> None:
         ghark.cli.install_hooks(self.settings_path, bin_dir=self._make_hook_bin_dir())
@@ -885,7 +973,7 @@ class DoctorCommandTests(unittest.TestCase):
             settings_path=self.settings_path
         )
         self.assertEqual(missing_matcher.status, "fail")
-        self.assertIn("missing matcher", missing_matcher.detail)
+        self.assertIn("has matcher None", missing_matcher.detail)
 
         # Ghark hook placed under an unexpected event fails.
         data = ghark.cli.install_hooks(self.settings_path, bin_dir=bin_dir)
@@ -910,7 +998,7 @@ class DoctorCommandTests(unittest.TestCase):
         self,
     ) -> None:
         bin_dir = self._make_hook_bin_dir()
-        fake_home = self.root / "home"
+        fake_home = self.root / "home-split"
         fake_project = self.root / "project"
         fake_home.mkdir()
         fake_project.mkdir()
@@ -1035,7 +1123,7 @@ class DoctorCommandTests(unittest.TestCase):
         self.settings_path.write_text(json.dumps(data), encoding="utf-8")
         bad_quote = self._run_offline_hooks_check(settings_path=self.settings_path)
         self.assertEqual(bad_quote.status, "fail")
-        self.assertIn("invalid shell quoting", bad_quote.detail)
+        self.assertIn("invalid command quoting", bad_quote.detail)
 
         ghark.cli.install_hooks(self.settings_path, bin_dir=bin_dir)
         repaired = self._run_offline_hooks_check(settings_path=self.settings_path)
@@ -1066,40 +1154,10 @@ class DoctorCommandTests(unittest.TestCase):
         self.assertEqual(bad_tilde.status, "fail")
         self.assertIn("missing or not executable", bad_tilde.detail)
 
-    def test_doctor_and_setup_handle_env_wrappers_and_ignore_env_var_values(
+    def test_doctor_and_setup_ignore_unrelated_hooks_with_ghark_env_values(
         self,
     ) -> None:
         bin_dir = self._make_hook_bin_dir()
-
-        # Bare `env` wrapper with options + assignments resolves inner executable.
-        data = ghark.cli.install_hooks(self.settings_path, bin_dir=bin_dir)
-        sig_path = bin_dir / "ghark-hook-signature"
-        data["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = (
-            f"env -i -u FOO GHARK_HOST=ghe.example {sig_path}"
-        )
-        self.settings_path.write_text(json.dumps(data), encoding="utf-8")
-        ok_env = self._run_offline_hooks_check(settings_path=self.settings_path)
-        self.assertEqual(ok_env.status, "ok", ok_env.detail)
-
-        # Bare `env` wrapping a missing ghark binary fails.
-        data["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = (
-            "env FOO=1 /nonexistent/ghark-hook-signature"
-        )
-        self.settings_path.write_text(json.dumps(data), encoding="utf-8")
-        missing_inner = self._run_offline_hooks_check(settings_path=self.settings_path)
-        self.assertEqual(missing_inner.status, "fail")
-        self.assertIn("/nonexistent/ghark-hook-signature", missing_inner.detail)
-
-        # Broken explicit /bad/env fails even if inner ghark binary exists.
-        data["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = (
-            f"/bad/env FOO=1 {sig_path}"
-        )
-        self.settings_path.write_text(json.dumps(data), encoding="utf-8")
-        bad_env = self._run_offline_hooks_check(settings_path=self.settings_path)
-        self.assertEqual(bad_env.status, "fail")
-        self.assertIn("/bad/env", bad_env.detail)
-
-        # Unrelated hooks with ghark names in VAR=val prefixes are not ghark hooks.
         data = ghark.cli.install_hooks(self.settings_path, bin_dir=bin_dir)
         unrelated_direct = {
             "type": "command",
@@ -1177,53 +1235,6 @@ class DoctorCommandTests(unittest.TestCase):
             updated["hooks"]["PreToolUse"][0], {"matcher": "Write", "hooks": []}
         )
         self.assertEqual(updated["hooks"]["Stop"], [{"matcher": "Custom", "hooks": []}])
-
-    def test_doctor_detects_wake_hook_timeout_mismatches_and_invalid_values(
-        self,
-    ) -> None:
-        bin_dir = self._make_hook_bin_dir()
-
-        # CLI timeout disagrees with JSON timeout.
-        data = ghark.cli.install_hooks(
-            self.settings_path, bin_dir=bin_dir, timeout=3600
-        )
-        data["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] = 86400
-        self.settings_path.write_text(json.dumps(data), encoding="utf-8")
-        mismatch = self._run_offline_hooks_check(settings_path=self.settings_path)
-        self.assertEqual(mismatch.status, "fail")
-        self.assertIn("does not match hook timeout", mismatch.detail)
-
-        # Missing CLI timeout defaults to 86400, which mismatches JSON timeout 3600.
-        data = ghark.cli.install_hooks(
-            self.settings_path, bin_dir=bin_dir, timeout=3600
-        )
-        data["hooks"]["SessionStart"][0]["hooks"][0]["command"] = str(
-            bin_dir / "ghark-hook-wake"
-        )
-        self.settings_path.write_text(json.dumps(data), encoding="utf-8")
-        default_mismatch = self._run_offline_hooks_check(
-            settings_path=self.settings_path
-        )
-        self.assertEqual(default_mismatch.status, "fail")
-        self.assertIn("does not match hook timeout", default_mismatch.detail)
-
-        # Invalid CLI timeout argument fails.
-        data = ghark.cli.install_hooks(self.settings_path, bin_dir=bin_dir)
-        data["hooks"]["PostToolUse"][0]["hooks"][0]["command"] = (
-            f"{bin_dir / 'ghark-hook-wake'} not-a-number"
-        )
-        self.settings_path.write_text(json.dumps(data), encoding="utf-8")
-        bad_cli = self._run_offline_hooks_check(settings_path=self.settings_path)
-        self.assertEqual(bad_cli.status, "fail")
-        self.assertIn("invalid CLI timeout", bad_cli.detail)
-
-        # Invalid JSON timeout value fails.
-        data = ghark.cli.install_hooks(self.settings_path, bin_dir=bin_dir)
-        data["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"] = True
-        self.settings_path.write_text(json.dumps(data), encoding="utf-8")
-        bad_json = self._run_offline_hooks_check(settings_path=self.settings_path)
-        self.assertEqual(bad_json.status, "fail")
-        self.assertIn("invalid timeout", bad_json.detail)
 
     def test_setup_output_passes_doctor_hook_checks_cleanly(self) -> None:
         # Setup with spaced executable path passes doctor cleanly.

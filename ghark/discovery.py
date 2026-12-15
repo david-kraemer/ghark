@@ -98,13 +98,13 @@ async def resolve_checkout_dir(
         return project_dir
     try:
         project_common = await git_common_dir(project_dir)
-    except RuntimeError, TimeoutError, OSError:
+    except (RuntimeError, TimeoutError, OSError):
         return project_dir
     for candidate in candidates:
         try:
             if await git_common_dir(candidate) == project_common:
                 return candidate
-        except RuntimeError, TimeoutError, OSError:
+        except (RuntimeError, TimeoutError, OSError):
             continue
     return project_dir
 

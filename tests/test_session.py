@@ -98,21 +98,21 @@ class SessionStateTests(unittest.TestCase):
         cursor = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         state = ghark.session.SessionState()
         state.subscribe(ghark.models.WatchState.initial(pr, snapshot, None, cursor))
-        first = ghark.models.ThreadCommentDetail(
-            comment_id=1,
-            body="Rename this.",
-            actor="alice",
+        first = ghark.models.ObservedReviewComment(
+            ghark.models.ThreadCommentDetail(
+                comment_id=1, body="Rename this.", actor="alice"
+            ),
             created_at=cursor + datetime.timedelta(seconds=10),
         )
-        second = ghark.models.ThreadCommentDetail(
-            comment_id=2,
-            body="And this.",
-            actor="bob",
+        second = ghark.models.ObservedReviewComment(
+            ghark.models.ThreadCommentDetail(
+                comment_id=2, body="And this.", actor="bob"
+            ),
             created_at=cursor + datetime.timedelta(seconds=70),
         )
 
         def poll(
-            seconds: int, *comments: ghark.models.ThreadCommentDetail
+            seconds: int, *comments: ghark.models.ObservedReviewComment
         ) -> tuple[ghark.models.ActivityEvent, ...]:
             watch = state.watch(pr)
             assert watch is not None
@@ -153,19 +153,23 @@ class SessionStateTests(unittest.TestCase):
             timeline_entries=(),
             review_comments=(
                 # Drafted in a review that was pending at subscription.
-                ghark.models.ThreadCommentDetail(
-                    comment_id=1,
-                    body="Drafted.",
-                    actor="alice",
-                    review_id=50,
+                ghark.models.ObservedReviewComment(
+                    ghark.models.ThreadCommentDetail(
+                        comment_id=1,
+                        body="Drafted.",
+                        actor="alice",
+                        review_id=50,
+                    ),
                     created_at=before,
                 ),
                 # An edit to a comment from a review submitted earlier.
-                ghark.models.ThreadCommentDetail(
-                    comment_id=2,
-                    body="Edited.",
-                    actor="alice",
-                    review_id=40,
+                ghark.models.ObservedReviewComment(
+                    ghark.models.ThreadCommentDetail(
+                        comment_id=2,
+                        body="Edited.",
+                        actor="alice",
+                        review_id=40,
+                    ),
                     created_at=before,
                 ),
             ),
@@ -207,11 +211,13 @@ class SessionStateTests(unittest.TestCase):
                     ),
                 ),
                 review_comments=(
-                    ghark.models.ThreadCommentDetail(
-                        comment_id=1,
-                        body="Inline comment.",
-                        actor="reviewer",
-                        review_id=60,
+                    ghark.models.ObservedReviewComment(
+                        ghark.models.ThreadCommentDetail(
+                            comment_id=1,
+                            body="Inline comment.",
+                            actor="reviewer",
+                            review_id=60,
+                        ),
                         created_at=cursor,
                     ),
                 ),
@@ -839,37 +845,41 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
         t3 = t0 + datetime.timedelta(seconds=30)
         t_pre = t0 - datetime.timedelta(seconds=60)
 
-        comment_new = ghark.models.ThreadCommentDetail(
-            comment_id=10,
-            body="Initial note",
-            actor="reviewer",
+        comment_new = ghark.models.ObservedReviewComment(
+            ghark.models.ThreadCommentDetail(
+                comment_id=10, body="Initial note", actor="reviewer"
+            ),
             created_at=t1,
             updated_at=t1,
         )
         comment_edited_once = dataclasses.replace(
-            comment_new, body="Edited note", updated_at=t2
+            comment_new,
+            comment=dataclasses.replace(comment_new.comment, body="Edited note"),
+            updated_at=t2,
         )
         comment_edited_twice = dataclasses.replace(
-            comment_new, body="Edited again", updated_at=t3
+            comment_new,
+            comment=dataclasses.replace(comment_new.comment, body="Edited again"),
+            updated_at=t3,
         )
-        pre_sub_edited_before = ghark.models.ThreadCommentDetail(
-            comment_id=5,
-            body="Old edit",
-            actor="reviewer",
+        pre_sub_edited_before = ghark.models.ObservedReviewComment(
+            ghark.models.ThreadCommentDetail(
+                comment_id=5, body="Old edit", actor="reviewer"
+            ),
             created_at=t_pre,
             updated_at=t0 - datetime.timedelta(seconds=1),
         )
-        pre_sub_edited_after = ghark.models.ThreadCommentDetail(
-            comment_id=6,
-            body="Pre-sub edited after sub",
-            actor="reviewer",
+        pre_sub_edited_after = ghark.models.ObservedReviewComment(
+            ghark.models.ThreadCommentDetail(
+                comment_id=6, body="Pre-sub edited after sub", actor="reviewer"
+            ),
             created_at=t_pre,
             updated_at=t2,
         )
-        stranger_edit = ghark.models.ThreadCommentDetail(
-            comment_id=7,
-            body="Untrusted edit",
-            actor="stranger",
+        stranger_edit = ghark.models.ObservedReviewComment(
+            ghark.models.ThreadCommentDetail(
+                comment_id=7, body="Untrusted edit", actor="stranger"
+            ),
             created_at=t_pre,
             updated_at=t2,
         )
@@ -1330,9 +1340,9 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
         plus2 = datetime.timezone(datetime.timedelta(hours=2))
 
         with self.assertRaises(ValueError):
-            ghark.models.ThreadCommentDetail(
-                comment_id=1,
-                body="naive",
+            ghark.models.ObservedReviewComment(
+                ghark.models.ThreadCommentDetail(comment_id=1, body="naive"),
+                created_at=t0,
                 updated_at=datetime.datetime(2026, 1, 1, 12, 0, 0),
             )
 
@@ -1346,28 +1356,27 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
         state.subscribe(watch0)
 
         # Pre-sub edit (before t0) is ignored AND not stored in seen_comment_edits.
-        pre_sub_old = ghark.models.ThreadCommentDetail(
-            comment_id=1,
-            body="old edit",
-            actor="reviewer",
+        pre_sub_old = ghark.models.ObservedReviewComment(
+            ghark.models.ThreadCommentDetail(
+                comment_id=1, body="old edit", actor="reviewer"
+            ),
             created_at=t_pre,
             updated_at=t0 - datetime.timedelta(seconds=1),
         )
         # Pending review comment submitted at t1: emitted once as THREAD_COMMENT,
         # not re-emitted on overlap.
-        pending_comment = ghark.models.ThreadCommentDetail(
-            comment_id=2,
-            body="pending draft",
-            actor="reviewer",
-            review_id=500,
+        pending_comment = ghark.models.ObservedReviewComment(
+            ghark.models.ThreadCommentDetail(
+                comment_id=2, body="pending draft", actor="reviewer", review_id=500
+            ),
             created_at=t_pre,
             updated_at=t1,
         )
         # Unedited comment (updated_at == created_at).
-        unedited = ghark.models.ThreadCommentDetail(
-            comment_id=3,
-            body="plain",
-            actor="reviewer",
+        unedited = ghark.models.ObservedReviewComment(
+            ghark.models.ThreadCommentDetail(
+                comment_id=3, body="plain", actor="reviewer"
+            ),
             created_at=t1,
             updated_at=t1,
         )
@@ -1390,15 +1399,19 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
         state.flush_pending()
 
         # Overlap poll with pending comment, unedited comment, and signed reviewer edit.
-        signed_edit = ghark.models.ThreadCommentDetail(
-            comment_id=4,
-            body=f"Agent edit\n\n{ghark.models.CLAUDE_SIGNATURE}",
-            actor="reviewer",
+        signed_edit = ghark.models.ObservedReviewComment(
+            ghark.models.ThreadCommentDetail(
+                comment_id=4,
+                body=f"Agent edit\n\n{ghark.models.CLAUDE_SIGNATURE}",
+                actor="reviewer",
+            ),
             created_at=t_pre,
             updated_at=t2,
         )
         edit_offset = dataclasses.replace(
-            unedited, body="edit 1", updated_at=t2.astimezone(plus2)
+            unedited,
+            comment=dataclasses.replace(unedited.comment, body="edit 1"),
+            updated_at=t2.astimezone(plus2),
         )
         events2 = state.record_poll(
             watch1,
@@ -1426,7 +1439,11 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
         # Same edit in UTC matches the +02:00 normalized timestamp (no duplicate).
         watch2 = state.watch(pr)
         assert watch2 is not None
-        edit_utc = dataclasses.replace(unedited, body="edit 1", updated_at=t2)
+        edit_utc = dataclasses.replace(
+            unedited,
+            comment=dataclasses.replace(unedited.comment, body="edit 1"),
+            updated_at=t2,
+        )
         self.assertEqual(
             state.record_poll(
                 watch2,
@@ -1438,7 +1455,11 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
         # Second edit to comment 3 replaces prior timestamp (bounded 1 entry per ID).
         watch3 = state.watch(pr)
         assert watch3 is not None
-        edit_newer = dataclasses.replace(unedited, body="edit 2", updated_at=t3)
+        edit_newer = dataclasses.replace(
+            unedited,
+            comment=dataclasses.replace(unedited.comment, body="edit 2"),
+            updated_at=t3,
+        )
         events4 = state.record_poll(
             watch3,
             ghark.models.PollResult(_snapshot(), "c4", t3, (), (edit_newer,)),
@@ -1859,3 +1880,51 @@ class WakeTriggerTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.assertIsNone(reopen_state.watch(pr))
+
+    def test_ci_and_conflict_suppression_resets_after_recovery_on_same_head(
+        self,
+    ) -> None:
+        wt = ghark.models.WakeTrigger
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        t0 = datetime.datetime(2026, 1, 1, 12, 0, 0, tzinfo=datetime.UTC)
+        clean = dataclasses.replace(_snapshot(), head_oid="sha-a")
+        failing = dataclasses.replace(clean, checks=ghark.models.CheckState.FAILURE)
+        conflicting = dataclasses.replace(
+            clean,
+            mergeable=ghark.models.Mergeability.CONFLICTING,
+            merge_state=ghark.models.MergeState.DIRTY,
+        )
+
+        state = ghark.session.SessionState()
+        state.subscribe(ghark.models.WatchState.initial(pr, clean, "c0", t0))
+
+        def poll(sec: int, snap: ghark.models.PullRequestSnapshot) -> None:
+            w = state.watch(pr)
+            assert w is not None
+            state.record_poll(
+                w,
+                ghark.models.PollResult(
+                    snap, f"c{sec}", t0 + datetime.timedelta(seconds=sec), (), ()
+                ),
+            )
+
+        # CI fails -> recovers to SUCCESS -> fails again on same sha-a: re-wakes.
+        poll(10, failing)
+        self.assertEqual(state.pending_triggers(), {wt.CI_FAILURE: (pr,)})
+        state.flush_pending()
+        poll(20, clean)
+        self.assertEqual(state.pending_triggers(), {})
+        state.flush_pending()
+        poll(30, failing)
+        self.assertEqual(state.pending_triggers(), {wt.CI_FAILURE: (pr,)})
+        state.flush_pending()
+
+        # Conflict -> recovers to MERGEABLE/CLEAN -> conflicts again: re-wakes.
+        poll(40, conflicting)
+        self.assertEqual(state.pending_triggers(), {wt.CONFLICT: (pr,)})
+        state.flush_pending()
+        poll(50, clean)
+        self.assertEqual(state.pending_triggers(), {})
+        state.flush_pending()
+        poll(60, conflicting)
+        self.assertEqual(state.pending_triggers(), {wt.CONFLICT: (pr,)})

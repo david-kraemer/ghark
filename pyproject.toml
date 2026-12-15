@@ -7,12 +7,18 @@ name = "ghark"
 version = "0.1.0"
 description = "Session-scoped GitHub pull request activity notifications over MCP"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.12"
+classifiers = [
+  "Operating System :: POSIX",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+]
 dependencies = [
-  "graphql-query>=1.4,<2",
+  "graphql-core>=3.3.2,<3.4",
   "httpx>=0.27,<1",
-  # MCP 1.30.0 imports rich.pretty.data, which Rich does not provide.
-  "mcp[cli]>=1.29,<1.30",
+  "mcp>=1.29,<2",
   "pydantic>=2,<3",
   "typer>=0.15,<1",
 ]
@@ -34,7 +40,7 @@ packages = ["ghark"]
 
 [tool.ruff]
 line-length = 88
-target-version = "py314"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = [

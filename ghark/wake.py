@@ -106,7 +106,7 @@ def wake_hook() -> None:
     """Run the waiter as an ``asyncRewake`` hook and exit with its status."""
     try:
         event = json.load(sys.stdin)
-    except json.JSONDecodeError, UnicodeDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         event = None
     session = hook_session_id(event, os.environ)
     if session is None:
@@ -188,7 +188,7 @@ def hook_timeout(argv: Sequence[str]) -> float:
     """The hook ``timeout`` named by the first argument, else the default."""
     try:
         timeout = float(argv[1])
-    except IndexError, ValueError:
+    except (IndexError, ValueError):
         return DEFAULT_TIMEOUT
     return timeout if math.isfinite(timeout) and timeout > 0 else DEFAULT_TIMEOUT
 
@@ -238,10 +238,12 @@ def server_lease(
 
 
 def server_ancestors() -> tuple[int, ...]:
-    """This process's parent and grandparent IDs, nearest first."""
+    """This process's ancestor PIDs up to ``ANCESTOR_DEPTH``, nearest first."""
     ancestors: list[int] = []
+    seen = {os.getpid()}
     pid = os.getppid()
-    while pid > 1 and len(ancestors) < ANCESTOR_DEPTH:
+    while pid > 1 and pid not in seen and len(ancestors) < ANCESTOR_DEPTH:
+        seen.add(pid)
         ancestors.append(pid)
         pid = _parent_pid(pid)
     return tuple(ancestors)
@@ -404,8 +406,11 @@ def _sweep_entry(path: pathlib.Path, now: float, directory: pathlib.Path) -> Non
         return
     if path.suffix in {".alive", ".waiter"}:
         with _exclusive(path) as held:
-            if held:
-                path.unlink()
+            if (
+                held is not None
+                and now - os.fstat(held.fileno()).st_mtime >= ABANDONED_AGE
+            ):
+                path.unlink(missing_ok=True)
         return
     if is_state or path.suffix == ".pending":
         session_id = path.name.removesuffix(".state.json") if is_state else path.stem
@@ -471,7 +476,7 @@ def _read_flag(
         return None
     try:
         raw = pending_flag(session, state_dir=state_dir).read_text(encoding="utf-8")
-    except OSError, UnicodeDecodeError:
+    except (OSError, UnicodeDecodeError):
         return None
     if expected is None:
         return _parse_legacy_flag(raw)
@@ -537,14 +542,14 @@ def _served_session(
         fallback = _live_lease(cached, state_dir=directory)
         if fallback is not None and claude in fallback.ancestors:
             return fallback
-    return next(
-        (
-            lease
-            for lease in active_leases(state_dir=directory)
-            if claude in lease.ancestors
-        ),
-        None,
-    )
+    matches = [
+        lease
+        for lease in active_leases(state_dir=directory)
+        if claude in lease.ancestors
+    ]
+    if not matches:
+        return None
+    return min(matches, key=lambda lease: lease.ancestors.index(claude))
 
 
 def _parse_lease(text: str) -> tuple[int | None, tuple[int, ...]]:
@@ -590,7 +595,7 @@ def _live_lease(
             return None
         try:
             text = lease.read()
-        except OSError, UnicodeDecodeError:
+        except (OSError, UnicodeDecodeError):
             return LiveLease(session=session, pid=None, ancestors=())
     pid, ancestors = _parse_lease(text)
     legacy = _is_legacy_lease_text(text, pid, ancestors)
@@ -617,7 +622,7 @@ def _parent_pid(pid: int) -> int:
             text=True,
             timeout=5,
         )
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         return 0
     return _parse_ascii_pid(result.stdout.strip(), min_pid=1) or 0
 
@@ -626,8 +631,30 @@ def _parent_pid(pid: int) -> int:
 def _exclusive(path: pathlib.Path, wait: float = 0) -> Generator[TextIO | None]:
     """Hold an exclusive lock on ``path`` for the block; yield its handle if won."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+", encoding="utf-8") as lock:
-        yield lock if _lock(lock, time.monotonic() + wait) else None
+    deadline = time.monotonic() + wait
+    for _ in range(_MAX_LOCK_RETRIES):
+        lock = path.open("a+", encoding="utf-8")
+        if not _lock(lock, deadline):
+            lock.close()
+            yield None
+            return
+        if _same_inode(lock, path):
+            try:
+                yield lock
+            finally:
+                lock.close()
+            return
+        lock.close()
+    yield None
+
+
+def _same_inode(lock: TextIO, path: pathlib.Path) -> bool:
+    try:
+        fd_stat = os.fstat(lock.fileno())
+        path_stat = path.stat()
+    except OSError:
+        return False
+    return (fd_stat.st_dev, fd_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino)
 
 
 def _lock(lock: TextIO, deadline: float) -> bool:
@@ -663,7 +690,8 @@ LEASE_WAIT = 10
 ABANDONED_AGE = 30 * 86_400
 WAKE = 2
 QUIET = 0
-ANCESTOR_DEPTH = 2
+ANCESTOR_DEPTH = 6
+_MAX_LOCK_RETRIES = 8
 _SWEEP_SUFFIXES = frozenset({".alive", ".waiter", ".pending", ".tmp", ".wake"})
 _LEGACY_FLAG_PREFIXES = frozenset({str(WakeTrigger.MERGED), str(WakeTrigger.CLOSED)})
 _TRIGGER_SPECS: dict[WakeTrigger, _TriggerSpec] = {

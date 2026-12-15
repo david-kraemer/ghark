@@ -18,7 +18,14 @@ from typing import Any
 import anyio
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import CallToolResult, PingRequest, ServerResult, TextContent, Tool
+from mcp.types import (
+    CallToolResult,
+    EmptyResult,
+    PingRequest,
+    ServerResult,
+    TextContent,
+    Tool,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .channel import ClaudeChannel
@@ -28,6 +35,7 @@ from .gh import GitHubClient, GitHubError
 from .models import (
     DEFAULT_GITHUB_HOST,
     PullRequestRef,
+    PullRequestStatus,
     WakeTrigger,
     WatchPolicy,
     WatchState,
@@ -55,6 +63,7 @@ __version__ = package_version()
 DISCOVERY_WAIT_SECONDS = 30
 
 logger = logging.getLogger("ghark")
+_log_file_handler: logging.handlers.RotatingFileHandler | None = None
 
 
 def main() -> None:
@@ -141,7 +150,7 @@ def create_server(
         instructions=SERVER_INSTRUCTIONS,
         lifespan=lifespan,
     )
-    _wrap_ping_handler(server, channel)
+    _register_ping_handler(server, channel)
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
@@ -160,6 +169,9 @@ def _ready_event() -> anyio.Event:
     event = anyio.Event()
     event.set()
     return event
+
+
+type _ToolResult = dict[str, Any] | CallToolResult
 
 
 @dataclasses.dataclass(slots=True)
@@ -272,6 +284,10 @@ class SessionService:
             return {"status": "already_subscribed", "pr": str(pr)}
         with self._track_explicit_subscribe(pr, enabled=not from_discovery):
             watch = await self._fetch_baseline(pr, parsed_wake, raw_reviewers)
+            if (terminal_error := self._terminal_subscribe_error(watch)) is not None:
+                if from_discovery:
+                    return {"status": "skipped_terminal", "pr": str(pr)}
+                raise ValueError(terminal_error)
             if from_discovery and pr in self._explicit_subscribes:
                 return {"status": "already_subscribed", "pr": str(pr)}
             was_empty = not self.state.subscriptions()
@@ -422,6 +438,20 @@ class SessionService:
             current, parsed_wake, reviewers, from_discovery=False
         )
 
+    def _terminal_subscribe_error(self, watch: WatchState) -> str | None:
+        if watch.snapshot.status is PullRequestStatus.MERGED:
+            return f"Pull request {watch.pr} is already merged."
+        effective_wake = watch.policy.effective_wake_on(self.state.wake_on)
+        if (
+            watch.snapshot.status is PullRequestStatus.CLOSED
+            and WakeTrigger.REOPENED not in effective_wake
+        ):
+            return (
+                f"Pull request {watch.pr} is already closed; pass "
+                "wake_on='+reopened' to watch for reopens."
+            )
+        return None
+
     def _subscribe_response(
         self, status: str, watch: WatchState, *, include_baseline: bool
     ) -> dict[str, Any]:
@@ -518,7 +548,6 @@ class SessionService:
 
 # --- MCP tool registry & server wiring helpers --------------------------------
 
-type _ToolResult = dict[str, Any] | CallToolResult
 type _ToolHandler = Callable[
     [SessionService, Any], _ToolResult | Awaitable[_ToolResult]
 ]
@@ -648,14 +677,10 @@ def _attach_channel(server: Server, channel: ClaudeChannel) -> None:
         channel.attach(server.request_context.session)
 
 
-def _wrap_ping_handler(server: Server, channel: ClaudeChannel) -> None:
-    default_ping = server.request_handlers.get(PingRequest)
-    if default_ping is None:
-        return
-
-    async def handle_ping(request: PingRequest) -> ServerResult:
+def _register_ping_handler(server: Server, channel: ClaudeChannel) -> None:
+    async def handle_ping(_request: PingRequest) -> ServerResult:
         _attach_channel(server, channel)
-        return await default_ping(request)
+        return ServerResult(EmptyResult())
 
     server.request_handlers[PingRequest] = handle_ping
 
@@ -723,29 +748,49 @@ def _wake_lease(claude_session: str | None) -> Generator[bool]:
 
 
 def _log_signal_and_exit(signum: int, _frame: types.FrameType | None) -> None:
-    """Record the signal safely, then die by it as the default handler would.
+    """Record the signal safely to stderr and the log file, then die by it.
 
     A graceful cancel would hang: the stdin reader blocks in a worker thread
-    that cancellation cannot interrupt. Avoids Python's logging locks inside a
-    signal handler so re-entrant signals cannot deadlock.
+    that cancellation cannot interrupt. Uses ``os.write`` directly so
+    re-entrant signals cannot deadlock on Python's logging locks.
     """
-    message = f"ghark: received {signal.Signals(signum).name}; exiting.\n".encode()
-    with contextlib.suppress(OSError, ValueError, AttributeError):
-        os.write(sys.stderr.fileno(), message)
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    sig_name = signal.Signals(signum).name
+    message = (
+        f"{timestamp} {os.getpid()} INFO ghark: received {sig_name}; exiting.\n"
+    ).encode()
+    for fd in _signal_log_fds():
+        with contextlib.suppress(OSError):
+            os.write(fd, message)
     signal.signal(signum, signal.SIG_DFL)
     os.kill(os.getpid(), signum)
 
 
+def _signal_log_fds() -> list[int]:
+    fds: list[int] = []
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        fds.append(sys.stderr.fileno())
+    handler = _log_file_handler
+    if handler is not None and handler.stream is not None:
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            fd = handler.stream.fileno()
+            if fd not in fds:
+                fds.append(fd)
+    return fds
+
+
 def _configure_logging(log_file: pathlib.Path) -> None:
     """Log to stderr and to a shared file; the process ID separates sessions."""
+    global _log_file_handler
     handlers: list[logging.Handler] = [logging.StreamHandler()]
+    _log_file_handler = None
     try:
         log_file.parent.mkdir(parents=True, exist_ok=True)
-        handlers.append(
-            logging.handlers.RotatingFileHandler(
-                log_file, maxBytes=1_000_000, backupCount=3
-            )
+        file_handler = logging.handlers.RotatingFileHandler(
+            log_file, maxBytes=1_000_000, backupCount=3
         )
+        _log_file_handler = file_handler
+        handlers.append(file_handler)
     except OSError as exc:
         print(f"ghark: not logging to {log_file}: {exc}", file=sys.stderr)
     logging.basicConfig(

@@ -3,6 +3,8 @@
 import asyncio
 import contextlib
 import datetime
+import json
+import logging.handlers
 import os
 import pathlib
 import sys
@@ -13,10 +15,12 @@ from collections.abc import Sequence
 from typing import Any
 
 import anyio
+import httpx
 from _helpers import (
     _discovery_responder,
     _git,
     _mock_client,
+    _pr_payload,
     _QuietGitHub,
     _SingleObservationGitHub,
     _snapshot,
@@ -1699,24 +1703,84 @@ class StatusAndPollNowTests(unittest.IsolatedAsyncioTestCase):
             saved_after_drain.watches[0].policy.reviewers, frozenset({"alice"})
         )
 
-    def test_log_signal_and_exit_uses_os_write_without_logging_lock(self) -> None:
+    def test_log_signal_and_exit_writes_to_stderr_and_log_file(self) -> None:
         import signal
 
-        written: list[bytes] = []
+        log_path = self.state_dir / "signal.log"
+        written: list[tuple[int, bytes]] = []
 
         def fake_write(fd: int, data: bytes) -> int:
-            written.append(data)
+            written.append((fd, data))
             return len(data)
 
-        with (
-            unittest.mock.patch.object(ghark.server.logger, "warning") as log_warn,
-            unittest.mock.patch("os.write", side_effect=fake_write),
-            unittest.mock.patch("signal.signal") as set_sig,
-            unittest.mock.patch("os.kill") as do_kill,
-        ):
-            ghark.server._log_signal_and_exit(signal.SIGTERM, None)
+        file_handler = logging.handlers.RotatingFileHandler(
+            log_path, maxBytes=100_000, backupCount=1
+        )
+        try:
+            file_fd = file_handler.stream.fileno()
+            with (
+                unittest.mock.patch.object(
+                    ghark.server, "_log_file_handler", file_handler
+                ),
+                unittest.mock.patch.object(ghark.server.logger, "warning") as log_warn,
+                unittest.mock.patch("os.write", side_effect=fake_write),
+                unittest.mock.patch("signal.signal") as set_sig,
+                unittest.mock.patch("os.kill") as do_kill,
+            ):
+                ghark.server._log_signal_and_exit(signal.SIGTERM, None)
+        finally:
+            file_handler.close()
 
         log_warn.assert_not_called()
-        self.assertTrue(any(b"SIGTERM" in chunk for chunk in written), written)
+        fds = [fd for fd, _ in written]
+        self.assertIn(file_fd, fds)
+        pid_bytes = str(os.getpid()).encode()
+        self.assertTrue(
+            any(b"SIGTERM" in data and pid_bytes in data for _, data in written),
+            written,
+        )
         set_sig.assert_called_once_with(signal.SIGTERM, signal.SIG_DFL)
         do_kill.assert_called_once_with(os.getpid(), signal.SIGTERM)
+
+    async def test_subscribe_rejects_already_merged_or_closed_without_reopened(
+        self,
+    ) -> None:
+        state_payload = {"state": "MERGED", "merged": True}
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            query = json.loads(request.read())["query"]
+            if "PullRequest" not in query:
+                return httpx.Response(200, json={"data": {"viewer": {"login": "me"}}})
+            pr_record = _pr_payload(timeline_items={"pageInfo": {"endCursor": "c0"}})
+            pr_record["state"] = state_payload["state"]
+            pr_record["merged"] = state_payload["merged"]
+            return httpx.Response(
+                200, json={"data": {"repository": {"pullRequest": pr_record}}}
+            )
+
+        client = await _mock_client(respond)
+        try:
+            service = ghark.server.SessionService(
+                ghark.session.SessionState(), client, host="github.com"
+            )
+            merged_res = await service.dispatch("subscribe", {"pr": "owner/repo#12"})
+            assert isinstance(merged_res, CallToolResult)
+            self.assertTrue(merged_res.isError)
+            self.assertIn("already merged", merged_res.content[0].text)
+            self.assertEqual(service.state.subscriptions(), ())
+
+            state_payload["state"] = "CLOSED"
+            state_payload["merged"] = False
+            closed_res = await service.dispatch("subscribe", {"pr": "owner/repo#12"})
+            assert isinstance(closed_res, CallToolResult)
+            self.assertTrue(closed_res.isError)
+            self.assertIn("already closed", closed_res.content[0].text)
+
+            reopen_res = await service.dispatch(
+                "subscribe", {"pr": "owner/repo#12", "wake_on": "+reopened"}
+            )
+            self.assertIsInstance(reopen_res, dict)
+            assert isinstance(reopen_res, dict)
+            self.assertEqual(reopen_res["status"], "subscribed")
+        finally:
+            await client.close()

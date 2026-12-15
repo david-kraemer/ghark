@@ -1,6 +1,5 @@
 """Shared fixtures, stubs, and payload builders for offline ghark tests."""
 
-import datetime
 import json
 import pathlib
 import subprocess
@@ -152,7 +151,6 @@ def _event(
                 comment_id=1,
                 body=body,
                 actor=actor,
-                created_at=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
             ).bounded(),
         )
     elif activity_kind is ghark.models.ActivityKind.CHECKS:

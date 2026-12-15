@@ -5,7 +5,6 @@ import datetime
 import importlib.metadata
 import json
 import os
-import re
 import subprocess
 import sys
 import unittest
@@ -13,6 +12,8 @@ import unittest.mock
 from typing import Any
 
 import anyio
+import graphql
+import graphql.language.ast as gql_ast
 import httpx
 from _helpers import (
     _fixture,
@@ -428,7 +429,8 @@ class GitHubProjectionTests(unittest.TestCase):
             "html_url": "https://github.com/owner/repo/pull/12#discussion_r42",
         }
 
-        (comment,) = ghark.gh.rest_parse_review_comments([record])
+        (observed,) = ghark.gh.rest_parse_review_comments([record])
+        comment = observed.comment
 
         self.assertEqual(comment.comment_id, 42)
         self.assertEqual(comment.review_id, 99)
@@ -443,6 +445,7 @@ class GitHubProjectionTests(unittest.TestCase):
             ghark.models.PullRequestRef("owner", "repo", 12),
             _snapshot(),
             comment.bounded(),
+            timestamp=observed.created_at,
         )
         assert isinstance(event.detail, ghark.models.ThreadCommentDetail)
         self.assertEqual(
@@ -455,142 +458,606 @@ class GitHubProjectionTests(unittest.TestCase):
         bad_types = dict(
             record, line=True, original_line=False, in_reply_to_id=True, html_url=None
         )
-        (sanitized,) = ghark.gh.rest_parse_review_comments([bad_types])
+        (sanitized_obs,) = ghark.gh.rest_parse_review_comments([bad_types])
+        sanitized = sanitized_obs.comment
         self.assertIsNone(sanitized.line)
         self.assertIsNone(sanitized.in_reply_to_id)
         self.assertEqual(sanitized.url, "")
 
 
+_GITHUB_SUBSET_SCHEMA = graphql.build_schema(
+    """
+    scalar DateTime
+    scalar GitObjectID
+    scalar URI
+
+    enum PullRequestState { OPEN CLOSED MERGED }
+    enum MergeableState { MERGEABLE CONFLICTING UNKNOWN }
+    enum MergeStateStatus {
+      BEHIND BLOCKED CLEAN DIRTY DRAFT HAS_HOOKS UNKNOWN UNSTABLE
+    }
+    enum StatusState { ERROR EXPECTED FAILURE PENDING SUCCESS }
+    enum PullRequestReviewState {
+      PENDING COMMENTED APPROVED CHANGES_REQUESTED DISMISSED
+    }
+    enum CheckStatusState {
+      QUEUED IN_PROGRESS COMPLETED WAITING PENDING REQUESTED
+    }
+    enum CheckConclusionState {
+      ACTION_REQUIRED TIMED_OUT CANCELLED FAILURE SUCCESS
+      NEUTRAL SKIPPED STARTUP_FAILURE STALE
+    }
+    enum PullRequestTimelineItemsItemType {
+      PULL_REQUEST_COMMIT
+      PULL_REQUEST_REVIEW
+      ISSUE_COMMENT
+      CLOSED_EVENT
+      REOPENED_EVENT
+      MERGED_EVENT
+      REVIEW_REQUESTED_EVENT
+      READY_FOR_REVIEW_EVENT
+      LABELED_EVENT
+    }
+
+    type PageInfo {
+      hasNextPage: Boolean!
+      endCursor: String
+    }
+
+    interface Actor { login: String! }
+    type User implements Actor {
+      login: String!
+      pullRequests(
+        states: [PullRequestState!]
+        first: Int
+        after: String
+      ): PullRequestConnection!
+    }
+    type Bot implements Actor { login: String! }
+    type Mannequin implements Actor { login: String! }
+    type Team { name: String! }
+    union RequestedReviewer = User | Team | Bot | Mannequin
+
+    type GitActor { name: String }
+    type Label { name: String! }
+
+    type CheckRun {
+      name: String!
+      status: CheckStatusState!
+      conclusion: CheckConclusionState
+      detailsUrl: URI
+    }
+
+    type StatusContext {
+      context: String!
+      state: StatusState!
+      targetUrl: URI
+    }
+
+    union StatusCheckRollupContext = CheckRun | StatusContext
+    type StatusCheckRollupContextConnection { nodes: [StatusCheckRollupContext] }
+
+    type StatusCheckRollup {
+      state: StatusState!
+      contexts(first: Int, last: Int): StatusCheckRollupContextConnection!
+    }
+
+    type Commit {
+      messageHeadline: String!
+      committedDate: DateTime!
+      author: GitActor
+      statusCheckRollup: StatusCheckRollup
+    }
+
+    type PullRequestCommit { commit: Commit! }
+    type PullRequestReview {
+      fullDatabaseId: String
+      state: PullRequestReviewState!
+      body: String!
+      url: URI!
+      submittedAt: DateTime
+      createdAt: DateTime!
+      author: Actor
+    }
+    type IssueComment {
+      fullDatabaseId: String
+      body: String!
+      url: URI!
+      createdAt: DateTime!
+      author: Actor
+    }
+    type ClosedEvent { createdAt: DateTime!, actor: Actor }
+    type ReopenedEvent { createdAt: DateTime!, actor: Actor }
+    type MergedEvent { createdAt: DateTime!, actor: Actor }
+    type ReviewRequestedEvent {
+      createdAt: DateTime!
+      actor: Actor
+      requestedReviewer: RequestedReviewer
+    }
+    type ReadyForReviewEvent { createdAt: DateTime!, actor: Actor }
+    type LabeledEvent { createdAt: DateTime!, actor: Actor, label: Label! }
+
+    union PullRequestTimelineItems =
+      | PullRequestCommit
+      | PullRequestReview
+      | IssueComment
+      | ClosedEvent
+      | ReopenedEvent
+      | MergedEvent
+      | ReviewRequestedEvent
+      | ReadyForReviewEvent
+      | LabeledEvent
+
+    type PullRequestTimelineItemsConnection {
+      nodes: [PullRequestTimelineItems]
+      pageInfo: PageInfo!
+    }
+    type PullRequestCommitConnection { nodes: [PullRequestCommit] }
+    type PullRequestReviewConnection { nodes: [PullRequestReview] }
+
+    type Repository {
+      name: String!
+      owner: Actor!
+      pullRequest(number: Int!): PullRequest
+    }
+
+    type PullRequest {
+      number: Int!
+      headRefName: String!
+      repository: Repository!
+      url: URI!
+      title: String!
+      state: PullRequestState!
+      merged: Boolean!
+      mergeable: MergeableState!
+      mergeStateStatus: MergeStateStatus!
+      headRefOid: GitObjectID!
+      updatedAt: DateTime!
+      commits(first: Int, last: Int): PullRequestCommitConnection!
+      timelineItems(
+        first: Int
+        last: Int
+        after: String
+        itemTypes: [PullRequestTimelineItemsItemType!]
+      ): PullRequestTimelineItemsConnection!
+      reviews(
+        states: [PullRequestReviewState!]
+        first: Int
+        last: Int
+      ): PullRequestReviewConnection!
+    }
+
+    type PullRequestConnection {
+      nodes: [PullRequest]
+      pageInfo: PageInfo!
+    }
+
+    type Query {
+      viewer: User!
+      repository(owner: String!, name: String!): Repository
+    }
+    """
+)
+
+
 class GraphQLQueryTests(unittest.TestCase):
-    def _assert_balanced_delimiters(self, query: str) -> None:
-        self.assertEqual(query.count("{"), query.count("}"))
-        self.assertEqual(query.count("("), query.count(")"))
-        self.assertEqual(query.count("["), query.count("]"))
-        self.assertGreater(query.count("{"), 0)
+    def _parse_and_validate(self, query: str) -> gql_ast.DocumentNode:
+        document = graphql.parse(query)
+        self.assertIsInstance(document, gql_ast.DocumentNode)
+        errors = graphql.validate(_GITHUB_SUBSET_SCHEMA, document)
+        self.assertEqual(errors, [], f"Validation errors: {errors}")
+        return document
+
+    def _operation(
+        self, document: gql_ast.DocumentNode
+    ) -> gql_ast.OperationDefinitionNode:
+        ops = [
+            defn
+            for defn in document.definitions
+            if isinstance(defn, gql_ast.OperationDefinitionNode)
+        ]
+        self.assertEqual(len(ops), 1)
+        return ops[0]
+
+    def _fragments(
+        self, document: gql_ast.DocumentNode
+    ) -> dict[str, gql_ast.FragmentDefinitionNode]:
+        frags = [
+            defn
+            for defn in document.definitions
+            if isinstance(defn, gql_ast.FragmentDefinitionNode)
+        ]
+        by_name = {frag.name.value: frag for frag in frags}
+        self.assertEqual(len(by_name), len(frags))
+        return by_name
+
+    def _var_defs(self, op: gql_ast.OperationDefinitionNode) -> dict[str, str]:
+        return {
+            vd.variable.name.value: graphql.print_ast(vd.type)
+            for vd in op.variable_definitions or ()
+        }
+
+    def _field(
+        self,
+        selection_set: gql_ast.SelectionSetNode | None,
+        name: str,
+        *,
+        alias: str | None = None,
+    ) -> gql_ast.FieldNode:
+        assert selection_set is not None
+        for sel in selection_set.selections:
+            if not isinstance(sel, gql_ast.FieldNode):
+                continue
+            sel_alias = sel.alias.value if sel.alias is not None else None
+            if sel.name.value == name and sel_alias == alias:
+                return sel
+        raise AssertionError(f"Field {name!r} (alias={alias!r}) not found")
+
+    def _arg(self, field: gql_ast.FieldNode, name: str) -> gql_ast.ValueNode:
+        for arg in field.arguments or ():
+            if arg.name.value == name:
+                return arg.value
+        raise AssertionError(
+            f"Argument {name!r} not found on field {field.name.value!r}"
+        )
+
+    def _field_names(
+        self, selection_set: gql_ast.SelectionSetNode | None
+    ) -> frozenset[str]:
+        assert selection_set is not None
+        return frozenset(
+            sel.name.value
+            for sel in selection_set.selections
+            if isinstance(sel, gql_ast.FieldNode)
+        )
+
+    def _spread_names(
+        self, selection_set: gql_ast.SelectionSetNode | None
+    ) -> list[str]:
+        assert selection_set is not None
+        return [
+            sel.name.value
+            for sel in selection_set.selections
+            if isinstance(sel, gql_ast.FragmentSpreadNode)
+        ]
+
+    def _inline_fragments(
+        self, selection_set: gql_ast.SelectionSetNode | None
+    ) -> dict[str, gql_ast.InlineFragmentNode]:
+        assert selection_set is not None
+        return {
+            sel.type_condition.name.value: sel
+            for sel in selection_set.selections
+            if isinstance(sel, gql_ast.InlineFragmentNode)
+            and sel.type_condition is not None
+        }
+
+    def _assert_enum_list(self, value: gql_ast.ValueNode, expected: list[str]) -> None:
+        self.assertIsInstance(value, gql_ast.ListValueNode)
+        assert isinstance(value, gql_ast.ListValueNode)
+        for item in value.values:
+            self.assertIsInstance(item, gql_ast.EnumValueNode)
+        self.assertEqual(
+            [
+                item.value
+                for item in value.values
+                if isinstance(item, gql_ast.EnumValueNode)
+            ],
+            expected,
+        )
+
+    def _assert_pr_snapshot_fragment(
+        self, fragment: gql_ast.FragmentDefinitionNode
+    ) -> None:
+        self.assertEqual(fragment.type_condition.name.value, "PullRequest")
+        self.assertEqual(
+            self._field_names(fragment.selection_set),
+            frozenset(
+                {
+                    "url",
+                    "title",
+                    "state",
+                    "merged",
+                    "mergeable",
+                    "mergeStateStatus",
+                    "headRefOid",
+                    "updatedAt",
+                    "commits",
+                }
+            ),
+        )
+        commits = self._field(fragment.selection_set, "commits")
+        last_arg = self._arg(commits, "last")
+        self.assertIsInstance(last_arg, gql_ast.IntValueNode)
+        assert isinstance(last_arg, gql_ast.IntValueNode)
+        self.assertEqual(last_arg.value, "1")
+        nodes = self._field(commits.selection_set, "nodes")
+        commit = self._field(nodes.selection_set, "commit")
+        rollup = self._field(commit.selection_set, "statusCheckRollup")
+        self.assertEqual(self._field_names(rollup.selection_set), frozenset({"state"}))
+
+    def _assert_timeline_item_fragment(
+        self, fragment: gql_ast.FragmentDefinitionNode
+    ) -> None:
+        self.assertEqual(fragment.type_condition.name.value, "PullRequestTimelineItems")
+        inlines = self._inline_fragments(fragment.selection_set)
+        self.assertEqual(frozenset(inlines), ghark.gh.TIMELINE_TYPENAMES)
+
+        commit = self._field(inlines["PullRequestCommit"].selection_set, "commit")
+        self.assertEqual(
+            self._field_names(commit.selection_set),
+            frozenset({"messageHeadline", "committedDate", "author"}),
+        )
+        self.assertEqual(
+            self._field_names(
+                self._field(commit.selection_set, "author").selection_set
+            ),
+            frozenset({"name"}),
+        )
+
+        review = inlines["PullRequestReview"]
+        self.assertEqual(
+            self._field_names(review.selection_set),
+            frozenset(
+                {
+                    "fullDatabaseId",
+                    "state",
+                    "body",
+                    "url",
+                    "submittedAt",
+                    "createdAt",
+                    "author",
+                }
+            ),
+        )
+        self.assertEqual(
+            self._field_names(
+                self._field(review.selection_set, "author").selection_set
+            ),
+            frozenset({"login"}),
+        )
+
+        comment = inlines["IssueComment"]
+        self.assertEqual(
+            self._field_names(comment.selection_set),
+            frozenset({"fullDatabaseId", "body", "url", "createdAt", "author"}),
+        )
+
+        for event_name in (
+            "ClosedEvent",
+            "ReopenedEvent",
+            "MergedEvent",
+            "ReadyForReviewEvent",
+        ):
+            event_frag = inlines[event_name]
+            self.assertEqual(
+                self._field_names(event_frag.selection_set),
+                frozenset({"createdAt", "actor"}),
+            )
+            self.assertEqual(
+                self._field_names(
+                    self._field(event_frag.selection_set, "actor").selection_set
+                ),
+                frozenset({"login"}),
+            )
+
+        rr = inlines["ReviewRequestedEvent"]
+        self.assertEqual(
+            self._field_names(rr.selection_set),
+            frozenset({"createdAt", "actor", "requestedReviewer"}),
+        )
+        reviewer_inlines = self._inline_fragments(
+            self._field(rr.selection_set, "requestedReviewer").selection_set
+        )
+        self.assertEqual(
+            {
+                name: self._field_names(frag.selection_set)
+                for name, frag in reviewer_inlines.items()
+            },
+            {
+                "User": frozenset({"login"}),
+                "Team": frozenset({"name"}),
+                "Bot": frozenset({"login"}),
+                "Mannequin": frozenset({"login"}),
+            },
+        )
+
+        labeled = inlines["LabeledEvent"]
+        self.assertEqual(
+            self._field_names(labeled.selection_set),
+            frozenset({"createdAt", "actor", "label"}),
+        )
+        self.assertEqual(
+            self._field_names(
+                self._field(labeled.selection_set, "label").selection_set
+            ),
+            frozenset({"name"}),
+        )
 
     def test_viewer_login_query_syntax(self) -> None:
-        query = ghark.gh.gql.gql_viewer_login().render()
-        self._assert_balanced_delimiters(query)
-        self.assertTrue(query.startswith("query {"))
-        self.assertIn("viewer {", query)
-        self.assertIn("login", query)
+        query = ghark.gh.gql.gql_viewer_login()
+        doc = self._parse_and_validate(query)
+        op = self._operation(doc)
+        self.assertEqual(op.operation, gql_ast.OperationType.QUERY)
+        assert op.name is not None
+        self.assertEqual(op.name.value, "ViewerLogin")
+        self.assertEqual(self._var_defs(op), {})
+        viewer = self._field(op.selection_set, "viewer")
+        self.assertEqual(self._field_names(viewer.selection_set), frozenset({"login"}))
 
     def test_viewer_pull_requests_query_syntax(self) -> None:
-        query = ghark.gh.gql.gql_viewer_pull_requests().render()
-        self._assert_balanced_delimiters(query)
-        self.assertIn("query ViewerPullRequests(", query)
-        self.assertIn("$after: String", query)
-        self.assertIn("states: OPEN", query)
-        self.assertNotIn('"OPEN"', query)
-        self.assertIn("first: 100", query)
-        self.assertIn("after: $after", query)
-        self.assertIn("number", query)
-        self.assertIn("headRefName", query)
-        self.assertIn("repository {", query)
-        self.assertIn("name", query)
-        self.assertIn("owner {", query)
-        self.assertIn("login", query)
-        self.assertIn("hasNextPage", query)
-        self.assertIn("endCursor", query)
+        query = ghark.gh.gql.gql_viewer_pull_requests()
+        doc = self._parse_and_validate(query)
+        op = self._operation(doc)
+        assert op.name is not None
+        self.assertEqual(op.name.value, "ViewerPullRequests")
+        self.assertEqual(self._var_defs(op), {"after": "String"})
+        viewer = self._field(op.selection_set, "viewer")
+        prs = self._field(viewer.selection_set, "pullRequests")
+
+        states = self._arg(prs, "states")
+        self.assertIsInstance(states, gql_ast.EnumValueNode)
+        assert isinstance(states, gql_ast.EnumValueNode)
+        self.assertEqual(states.value, "OPEN")
+        first = self._arg(prs, "first")
+        self.assertIsInstance(first, gql_ast.IntValueNode)
+        assert isinstance(first, gql_ast.IntValueNode)
+        self.assertEqual(first.value, "100")
+        after = self._arg(prs, "after")
+        self.assertIsInstance(after, gql_ast.VariableNode)
+        assert isinstance(after, gql_ast.VariableNode)
+        self.assertEqual(after.name.value, "after")
+
+        nodes = self._field(prs.selection_set, "nodes")
+        self.assertEqual(
+            self._field_names(nodes.selection_set),
+            frozenset({"number", "headRefName", "repository"}),
+        )
+        repo = self._field(nodes.selection_set, "repository")
+        self.assertEqual(
+            self._field_names(repo.selection_set), frozenset({"name", "owner"})
+        )
+        self.assertEqual(
+            self._field_names(self._field(repo.selection_set, "owner").selection_set),
+            frozenset({"login"}),
+        )
+        page_info = self._field(prs.selection_set, "pageInfo")
+        self.assertEqual(
+            self._field_names(page_info.selection_set),
+            frozenset({"hasNextPage", "endCursor"}),
+        )
 
     def test_baseline_query_syntax(self) -> None:
-        query = ghark.gh.gql.gql_baseline().render()
-        self._assert_balanced_delimiters(query)
-        self.assertIn("query PullRequest(", query)
-        self.assertIn("$owner: String!", query)
-        self.assertIn("$name: String!", query)
-        self.assertIn("$number: Int!", query)
-        self.assertIn("owner: $owner", query)
-        self.assertIn("name: $name", query)
-        self.assertIn("number: $number", query)
-        self.assertIn("...PullRequestSnapshot", query)
-        self.assertIn("fragment PullRequestSnapshot on PullRequest {", query)
-        for field_name in (
-            "url",
-            "title",
-            "state",
-            "merged",
-            "mergeable",
-            "mergeStateStatus",
-            "headRefOid",
-            "updatedAt",
-            "statusCheckRollup",
-        ):
-            self.assertIn(field_name, query)
-        self.assertIn("last: 1", query)
-        self.assertIn("states: [PENDING]", query)
-        self.assertNotIn('"PENDING"', query)
-        self.assertIn("first: 10", query)
-        self.assertIn("fullDatabaseId", query)
+        query = ghark.gh.gql.gql_baseline()
+        doc = self._parse_and_validate(query)
+        op = self._operation(doc)
+        assert op.name is not None
+        self.assertEqual(op.name.value, "PullRequest")
+        self.assertEqual(
+            self._var_defs(op),
+            {"owner": "String!", "name": "String!", "number": "Int!"},
+        )
+        frags = self._fragments(doc)
+        self.assertEqual(frozenset(frags), frozenset({"PullRequestSnapshot"}))
+        self._assert_pr_snapshot_fragment(frags["PullRequestSnapshot"])
+
+        repo = self._field(op.selection_set, "repository")
+        pr = self._field(repo.selection_set, "pullRequest")
+        self.assertEqual(self._spread_names(pr.selection_set), ["PullRequestSnapshot"])
+
+        timeline = self._field(pr.selection_set, "timelineItems")
+        last_arg = self._arg(timeline, "last")
+        self.assertIsInstance(last_arg, gql_ast.IntValueNode)
+        assert isinstance(last_arg, gql_ast.IntValueNode)
+        self.assertEqual(last_arg.value, "1")
+        self.assertEqual(
+            self._field_names(
+                self._field(timeline.selection_set, "pageInfo").selection_set
+            ),
+            frozenset({"endCursor"}),
+        )
+
+        reviews = self._field(pr.selection_set, "reviews")
+        self._assert_enum_list(self._arg(reviews, "states"), ["PENDING"])
+        first_arg = self._arg(reviews, "first")
+        self.assertIsInstance(first_arg, gql_ast.IntValueNode)
+        assert isinstance(first_arg, gql_ast.IntValueNode)
+        self.assertEqual(first_arg.value, "10")
+        self.assertEqual(
+            self._field_names(
+                self._field(reviews.selection_set, "nodes").selection_set
+            ),
+            frozenset({"fullDatabaseId"}),
+        )
 
     def test_activity_query_syntax(self) -> None:
-        query = ghark.gh.gql.gql_activity().render()
-        self._assert_balanced_delimiters(query)
-        self.assertIn("query PullRequestEvents(", query)
-        self.assertIn("$owner: String!", query)
-        self.assertIn("$name: String!", query)
-        self.assertIn("$number: Int!", query)
-        self.assertIn("$after: String", query)
-        self.assertIn("...PullRequestSnapshot", query)
-        self.assertIn("fragment PullRequestSnapshot on PullRequest {", query)
-        self.assertIn("...TimelineItem", query)
-        self.assertIn("fragment TimelineItem on PullRequestTimelineItems {", query)
-        self.assertIn("first: 100", query)
-        self.assertNotIn("first: 20", query)
-        self.assertIn("after: $after", query)
-        expected_item_types = (
-            "itemTypes: [PULL_REQUEST_COMMIT, PULL_REQUEST_REVIEW, "
-            "ISSUE_COMMENT, CLOSED_EVENT, REOPENED_EVENT, MERGED_EVENT, "
-            "REVIEW_REQUESTED_EVENT, READY_FOR_REVIEW_EVENT, LABELED_EVENT]"
+        query = ghark.gh.gql.gql_activity()
+        doc = self._parse_and_validate(query)
+        op = self._operation(doc)
+        assert op.name is not None
+        self.assertEqual(op.name.value, "PullRequestEvents")
+        self.assertEqual(
+            self._var_defs(op),
+            {
+                "owner": "String!",
+                "name": "String!",
+                "number": "Int!",
+                "after": "String",
+            },
         )
-        self.assertIn(expected_item_types, query)
-        self.assertNotIn('"PULL_REQUEST_COMMIT"', query)
-        self.assertIn("__typename", query)
-        for fragment in (
-            "... on PullRequestCommit {",
-            "... on PullRequestReview {",
-            "... on IssueComment {",
-            "... on ClosedEvent {",
-            "... on ReopenedEvent {",
-            "... on MergedEvent {",
-            "... on ReviewRequestedEvent {",
-            "... on ReadyForReviewEvent {",
-            "... on LabeledEvent {",
-        ):
-            self.assertIn(fragment, query)
-        for inner_field in (
-            "messageHeadline",
-            "author {",
-            "name",
-            "fullDatabaseId",
-            "state",
-            "body",
-            "url",
-            "login",
-            "actor {",
-        ):
-            self.assertIn(inner_field, query)
-        self.assertIn("hasNextPage", query)
-        self.assertIn("endCursor", query)
+        frags = self._fragments(doc)
+        self.assertEqual(
+            frozenset(frags), frozenset({"PullRequestSnapshot", "TimelineItem"})
+        )
+        self._assert_pr_snapshot_fragment(frags["PullRequestSnapshot"])
+        self._assert_timeline_item_fragment(frags["TimelineItem"])
+
+        repo = self._field(op.selection_set, "repository")
+        pr = self._field(repo.selection_set, "pullRequest")
+        self.assertEqual(self._spread_names(pr.selection_set), ["PullRequestSnapshot"])
+
+        timeline = self._field(pr.selection_set, "timelineItems")
+        first_arg = self._arg(timeline, "first")
+        self.assertIsInstance(first_arg, gql_ast.IntValueNode)
+        assert isinstance(first_arg, gql_ast.IntValueNode)
+        self.assertEqual(first_arg.value, "100")
+        after_arg = self._arg(timeline, "after")
+        self.assertIsInstance(after_arg, gql_ast.VariableNode)
+        assert isinstance(after_arg, gql_ast.VariableNode)
+        self.assertEqual(after_arg.name.value, "after")
+        expected_item_types = [
+            item_type for item_type, _ in ghark.gh.gql_timeline_specs()
+        ]
+        self._assert_enum_list(self._arg(timeline, "itemTypes"), expected_item_types)
+
+        nodes = self._field(timeline.selection_set, "nodes")
+        self.assertEqual(
+            self._field_names(nodes.selection_set), frozenset({"__typename"})
+        )
+        self.assertEqual(self._spread_names(nodes.selection_set), ["TimelineItem"])
+        page_info = self._field(timeline.selection_set, "pageInfo")
+        self.assertEqual(
+            self._field_names(page_info.selection_set),
+            frozenset({"hasNextPage", "endCursor"}),
+        )
 
     def test_failed_checks_query_syntax(self) -> None:
-        query = ghark.gh.gql.gql_failed_checks().render()
-        self._assert_balanced_delimiters(query)
-        self.assertIn("query PullRequestFailedChecks(", query)
-        self.assertIn("$owner: String!", query)
-        self.assertIn("$name: String!", query)
-        self.assertIn("$number: Int!", query)
-        self.assertIn("contexts(", query)
-        self.assertIn("last: 100", query)
-        self.assertIn("__typename", query)
-        self.assertIn("... on CheckRun {", query)
-        self.assertIn("name", query)
-        self.assertIn("conclusion", query)
-        self.assertIn("detailsUrl", query)
-        self.assertIn("... on StatusContext {", query)
-        self.assertIn("context", query)
-        self.assertIn("state", query)
-        self.assertIn("targetUrl", query)
+        query = ghark.gh.gql.gql_failed_checks()
+        doc = self._parse_and_validate(query)
+        op = self._operation(doc)
+        assert op.name is not None
+        self.assertEqual(op.name.value, "PullRequestFailedChecks")
+        self.assertEqual(
+            self._var_defs(op),
+            {"owner": "String!", "name": "String!", "number": "Int!"},
+        )
+        repo = self._field(op.selection_set, "repository")
+        pr = self._field(repo.selection_set, "pullRequest")
+        commits = self._field(pr.selection_set, "commits")
+        commit_nodes = self._field(commits.selection_set, "nodes")
+        commit = self._field(commit_nodes.selection_set, "commit")
+        rollup = self._field(commit.selection_set, "statusCheckRollup")
+        contexts = self._field(rollup.selection_set, "contexts")
+        last_arg = self._arg(contexts, "last")
+        self.assertIsInstance(last_arg, gql_ast.IntValueNode)
+        assert isinstance(last_arg, gql_ast.IntValueNode)
+        self.assertEqual(last_arg.value, "100")
+
+        nodes = self._field(contexts.selection_set, "nodes")
+        self.assertEqual(
+            self._field_names(nodes.selection_set), frozenset({"__typename"})
+        )
+        inlines = self._inline_fragments(nodes.selection_set)
+        self.assertEqual(
+            {
+                name: self._field_names(frag.selection_set)
+                for name, frag in inlines.items()
+            },
+            {
+                "CheckRun": frozenset({"name", "status", "conclusion", "detailsUrl"}),
+                "StatusContext": frozenset({"context", "state", "targetUrl"}),
+            },
+        )
 
     def test_batch_activity_query_syntax(self) -> None:
         now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
@@ -608,38 +1075,73 @@ class GraphQLQueryTests(unittest.TestCase):
                 now,
             ),
         ]
-        operation, variables = ghark.gh.gql.gql_batch_activity(watches)
-        query = operation.render()
-        self._assert_balanced_delimiters(query)
-        self.assertIn("query PullRequestBatch(", query)
+        query, variables = ghark.gh.gql.gql_batch_activity(watches)
+        doc = self._parse_and_validate(query)
+        op = self._operation(doc)
+        assert op.name is not None
+        self.assertEqual(op.name.value, "PullRequestBatch")
+        frags = self._fragments(doc)
+        self.assertEqual(
+            frozenset(frags), frozenset({"PullRequestSnapshot", "TimelineItem"})
+        )
+        self._assert_pr_snapshot_fragment(frags["PullRequestSnapshot"])
+        self._assert_timeline_item_fragment(frags["TimelineItem"])
+
+        expected_var_defs = {
+            "owner0": "String!",
+            "name0": "String!",
+            "number0": "Int!",
+            "after0": "String",
+            "owner1": "String!",
+            "name1": "String!",
+            "number1": "Int!",
+            "after1": "String",
+        }
+        var_defs = self._var_defs(op)
+        self.assertEqual(var_defs, expected_var_defs)
+        self.assertEqual(frozenset(var_defs), frozenset(variables))
+
+        expected_item_types = [
+            item_type for item_type, _ in ghark.gh.gql_timeline_specs()
+        ]
         for idx in (0, 1):
-            self.assertIn(f"$owner{idx}: String!", query)
-            self.assertIn(f"$name{idx}: String!", query)
-            self.assertIn(f"$number{idx}: Int!", query)
-            self.assertIn(f"$after{idx}: String", query)
-            self.assertIn(f"pr{idx}: repository(", query)
-            self.assertIn(f"owner: $owner{idx}", query)
-            self.assertIn(f"name: $name{idx}", query)
-            self.assertIn(f"number: $number{idx}", query)
-            self.assertIn(f"after: $after{idx}", query)
-        self.assertEqual(query.count("...PullRequestSnapshot"), 2)
-        self.assertEqual(query.count("...TimelineItem"), 2)
-        self.assertEqual(
-            query.count("fragment PullRequestSnapshot on PullRequest {"), 1
-        )
-        self.assertEqual(
-            query.count("fragment TimelineItem on PullRequestTimelineItems {"), 1
-        )
-        self.assertIn("first: 20", query)
-        self.assertNotIn("first: 100", query)
-        self.assertIn(
-            "itemTypes: [PULL_REQUEST_COMMIT, PULL_REQUEST_REVIEW, "
-            "ISSUE_COMMENT, CLOSED_EVENT, REOPENED_EVENT, MERGED_EVENT, "
-            "REVIEW_REQUESTED_EVENT, READY_FOR_REVIEW_EVENT, LABELED_EVENT]",
-            query,
-        )
-        self.assertNotIn('"PULL_REQUEST_COMMIT"', query)
-        self.assertIn("... on PullRequestReview {", query)
+            repo = self._field(op.selection_set, "repository", alias=f"pr{idx}")
+            owner_arg = self._arg(repo, "owner")
+            name_arg = self._arg(repo, "name")
+            self.assertIsInstance(owner_arg, gql_ast.VariableNode)
+            self.assertIsInstance(name_arg, gql_ast.VariableNode)
+            assert isinstance(owner_arg, gql_ast.VariableNode)
+            assert isinstance(name_arg, gql_ast.VariableNode)
+            self.assertEqual(owner_arg.name.value, f"owner{idx}")
+            self.assertEqual(name_arg.name.value, f"name{idx}")
+
+            pr = self._field(repo.selection_set, "pullRequest")
+            number_arg = self._arg(pr, "number")
+            self.assertIsInstance(number_arg, gql_ast.VariableNode)
+            assert isinstance(number_arg, gql_ast.VariableNode)
+            self.assertEqual(number_arg.name.value, f"number{idx}")
+            self.assertEqual(
+                self._spread_names(pr.selection_set), ["PullRequestSnapshot"]
+            )
+
+            timeline = self._field(pr.selection_set, "timelineItems")
+            first_arg = self._arg(timeline, "first")
+            after_arg = self._arg(timeline, "after")
+            self.assertIsInstance(first_arg, gql_ast.IntValueNode)
+            self.assertIsInstance(after_arg, gql_ast.VariableNode)
+            assert isinstance(first_arg, gql_ast.IntValueNode)
+            assert isinstance(after_arg, gql_ast.VariableNode)
+            self.assertEqual(first_arg.value, "20")
+            self.assertEqual(after_arg.name.value, f"after{idx}")
+            self._assert_enum_list(
+                self._arg(timeline, "itemTypes"), expected_item_types
+            )
+            nodes = self._field(timeline.selection_set, "nodes")
+            self.assertEqual(
+                self._field_names(nodes.selection_set), frozenset({"__typename"})
+            )
+            self.assertEqual(self._spread_names(nodes.selection_set), ["TimelineItem"])
+
         self.assertEqual(
             variables,
             {
@@ -669,52 +1171,68 @@ class GraphQLQueryTests(unittest.TestCase):
             )
             for idx in range(20)
         ]
-        op_first, _ = ghark.gh.gql.gql_batch_activity(watches)
-        op_second, _ = ghark.gh.gql.gql_batch_activity(watches)
-        query_first = op_first.render()
-        query_second = op_second.render()
+        query_first, variables = ghark.gh.gql.gql_batch_activity(watches)
+        query_second, _ = ghark.gh.gql.gql_batch_activity(watches)
 
-        self._assert_balanced_delimiters(query_first)
+        doc = self._parse_and_validate(query_first)
         self.assertLess(len(query_first), 15_000)
+        frags = self._fragments(doc)
         self.assertEqual(
-            query_first.count("fragment PullRequestSnapshot on PullRequest {"), 1
+            frozenset(frags), frozenset({"PullRequestSnapshot", "TimelineItem"})
         )
         self.assertEqual(
-            query_first.count("fragment TimelineItem on PullRequestTimelineItems {"), 1
+            frozenset(self._var_defs(self._operation(doc))), frozenset(variables)
         )
-        self.assertIsNot(op_first, op_second)
         self.assertEqual(query_first, query_second)
 
     def test_gql_and_schema_typename_parity(self) -> None:
-        timeline_query = ghark.gh.gql_timeline_item().render()
-        requested_timeline = frozenset(
-            re.findall(r"^  \.\.\.\s+on\s+(\w+)", timeline_query, re.MULTILINE)
+        timeline_doc = graphql.parse(ghark.gh.gql_timeline_item())
+        timeline_frags = self._fragments(timeline_doc)
+        self.assertEqual(frozenset(timeline_frags), frozenset({"TimelineItem"}))
+        timeline_inlines = self._inline_fragments(
+            timeline_frags["TimelineItem"].selection_set
         )
+        requested_timeline = frozenset(timeline_inlines)
         spec_timeline = frozenset(
-            frag.type for _, frag in ghark.gh.gql_timeline_specs()
+            typename for _, typename in ghark.gh.gql_timeline_specs()
         )
         self.assertEqual(requested_timeline, spec_timeline)
         self.assertEqual(requested_timeline, ghark.gh.TIMELINE_TYPENAMES)
-        self.assertIn("... on User {", timeline_query)
-        self.assertIn("... on Team {", timeline_query)
-        self.assertIn("... on Bot {", timeline_query)
-        self.assertIn("... on Mannequin {", timeline_query)
 
-        checks_query = ghark.gh.gql_failed_checks().render()
-        requested_checks = frozenset(re.findall(r"\.\.\.\s+on\s+(\w+)", checks_query))
+        reviewer_field = self._field(
+            timeline_inlines["ReviewRequestedEvent"].selection_set, "requestedReviewer"
+        )
+        self.assertEqual(
+            frozenset(self._inline_fragments(reviewer_field.selection_set)),
+            frozenset({"User", "Team", "Bot", "Mannequin"}),
+        )
+
+        checks_doc = self._parse_and_validate(ghark.gh.gql_failed_checks())
+        op = self._operation(checks_doc)
+        repo = self._field(op.selection_set, "repository")
+        pr = self._field(repo.selection_set, "pullRequest")
+        commits = self._field(pr.selection_set, "commits")
+        commit_nodes = self._field(commits.selection_set, "nodes")
+        commit = self._field(commit_nodes.selection_set, "commit")
+        rollup = self._field(commit.selection_set, "statusCheckRollup")
+        contexts = self._field(rollup.selection_set, "contexts")
+        context_nodes = self._field(contexts.selection_set, "nodes")
+        requested_checks = frozenset(
+            self._inline_fragments(context_nodes.selection_set)
+        )
         self.assertEqual(requested_checks, ghark.gh.CHECK_CONTEXT_TYPENAMES)
 
     def test_git_and_config_import_isolation(self) -> None:
         checks = (
             (
                 "ghark.git",
-                "{'httpx', 'pydantic', 'graphql_query', 'mcp', 'typer', "
+                "{'httpx', 'pydantic', 'graphql', 'mcp', 'typer', "
                 "'ghark.cli', 'ghark.gh', 'ghark.gh.client', 'ghark.gh.schema', "
                 "'ghark.gh.gql'}",
             ),
             (
                 "ghark.config",
-                "{'httpx', 'pydantic', 'graphql_query', 'mcp', 'typer', "
+                "{'httpx', 'pydantic', 'graphql', 'mcp', 'typer', "
                 "'ghark.cli', 'ghark.gh', 'ghark.gh.client', 'ghark.gh.schema', "
                 "'ghark.gh.gql'}",
             ),
@@ -876,8 +1394,8 @@ class GraphQLQueryTests(unittest.TestCase):
             )
         self.assertEqual(len(comment_logs.output), 5)
         self.assertEqual(len(comments), 1)
-        self.assertEqual(comments[0].comment_id, 10)
-        self.assertEqual(comments[0].line, 0)
+        self.assertEqual(comments[0].comment.comment_id, 10)
+        self.assertEqual(comments[0].comment.line, 0)
         self.assertEqual(
             comments[0].created_at,
             datetime.datetime(2026, 1, 1, 0, 0, tzinfo=datetime.UTC),
@@ -1026,7 +1544,7 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             result.timeline_entries[0].kind, ghark.models.ActivityKind.REVIEW
         )
-        self.assertEqual(result.review_comments[0].comment_id, 7)
+        self.assertEqual(result.review_comments[0].comment.comment_id, 7)
         next_watch, _ = watch.apply_poll(result, frozenset())
         self.assertEqual(next_watch.cursors.seen_comment_ids, frozenset({7}))
         self.assertEqual(
@@ -1591,7 +2109,9 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
             # and evicts cached ETags for this PR.
             poll4 = await client.observation(watch)
             t4 = datetime.datetime(2026, 1, 1, 0, 4, 0, tzinfo=datetime.UTC)
-            self.assertEqual([c.comment_id for c in poll4.review_comments], [77])
+            self.assertEqual(
+                [c.comment.comment_id for c in poll4.review_comments], [77]
+            )
             self.assertEqual(poll4.review_cursor, t4)
             self.assertEqual(
                 rest_requests[3].headers.get("If-None-Match"), '"e1-refreshed"'
@@ -1668,8 +2188,8 @@ class GitHubClientTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
-        self.assertEqual([c.comment_id for c in result.review_comments], [77])
-        self.assertEqual(result.review_comments[0].body, "Valid comment.")
+        self.assertEqual([c.comment.comment_id for c in result.review_comments], [77])
+        self.assertEqual(result.review_comments[0].comment.body, "Valid comment.")
         self.assertEqual(len(logs.output), 5)
         for line in logs.output:
             self.assertIn("owner/repo#12", line)
@@ -2895,7 +3415,8 @@ class RecordedGitHubTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("\nhttps://github.com/cli/cli/pull/9000\n", message.content)
         self.assertEqual(result.failed_checks, ())
 
-        first_comment, second_comment = result.review_comments
+        first_obs, second_obs = result.review_comments
+        first_comment, second_comment = first_obs.comment, second_obs.comment
         self.assertEqual(first_comment.path, "pkg/cmd/attestation/verify/verify.go")
         self.assertEqual(first_comment.line, 130)
         self.assertIsNone(first_comment.in_reply_to_id)
@@ -2925,7 +3446,17 @@ class RecordedGitHubTests(unittest.IsolatedAsyncioTestCase):
         ).pending_events()
         self.assertEqual(drained["dropped_events"], 0)
         self.assertEqual(len(drained["events"]), 12)
-        base_keys = {"pr", "url", "title", "kind", "summary", "actor", "actionable"}
+        base_keys = {
+            "pr",
+            "url",
+            "title",
+            "kind",
+            "summary",
+            "actor",
+            "actionable",
+            "wake_triggers",
+            "timestamp",
+        }
         self.assertEqual(set(drained["events"][0]), base_keys)
         self.assertEqual(set(drained["events"][9]), base_keys)
 
@@ -3071,7 +3602,8 @@ class RecordedPendingReviewTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ],
         )
-        (comment,) = result.review_comments
+        (obs,) = result.review_comments
+        comment = obs.comment
         self.assertEqual(comment.comment_id, 4411924326)
         self.assertEqual(comment.review_id, 5697166279)
         self.assertEqual(comment.path, "SCRATCH.txt")
@@ -3082,3 +3614,140 @@ class RecordedPendingReviewTests(unittest.IsolatedAsyncioTestCase):
             comment.url,
             "https://github.com/david-kraemer/ghark/pull/1#discussion_r4411924326",
         )
+
+    async def test_graphql_transient_backend_errors_and_additional_failing_checks(
+        self,
+    ) -> None:
+        # HTTP-200 GraphQL INTERNAL / timeout errors set transient=True;
+        # NOT_FOUND does not.
+        for payload, expected_transient in (
+            ({"errors": [{"type": "INTERNAL", "message": "Backend hiccup"}]}, True),
+            (
+                {
+                    "errors": [
+                        {"message": "Something went wrong while executing your query."}
+                    ]
+                },
+                True,
+            ),
+            (
+                {"errors": [{"type": "NOT_FOUND", "message": "Could not resolve"}]},
+                False,
+            ),
+        ):
+            client = await _mock_client(
+                lambda _, p=payload: httpx.Response(200, json=p)
+            )
+            try:
+                with self.assertRaises(ghark.gh.GitHubError) as ctx:
+                    await client.viewer_login()
+                self.assertEqual(ctx.exception.transient, expected_transient)
+            finally:
+                await client.close()
+
+        # Check #1 fails while check #2 is IN_PROGRESS -> next poll re-queries
+        # and reports check #2.
+        stage = {"step": 0}
+        failed_queries = 0
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            nonlocal failed_queries
+            if request.url.path != "/graphql":
+                return httpx.Response(200, json=[])
+            query = json.loads(request.read())["query"]
+            if "PullRequestFailedChecks" in query:
+                failed_queries += 1
+                if stage["step"] == 1:
+                    nodes = [
+                        {
+                            "__typename": "CheckRun",
+                            "name": "lint",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "detailsUrl": "https://example.test/lint",
+                        },
+                        {
+                            "__typename": "CheckRun",
+                            "name": "pytest",
+                            "status": "IN_PROGRESS",
+                            "conclusion": None,
+                        },
+                    ]
+                else:
+                    nodes = [
+                        {
+                            "__typename": "CheckRun",
+                            "name": "lint",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "detailsUrl": "https://example.test/lint",
+                        },
+                        {
+                            "__typename": "CheckRun",
+                            "name": "pytest",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "detailsUrl": "https://example.test/pytest",
+                        },
+                    ]
+                pr_data = {
+                    "commits": {
+                        "nodes": [
+                            {
+                                "commit": {
+                                    "statusCheckRollup": {"contexts": {"nodes": nodes}}
+                                }
+                            }
+                        ]
+                    }
+                }
+                return httpx.Response(
+                    200, json={"data": {"repository": {"pullRequest": pr_data}}}
+                )
+            pr_record = _pr_payload(
+                timeline_items={
+                    "nodes": [],
+                    "pageInfo": {"hasNextPage": False, "endCursor": "c1"},
+                }
+            )
+            state_str = "PENDING" if stage["step"] == 0 else "FAILURE"
+            pr_record["commits"] = {
+                "nodes": [{"commit": {"statusCheckRollup": {"state": state_str}}}]
+            }
+            return httpx.Response(
+                200, json={"data": {"repository": {"pullRequest": pr_record}}}
+            )
+
+        pr = ghark.models.PullRequestRef("owner", "repo", 12)
+        client = await _mock_client(respond)
+        try:
+            watch = await client.baseline(pr)
+            stage["step"] = 1
+            res1 = await client.observation(watch)
+            self.assertTrue(res1.has_pending_checks)
+            watch, events1 = watch.apply_poll(res1, frozenset())
+            self.assertEqual(len(events1), 1)
+            assert isinstance(events1[0].detail, ghark.models.ChecksDetail)
+            self.assertEqual(
+                [c.name for c in events1[0].detail.failed_checks], ["lint"]
+            )
+            self.assertTrue(watch.has_pending_checks)
+
+            stage["step"] = 2
+            res2 = await client.observation(watch)
+            self.assertFalse(res2.has_pending_checks)
+            watch, events2 = watch.apply_poll(res2, frozenset())
+            self.assertEqual(len(events2), 1)
+            assert isinstance(events2[0].detail, ghark.models.ChecksDetail)
+            self.assertEqual(
+                [c.name for c in events2[0].detail.failed_checks], ["pytest"]
+            )
+            self.assertFalse(watch.has_pending_checks)
+            self.assertEqual(failed_queries, 2)
+
+            # Once all checks completed, steady FAILURE does not re-query failed checks.
+            res3 = await client.observation(watch)
+            self.assertEqual(failed_queries, 2)
+            self.assertEqual(res3.failed_checks, ())
+        finally:
+            await client.close()

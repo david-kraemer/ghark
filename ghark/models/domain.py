@@ -11,6 +11,7 @@ from .details import (
     ActivityDetail,
     CheckFailure,
     ChecksDetail,
+    CommentEditedDetail,
     CommitDetail,
     LifecycleDetail,
     MergeabilityDetail,
@@ -26,6 +27,7 @@ from .primitives import (
     MergeState,
     PullRequestStatus,
     WakeTrigger,
+    format_utc_iso,
     normalize_reviewers,
     validate_github_host,
 )
@@ -33,6 +35,7 @@ from .primitives import (
 __all__ = [
     "ActivityEvent",
     "AuthoredPullRequest",
+    "ObservedReviewComment",
     "PendingBatch",
     "PollResult",
     "PullRequestRef",
@@ -207,14 +210,32 @@ class AuthoredPullRequest:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class ObservedReviewComment:
+    """REST review comment paired with ingestion timestamps."""
+
+    comment: ThreadCommentDetail
+    created_at: datetime.datetime
+    updated_at: datetime.datetime | None = None
+
+    def __post_init__(self) -> None:
+        if self.created_at.utcoffset() is None:
+            raise ValueError("Review comment time must include a timezone.")
+        if self.updated_at is not None and self.updated_at.utcoffset() is None:
+            raise ValueError("Review comment update time must include a timezone.")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class PollResult:
     snapshot: PullRequestSnapshot
     timeline_cursor: str | None
     review_cursor: datetime.datetime
     timeline_entries: tuple[TimelineDetail, ...]
-    review_comments: tuple[ThreadCommentDetail, ...]
+    review_comments: tuple[ObservedReviewComment, ...]
     failed_checks: tuple[CheckFailure, ...] = ()
     updated_at: str = ""
+    has_pending_checks: bool = False
+    timeline_timestamps: tuple[datetime.datetime | None, ...] = ()
+    polled_at: datetime.datetime | None = None
 
 
 # --- Event envelopes & batches ------------------------------------------------
@@ -227,18 +248,26 @@ class ActivityEvent:
     detail: ActivityDetail
     actionable: bool = False
     wake_triggers: frozenset[WakeTrigger] = frozenset()
+    timestamp: datetime.datetime | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.detail, ActivityDetail.__value__):
             raise TypeError("ActivityEvent.detail must be an ActivityDetail.")
+        if self.timestamp is not None and self.timestamp.utcoffset() is None:
+            raise ValueError("ActivityEvent.timestamp must include a timezone.")
 
     @classmethod
     def from_timeline(
-        cls, pr: PullRequestRef, snapshot: PullRequestSnapshot, entry: TimelineDetail
+        cls,
+        pr: PullRequestRef,
+        snapshot: PullRequestSnapshot,
+        entry: TimelineDetail,
+        *,
+        timestamp: datetime.datetime | None = None,
     ) -> Self:
         if not isinstance(entry, TimelineDetail.__value__):
             raise TypeError("Timeline entry must be a TimelineDetail.")
-        return cls(pr, snapshot, entry.bounded())
+        return cls(pr, snapshot, entry.bounded(), timestamp=timestamp)
 
     def for_reviewers(
         self,
@@ -276,7 +305,7 @@ class ActivityEvent:
 
     def as_dict(self) -> dict[str, Any]:
         extras = {k: v for k, v in self.detail.wire_fields().items() if v is not None}
-        return {
+        payload: dict[str, Any] = {
             "pr": str(self.pr),
             "url": self.snapshot.url,
             "title": self.snapshot.title,
@@ -284,8 +313,11 @@ class ActivityEvent:
             "summary": self.summary,
             "actor": self.actor,
             "actionable": self.actionable,
-            **extras,
+            "wake_triggers": sorted(self.wake_triggers),
         }
+        if self.timestamp is not None:
+            payload["timestamp"] = format_utc_iso(self.timestamp)
+        return payload | extras
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -365,6 +397,10 @@ class WatchState:
     woken_ci_failure_oid: str = ""
     #: Last ``head_oid`` that emitted a ``conflict`` wake for this watch.
     woken_conflict_oid: str = ""
+    #: Failed check names already reported for the current failing ``head_oid``.
+    reported_failed_checks: frozenset[str] = frozenset()
+    #: Whether in-progress checks remained when the current failure was observed.
+    has_pending_checks: bool = False
 
     @classmethod
     def initial(
@@ -423,22 +459,65 @@ class WatchState:
         self,
         reconciled: PullRequestSnapshot,
         result: PollResult,
-        comments: list[ThreadCommentDetail],
+        comments: list[
+            tuple[ThreadCommentDetail | CommentEditedDetail, datetime.datetime]
+        ],
         reviewers: frozenset[str],
         wake_on: frozenset[WakeTrigger],
     ) -> tuple[ActivityEvent, ...]:
         suppressed = self._suppressed_triggers(reconciled)
-        timeline = result.timeline_entries
-        if reconciled.status is PullRequestStatus.MERGED:
-            timeline = tuple(e for e in timeline if e.kind is not ActivityKind.CLOSED)
-
-        changes = reconciled.changes_from(
-            self.snapshot, timeline, failed_checks=result.failed_checks
+        timeline_pairs = [
+            (
+                entry,
+                result.timeline_timestamps[idx]
+                if idx < len(result.timeline_timestamps)
+                and result.timeline_timestamps[idx] is not None
+                else result.polled_at,
+            )
+            for idx, entry in enumerate(result.timeline_entries)
+            if not (
+                reconciled.status is PullRequestStatus.MERGED
+                and entry.kind is ActivityKind.CLOSED
+            )
+        ]
+        timeline = tuple(entry for entry, _ in timeline_pairs)
+        changes = list(
+            reconciled.changes_from(
+                self.snapshot, timeline, failed_checks=result.failed_checks
+            )
         )
+        if (
+            reconciled.is_failing_checks
+            and result.failed_checks
+            and not any(isinstance(change, ChecksDetail) for change in changes)
+        ):
+            new_failures = tuple(
+                check
+                for check in result.failed_checks
+                if check.name not in self.reported_failed_checks
+            )
+            if new_failures:
+                changes.append(
+                    ChecksDetail(
+                        reconciled.checks,
+                        reconciled.checks,
+                        failed_checks=new_failures,
+                    )
+                )
+
         events = [
-            *(ActivityEvent.from_timeline(self.pr, reconciled, e) for e in timeline),
-            *(ActivityEvent(self.pr, reconciled, change) for change in changes),
-            *(ActivityEvent(self.pr, reconciled, comment) for comment in comments),
+            *(
+                ActivityEvent.from_timeline(self.pr, reconciled, entry, timestamp=ts)
+                for entry, ts in timeline_pairs
+            ),
+            *(
+                ActivityEvent(self.pr, reconciled, change, timestamp=result.polled_at)
+                for change in changes
+            ),
+            *(
+                ActivityEvent(self.pr, reconciled, comment, timestamp=ts)
+                for comment, ts in comments
+            ),
         ]
         return tuple(
             event.for_reviewers(reviewers, wake_on, suppressed=suppressed)
@@ -460,27 +539,31 @@ class WatchState:
 
     def _process_comments(
         self,
-        comments: tuple[ThreadCommentDetail, ...],
+        comments: tuple[ObservedReviewComment, ...],
         *,
         track_edits: bool,
     ) -> tuple[
-        list[ThreadCommentDetail],
+        list[tuple[ThreadCommentDetail | CommentEditedDetail, datetime.datetime]],
         frozenset[int],
         frozenset[tuple[int, datetime.datetime]],
     ]:
-        details: list[ThreadCommentDetail] = []
+        details: list[
+            tuple[ThreadCommentDetail | CommentEditedDetail, datetime.datetime]
+        ] = []
         seen_ids = set(self.cursors.seen_comment_ids)
         latest_edits = dict(self.cursors.seen_comment_edits) if track_edits else {}
-        for comment in comments:
+        for observed in comments:
+            comment = observed.comment
             is_new = comment.comment_id not in seen_ids and self._is_eligible_comment(
-                comment
+                observed
             )
             seen_ids.add(comment.comment_id)
             if is_new:
-                details.append(comment.bounded())
-            recorded = track_edits and self._record_comment_edit(comment, latest_edits)
+                details.append((comment.bounded(), observed.created_at))
+            recorded = track_edits and self._record_comment_edit(observed, latest_edits)
             if recorded and not is_new:
-                details.append(dataclasses.replace(comment, edited=True).bounded())
+                edited_ts = observed.updated_at or observed.created_at
+                details.append((comment.as_edited().bounded(), edited_ts))
         next_edits = (
             frozenset(latest_edits.items())
             if track_edits
@@ -488,31 +571,31 @@ class WatchState:
         )
         return details, frozenset(seen_ids), next_edits
 
-    def _is_eligible_comment(self, comment: ThreadCommentDetail) -> bool:
+    def _is_eligible_comment(self, observed: ObservedReviewComment) -> bool:
         return (
-            comment.created_at is not None
-            and comment.created_at >= self.cursors.subscribed_at
-        ) or comment.review_id in self.cursors.pending_review_ids
+            observed.created_at >= self.cursors.subscribed_at
+            or observed.comment.review_id in self.cursors.pending_review_ids
+        )
 
     def _record_comment_edit(
         self,
-        comment: ThreadCommentDetail,
+        observed: ObservedReviewComment,
         latest_edits: dict[int, datetime.datetime],
     ) -> bool:
         """Record a newer qualifying edit timestamp and return whether it advanced."""
-        edited_at = comment.updated_at
+        edited_at = observed.updated_at
         if (
             edited_at is None
-            or comment.created_at is None
             or edited_at < self.cursors.subscribed_at
-            or edited_at <= comment.created_at
+            or edited_at <= observed.created_at
         ):
             return False
         utc_at = edited_at.astimezone(datetime.UTC)
-        prev = latest_edits.get(comment.comment_id)
+        comment_id = observed.comment.comment_id
+        prev = latest_edits.get(comment_id)
         if prev is not None and utc_at <= prev:
             return False
-        latest_edits[comment.comment_id] = utc_at
+        latest_edits[comment_id] = utc_at
         return True
 
     def _advance(
@@ -524,16 +607,16 @@ class WatchState:
         seen_edits: frozenset[tuple[int, datetime.datetime]],
     ) -> Self:
         head = reconciled.head_oid
+        head_changed = bool(head) and head != self.snapshot.head_oid
         triggered = frozenset().union(*(event.wake_triggers for event in events))
-        woken_ci = (
-            head
-            if head and WakeTrigger.CI_FAILURE in triggered
-            else self.woken_ci_failure_oid
+        woken_ci = _next_ci_failure_oid(
+            self.woken_ci_failure_oid, reconciled, triggered
         )
-        woken_conflict = (
-            head
-            if head and WakeTrigger.CONFLICT in triggered
-            else self.woken_conflict_oid
+        woken_conflict = _next_conflict_oid(
+            self.woken_conflict_oid, reconciled, triggered
+        )
+        reported_checks, pending_checks = _next_failed_check_tracking(
+            self, reconciled, result, head_changed=head_changed
         )
         next_cursors = dataclasses.replace(
             self.cursors,
@@ -549,6 +632,8 @@ class WatchState:
             cursors=next_cursors,
             woken_ci_failure_oid=woken_ci,
             woken_conflict_oid=woken_conflict,
+            reported_failed_checks=reported_checks,
+            has_pending_checks=pending_checks,
         )
 
 
@@ -572,6 +657,61 @@ def _normalize_comment_edits(
         if prev is None or utc_at > prev:
             latest[comment_id] = utc_at
     return frozenset(latest.items())
+
+
+def _next_ci_failure_oid(
+    previous_oid: str,
+    reconciled: PullRequestSnapshot,
+    triggered: frozenset[WakeTrigger],
+) -> str:
+    head = reconciled.head_oid
+    if head and WakeTrigger.CI_FAILURE in triggered:
+        return head
+    if reconciled.checks is CheckState.SUCCESS:
+        return ""
+    return previous_oid
+
+
+def _next_conflict_oid(
+    previous_oid: str,
+    reconciled: PullRequestSnapshot,
+    triggered: frozenset[WakeTrigger],
+) -> str:
+    head = reconciled.head_oid
+    if head and WakeTrigger.CONFLICT in triggered:
+        return head
+    if not reconciled.is_conflicting and reconciled.mergeable is Mergeability.MERGEABLE:
+        return ""
+    return previous_oid
+
+
+def _next_failed_check_tracking(
+    watch: WatchState,
+    reconciled: PullRequestSnapshot,
+    result: PollResult,
+    *,
+    head_changed: bool,
+) -> tuple[frozenset[str], bool]:
+    if reconciled.checks is CheckState.SUCCESS:
+        return frozenset(), False
+    if head_changed:
+        if reconciled.is_failing_checks:
+            return (
+                frozenset(check.name for check in result.failed_checks),
+                result.has_pending_checks,
+            )
+        return frozenset(), False
+    if reconciled.is_failing_checks:
+        reported = watch.reported_failed_checks | {
+            check.name for check in result.failed_checks
+        }
+        queried = (
+            watch.snapshot.checks != reconciled.checks
+            or watch.has_pending_checks
+            or bool(result.failed_checks)
+        )
+        return reported, result.has_pending_checks if queried else False
+    return watch.reported_failed_checks, False
 
 
 def _keep_known[E: enum.StrEnum](current: E, previous: E, unknown: E) -> E:

@@ -102,7 +102,7 @@ def gh(*args: str) -> str:
             text=True,
             timeout=_GH_TIMEOUT_SECONDS,
         )
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         return ""
     return result.stdout.strip() if result.returncode == 0 else ""
 

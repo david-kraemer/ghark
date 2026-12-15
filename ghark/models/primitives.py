@@ -254,12 +254,14 @@ def contains_agent_signature(text: str) -> bool:
 
 
 def has_agent_signature(text: str) -> bool:
-    """Whether an agent signature marker is on the last non-empty, non-quoted line."""
+    """Whether an agent signature terminates the last non-empty, non-quoted line."""
     for line in reversed(text.splitlines()):
         stripped = line.strip()
         if not stripped or stripped.startswith(">"):
             continue
-        return contains_agent_signature(stripped)
+        return stripped.lower().endswith(_AGENT_MARKER_LOWER) or bool(
+            _CLAUDE_SIGNATURE_LINE.fullmatch(stripped)
+        )
     return False
 
 
@@ -342,7 +344,12 @@ def _is_ipv4_literal(host: str) -> bool:
     return True
 
 
-_AGENT_SIGNATURES = (CLAUDE_SIGNATURE.lower(), AGENT_MARKER.lower())
+_AGENT_MARKER_LOWER = AGENT_MARKER.lower()
+_AGENT_SIGNATURES = (CLAUDE_SIGNATURE.lower(), _AGENT_MARKER_LOWER)
+_CLAUDE_SIGNATURE_LINE = re.compile(
+    r"^(?:🤖\s*)?generated with \[claude code\](?:\(https?://[^\s)]+\))?$",
+    re.IGNORECASE,
+)
 _BODY_TRUNCATED = "\n… [truncated]"
 _LOCAL_TLDS = frozenset({"local", "localhost"})
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"

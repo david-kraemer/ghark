@@ -412,7 +412,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
     def test_discovery_import_does_not_load_http_or_pydantic_stack(self) -> None:
         script = (
             "import sys, ghark.discovery; "
-            "forbidden = {'httpx', 'pydantic', 'graphql_query', 'jinja2', 'ghark.gh'}; "
+            "forbidden = {'httpx', 'pydantic', 'graphql', 'ghark.gh'}; "
             "loaded = sorted(forbidden.intersection(sys.modules)); "
             "assert not loaded, loaded"
         )

@@ -2,7 +2,6 @@
 
 import dataclasses
 import json
-import math
 import os
 import pathlib
 import shlex
@@ -29,6 +28,7 @@ __all__ = [
     "app",
     "doctor",
     "install_hooks",
+    "install_mcp_server",
     "main",
     "run_doctor",
     "serve",
@@ -50,6 +50,50 @@ class DoctorCheck:
     name: str
     status: Literal["ok", "warn", "fail"]
     detail: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _HookSlot:
+    event: str
+    binary: str
+    matcher: str | None = None
+    if_filter: str | None = None
+    async_rewake: bool = False
+    timeout: int = DEFAULT_TIMEOUT
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.event, self.binary)
+
+    @property
+    def label(self) -> str:
+        return f"{self.event}:{self.binary}"
+
+    def matches(self, matcher: Any) -> bool:
+        if self.matcher is None:
+            return matcher in (None, "", "*")
+        return matcher == self.matcher
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ParsedHook:
+    event: str
+    binary: str
+    command: str
+    target: str
+    legacy_uv: bool
+    matcher: Any
+    async_rewake: bool
+    hook_type: Any = None
+    valid_syntax: bool = True
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.event, self.binary)
+
+    @property
+    def label(self) -> str:
+        return f"{self.event}:{self.binary}"
 
 
 def main() -> None:
@@ -76,8 +120,7 @@ def setup(
     project: Annotated[
         bool,
         typer.Option(
-            "--project",
-            help="Target ./.claude/settings.json instead of ~/.claude/settings.json.",
+            "--project", help="Target ./.claude/settings.json and ./.mcp.json."
         ),
     ] = False,
     settings: Annotated[
@@ -90,22 +133,28 @@ def setup(
     ] = DEFAULT_TIMEOUT,
     dry_run: Annotated[
         bool,
-        typer.Option(
-            "--dry-run",
-            help="Print resulting hook commands without writing settings.json.",
-        ),
+        typer.Option("--dry-run", help="Print resulting config without writing files."),
     ] = False,
 ) -> None:
-    """Idempotently install or update ghark's Claude Code hooks."""
+    """Idempotently install or update ghark's Claude Code hooks and MCP server."""
+    cwd = pathlib.Path.cwd()
     try:
-        target = _resolve_setup_target(
-            project=project, settings=settings, cwd=pathlib.Path.cwd()
-        )
+        target = _resolve_settings_target(project=project, settings=settings, cwd=cwd)
     except ValueError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from None
+    mcp_target = (
+        None
+        if settings is not None
+        else (cwd / ".mcp.json" if project else pathlib.Path.home() / ".claude.json")
+    )
     try:
         updated = install_hooks(target, timeout=timeout, dry_run=dry_run)
+        mcp_updated = (
+            install_mcp_server(mcp_target, dry_run=dry_run)
+            if mcp_target is not None
+            else None
+        )
     except (ValueError, OSError) as exc:
         typer.echo(f"ghark setup failed: {exc}", err=True)
         raise typer.Exit(code=1) from None
@@ -113,6 +162,9 @@ def setup(
     typer.echo(f"{action} ghark hooks in {target}:")
     for hook in _iter_ghark_hooks(updated["hooks"]):
         typer.echo(f"  {hook.event}: {hook.command}")
+    if mcp_target is not None and mcp_updated is not None:
+        cmd = mcp_updated["mcpServers"]["ghark"]["command"]
+        typer.echo(f"{action} ghark MCP server in {mcp_target}: {cmd}")
     if dry_run:
         typer.echo("Dry run: no files were modified.")
 
@@ -122,8 +174,7 @@ def doctor(
     project: Annotated[
         bool,
         typer.Option(
-            "--project",
-            help="Inspect ./.claude/settings.json instead of ~/.claude/settings.json.",
+            "--project", help="Inspect ./.claude/settings.json and ./.mcp.json."
         ),
     ] = False,
     settings: Annotated[
@@ -135,7 +186,7 @@ def doctor(
         typer.Option("--offline", help="Skip the live GitHub API connectivity check."),
     ] = False,
 ) -> None:
-    """Check GitHub auth, CLI tools, Claude Code hooks, and state directory."""
+    """Check GitHub auth, CLI tools, Claude Code hooks, MCP server, and state dir."""
     try:
         checks = run_doctor(settings_path=settings, project=project, offline=offline)
     except ValueError as exc:
@@ -157,14 +208,10 @@ def install_hooks(
     timeout: int = DEFAULT_TIMEOUT,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Install or update ghark's 4 Claude Code hook entries in ``settings_path``.
-
-    Preserves all unrelated settings keys and unrelated hook entries. Writes
-    atomically unless ``dry_run`` is true.
-    """
+    """Install or update ghark's 4 Claude Code hook entries in ``settings_path``."""
     if type(timeout) is not int or timeout < 1:
         raise ValueError("Hook timeout must be a positive integer.")
-    existing = _load_settings_object(settings_path)
+    existing = _load_json_object(settings_path)
     hooks_section = dict(_validated_hooks_map(existing, settings_path))
     _clean_unmanaged_hooks(hooks_section)
     for event_name, new_entries in _desired_hook_entries(bin_dir, timeout).items():
@@ -176,18 +223,43 @@ def install_hooks(
     return updated
 
 
+def install_mcp_server(
+    config_path: pathlib.Path,
+    *,
+    bin_dir: pathlib.Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Register the ``ghark`` stdio MCP server in a Claude Code JSON config file."""
+    existing = _load_json_object(config_path)
+    raw_servers = existing.get("mcpServers")
+    if raw_servers is None:
+        servers: dict[str, Any] = {}
+    elif isinstance(raw_servers, dict):
+        servers = dict(raw_servers)
+    else:
+        raise ValueError(f"'mcpServers' in {config_path} must be a JSON object.")
+    servers["ghark"] = {
+        "type": "stdio",
+        "command": _resolve_executable("ghark", bin_dir),
+    }
+    updated = {**existing, "mcpServers": servers}
+    if not dry_run:
+        write_text_atomic(config_path, json.dumps(updated, indent=2) + "\n")
+    return updated
+
+
 def run_doctor(
     *,
     settings_path: pathlib.Path | None = None,
     project: bool = False,
     offline: bool = False,
     state_dir: pathlib.Path | None = None,
+    mcp_paths: Sequence[pathlib.Path] | None = None,
     api_probe: Callable[[str, str], str] | None = None,
 ) -> list[DoctorCheck]:
     """Run all ghark environment and configuration health checks."""
-    targets = _resolve_doctor_targets(
-        project=project, settings=settings_path, cwd=pathlib.Path.cwd()
-    )
+    cwd = pathlib.Path.cwd()
+    targets = _resolve_doctor_targets(project=project, settings=settings_path, cwd=cwd)
     host_check, host = _check_host()
     token_check, token = _check_token(host)
     return [
@@ -196,54 +268,44 @@ def run_doctor(
         _check_api(host, token, offline=offline, api_probe=api_probe),
         _check_gh_cli(),
         _check_hooks(targets),
+        _check_mcp_server(project=project, cwd=cwd, mcp_paths=mcp_paths),
         _check_state_dir(state_dir),
     ]
 
 
-# --- Hook settings helpers ----------------------------------------------------
+# --- Settings & hook helpers --------------------------------------------------
 
 
-def _resolve_setup_target(
-    *,
-    project: bool,
-    settings: pathlib.Path | None,
-    cwd: pathlib.Path,
+def _resolve_settings_target(
+    *, project: bool, settings: pathlib.Path | None, cwd: pathlib.Path
 ) -> pathlib.Path:
     if project and settings is not None:
         raise ValueError("Pass either --project or --settings, not both.")
     if settings is not None:
         return settings.expanduser()
-    base = cwd if project else pathlib.Path.home()
-    return base / ".claude" / "settings.json"
+    return (cwd if project else pathlib.Path.home()) / ".claude" / "settings.json"
 
 
 def _resolve_doctor_targets(
-    *,
-    project: bool,
-    settings: pathlib.Path | None,
-    cwd: pathlib.Path,
+    *, project: bool, settings: pathlib.Path | None, cwd: pathlib.Path
 ) -> tuple[pathlib.Path, ...]:
-    if project and settings is not None:
-        raise ValueError("Pass either --project or --settings, not both.")
-    if settings is not None:
-        return (settings.expanduser(),)
+    primary = _resolve_settings_target(project=project, settings=settings, cwd=cwd)
+    if settings is not None or project:
+        return (primary,)
     project_path = cwd / ".claude" / "settings.json"
-    if project:
-        return (project_path,)
-    user_path = pathlib.Path.home() / ".claude" / "settings.json"
-    if project_path != user_path and _path_exists_or_unreadable(project_path):
-        return (user_path, project_path)
-    return (user_path,)
+    if project_path != primary and _exists_or_unreadable(project_path):
+        return (primary, project_path)
+    return (primary,)
 
 
-def _path_exists_or_unreadable(path: pathlib.Path) -> bool:
+def _exists_or_unreadable(path: pathlib.Path) -> bool:
     try:
         return path.exists()
     except OSError:
         return True
 
 
-def _load_settings_object(path: pathlib.Path) -> dict[str, Any]:
+def _load_json_object(path: pathlib.Path) -> dict[str, Any]:
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -278,57 +340,46 @@ def _validated_hooks_map(
 def _desired_hook_entries(
     bin_dir: pathlib.Path | None, timeout: int
 ) -> dict[str, list[dict[str, Any]]]:
-    entries: dict[str, list[dict[str, Any]]] = {
-        event: [] for event in _MANAGED_HOOK_EVENTS
-    }
-    for spec in _HOOK_SLOT_SPECS:
-        entries[spec.event].append(_hook_group(spec, bin_dir, timeout))
+    entries: dict[str, list[dict[str, Any]]] = {e: [] for e in _MANAGED_HOOK_EVENTS}
+    for slot in _HOOK_SLOTS:
+        hook_timeout = timeout if slot.async_rewake else slot.timeout
+        executable = _hook_executable(slot.binary, bin_dir)
+        hook: dict[str, Any] = {"type": "command"}
+        if slot.if_filter is not None:
+            hook["if"] = slot.if_filter
+        hook["command"] = (
+            f"{executable} {hook_timeout}" if slot.async_rewake else executable
+        )
+        if slot.async_rewake:
+            hook["asyncRewake"] = True
+        hook["timeout"] = hook_timeout
+        group: dict[str, Any] = {"hooks": [hook]}
+        if slot.matcher is not None:
+            group = {"matcher": slot.matcher, "hooks": [hook]}
+        entries[slot.event].append(group)
     return entries
 
 
-def _hook_group(
-    spec: _HookSlotSpec, bin_dir: pathlib.Path | None, wake_timeout: int
-) -> dict[str, Any]:
-    group: dict[str, Any] = {}
-    if spec.matcher is not None:
-        group["matcher"] = spec.matcher
-    group["hooks"] = [_command_hook(spec, bin_dir, wake_timeout)]
-    return group
-
-
-def _command_hook(
-    spec: _HookSlotSpec, bin_dir: pathlib.Path | None, wake_timeout: int
-) -> dict[str, Any]:
-    timeout = wake_timeout if spec.async_rewake else spec.timeout
-    executable = _hook_executable(spec.binary, bin_dir)
-    command = f"{executable} {timeout}" if spec.async_rewake else executable
-    hook: dict[str, Any] = {"type": "command"}
-    if spec.if_filter is not None:
-        hook["if"] = spec.if_filter
-    hook["command"] = command
-    if spec.async_rewake:
-        hook["asyncRewake"] = True
-    hook["timeout"] = timeout
-    return hook
+def _resolve_executable(name: str, bin_dir: pathlib.Path | None) -> str:
+    if bin_dir is not None:
+        return str(bin_dir / name)
+    sibling = pathlib.Path(sys.executable).parent / name
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    if found := shutil.which(name):
+        return os.path.normpath(pathlib.Path(found).absolute())
+    return str(sibling)
 
 
 def _hook_executable(name: str, bin_dir: pathlib.Path | None) -> str:
-    if bin_dir is not None:
-        return shlex.quote(str(bin_dir / name))
-    sibling = pathlib.Path(sys.executable).parent / name
-    if sibling.is_file() and os.access(sibling, os.X_OK):
-        return shlex.quote(str(sibling))
-    if found := shutil.which(name):
-        return shlex.quote(os.path.normpath(pathlib.Path(found).absolute()))
-    return shlex.quote(str(sibling))
+    return shlex.quote(_resolve_executable(name, bin_dir))
 
 
 def _clean_unmanaged_hooks(hooks_section: dict[str, Any]) -> None:
     for event_name in list(hooks_section):
-        if event_name in _MANAGED_HOOK_EVENTS:
-            continue
-        entries = hooks_section[event_name]
-        if not isinstance(entries, list):
+        if event_name in _MANAGED_HOOK_EVENTS or not isinstance(
+            entries := hooks_section[event_name], list
+        ):
             continue
         cleaned = _strip_ghark_hooks(entries)
         if cleaned == entries:
@@ -357,113 +408,57 @@ def _strip_ghark_hooks(entries: Sequence[Any]) -> list[Any]:
 
 def _iter_ghark_hooks(hooks: Mapping[str, Any]) -> Iterator[_ParsedHook]:
     for event_name, entries in hooks.items():
-        if isinstance(entries, list):
-            yield from _iter_event_hooks(event_name, entries)
-
-
-def _iter_event_hooks(event_name: str, entries: Sequence[Any]) -> Iterator[_ParsedHook]:
-    for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(
-            raw_hooks := entry.get("hooks"), list
-        ):
+        if not isinstance(entries, list):
             continue
-        matcher = entry.get("matcher")
-        parsed_hooks = (
-            _parse_ghark_hook(hook, event=event_name, matcher=matcher)
-            for hook in raw_hooks
-        )
-        yield from (parsed for parsed in parsed_hooks if parsed is not None)
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(
+                raw_hooks := entry.get("hooks"), list
+            ):
+                continue
+            matcher = entry.get("matcher")
+            for hook in raw_hooks:
+                parsed = _parse_ghark_hook(hook, event=event_name, matcher=matcher)
+                if parsed is not None:
+                    yield parsed
 
 
 def _parse_ghark_hook(
     hook: Any, *, event: str = "", matcher: Any = None
 ) -> _ParsedHook | None:
-    if not isinstance(hook, dict):
+    if not isinstance(hook, dict) or not isinstance(
+        command := hook.get("command"), str
+    ):
         return None
-    command = hook.get("command")
-    if not isinstance(command, str):
-        return None
-    quote_error: str | None = None
+    valid_syntax = True
     try:
         tokens = shlex.split(command)
-    except ValueError as exc:
-        quote_error = str(exc)
+    except ValueError:
+        valid_syntax = False
         tokens = command.split()
-    cmd_tokens = _command_tokens(tokens)
-    if not cmd_tokens:
-        return None
-    binary_idx = next(
+    binary = next(
         (
-            idx
-            for idx, token in enumerate(cmd_tokens)
-            if not _is_env_assignment(token)
-            and pathlib.Path(token).name in _GHARK_HOOK_BINARIES
+            pathlib.Path(tok).name
+            for tok in tokens
+            if "=" not in tok and pathlib.Path(tok).name in _GHARK_HOOK_BINARIES
         ),
         None,
     )
-    if binary_idx is None:
+    if not tokens or binary is None:
         return None
-    binary = pathlib.Path(cmd_tokens[binary_idx]).name
-    target = cmd_tokens[0]
     return _ParsedHook(
         event=event,
         binary=binary,
         command=command,
-        target=target,
-        legacy_uv=pathlib.Path(target).name == "uv",
+        target=tokens[0],
+        legacy_uv=pathlib.Path(tokens[0]).name == "uv",
         matcher=matcher,
         async_rewake=hook.get("asyncRewake") is True,
         hook_type=hook.get("type"),
-        quote_error=quote_error,
-        cli_args=cmd_tokens[binary_idx + 1 :],
-        has_json_timeout="timeout" in hook,
-        json_timeout=hook.get("timeout"),
+        valid_syntax=valid_syntax,
     )
 
 
-def _command_tokens(tokens: Sequence[str]) -> tuple[str, ...]:
-    i = _skip_env_assignments(tokens, 0)
-    while i < len(tokens) and _is_unwrappable_env(tokens[i]):
-        i = _skip_env_wrapper(tokens, i + 1)
-    return tuple(tokens[i:])
-
-
-def _is_env_assignment(token: str) -> bool:
-    name, sep, _ = token.partition("=")
-    return bool(sep) and name.isidentifier()
-
-
-def _skip_env_assignments(tokens: Sequence[str], i: int) -> int:
-    while i < len(tokens) and _is_env_assignment(tokens[i]):
-        i += 1
-    return i
-
-
-def _is_unwrappable_env(token: str) -> bool:
-    if token == "env":
-        return True
-    return pathlib.Path(token).name == "env" and _is_executable_target(token)
-
-
-def _skip_env_wrapper(tokens: Sequence[str], i: int) -> int:
-    while i < len(tokens):
-        token = tokens[i]
-        if token == "--":
-            return _skip_env_assignments(tokens, i + 1)
-        if token in _ENV_VALUE_FLAGS:
-            i += 2
-            continue
-        if token.startswith("-") and token != "-":
-            i += 1
-            continue
-        if _is_env_assignment(token):
-            i += 1
-            continue
-        break
-    return i
-
-
-# --- Doctor check helpers -----------------------------------------------------
+# --- Doctor checks ------------------------------------------------------------
 
 
 def _check_host() -> tuple[DoctorCheck, str | None]:
@@ -476,10 +471,12 @@ def _check_host() -> tuple[DoctorCheck, str | None]:
 
 def _check_token(host: str | None) -> tuple[DoctorCheck, str | None]:
     if host is None:
-        check = DoctorCheck(
-            "github_token", "fail", "Skipped because GitHub host is invalid."
+        return (
+            DoctorCheck(
+                "github_token", "fail", "Skipped because GitHub host is invalid."
+            ),
+            None,
         )
-        return check, None
     try:
         token, source = resolve_github_token(host=host)
     except (RuntimeError, ValueError) as exc:
@@ -533,141 +530,150 @@ def _check_gh_cli() -> DoctorCheck:
 
 
 def _check_hooks(targets: Sequence[pathlib.Path]) -> DoctorCheck:
-    reports: list[_FileHookReport] = []
+    reports: list[tuple[pathlib.Path, set[tuple[str, str]], list[str], bool]] = []
     for path in targets:
         try:
-            reports.append(_inspect_settings_file(path))
+            reports.append(_inspect_hooks_file(path))
         except ValueError as exc:
             return DoctorCheck("hooks", "fail", str(exc))
-    issues = [issue for report in reports for issue in report.issues]
-    if issues:
+    if issues := [issue for _, _, file_issues, _ in reports for issue in file_issues]:
         return DoctorCheck("hooks", "fail", f"{'; '.join(issues)}; run 'ghark setup'.")
-    complete = [report for report in reports if report.is_complete]
+    complete = [p for p, slots, _, _ in reports if slots >= _REQUIRED_SLOTS]
     if not complete:
         return DoctorCheck("hooks", "warn", _missing_hooks_detail(reports))
-    legacy_files = [report for report in reports if report.legacy_uv]
-    if legacy_files:
+    wired_in = ", ".join(str(p) for p in complete)
+    if legacy := [p for p, _, _, is_legacy in reports if is_legacy]:
+        legacy_in = ", ".join(str(p) for p in legacy)
         return DoctorCheck(
-            "hooks", "warn", _legacy_hooks_detail(complete, legacy_files)
+            "hooks",
+            "warn",
+            f"All 4 hooks wired in {wired_in}, but legacy 'uv run' hooks found "
+            f"in {legacy_in}; run 'ghark setup' to switch to direct scripts.",
         )
-    wired_in = ", ".join(str(report.path) for report in complete)
     return DoctorCheck("hooks", "ok", f"All 4 ghark hooks wired in {wired_in}.")
 
 
-def _legacy_hooks_detail(
-    complete: Sequence[_FileHookReport], legacy_files: Sequence[_FileHookReport]
-) -> str:
-    wired_in = ", ".join(str(report.path) for report in complete)
-    if legacy_files == complete:
-        return (
-            f"All 4 hooks wired in {wired_in}, but using legacy 'uv run'; "
-            "run 'ghark setup' to switch to direct scripts."
-        )
-    legacy_in = ", ".join(str(report.path) for report in legacy_files)
-    return (
-        f"All 4 hooks wired in {wired_in}, but legacy 'uv run' hooks "
-        f"found in {legacy_in}; run 'ghark setup' to switch to direct scripts."
-    )
-
-
-def _inspect_settings_file(path: pathlib.Path) -> _FileHookReport:
-    data = _load_settings_object(path)
-    hooks = _validated_hooks_map(data, path)
+def _inspect_hooks_file(
+    path: pathlib.Path,
+) -> tuple[pathlib.Path, set[tuple[str, str]], list[str], bool]:
+    hooks = _validated_hooks_map(_load_json_object(path), path)
     valid_slots: set[tuple[str, str]] = set()
     issues: list[str] = []
     legacy_uv = False
     for parsed in _iter_ghark_hooks(hooks):
         legacy_uv = legacy_uv or parsed.legacy_uv
-        entry_issues = _validate_ghark_hook(parsed, path)
-        if entry_issues:
+        if entry_issues := _validate_hook(parsed, path):
             issues.extend(entry_issues)
         else:
-            valid_slots.add(parsed.slot_key)
-    return _FileHookReport(
-        path=path,
-        valid_slots=frozenset(valid_slots),
-        issues=tuple(issues),
-        legacy_uv=legacy_uv,
-    )
+            valid_slots.add(parsed.key)
+    return path, valid_slots, issues, legacy_uv
 
 
-def _validate_ghark_hook(parsed: _ParsedHook, path: pathlib.Path) -> list[str]:
-    spec = _SPEC_BY_SLOT.get(parsed.slot_key)
-    if spec is None:
-        return [f"{path}: unexpected hook slot {parsed.slot_id}"]
+def _validate_hook(parsed: _ParsedHook, path: pathlib.Path) -> list[str]:
+    slot = _SLOT_BY_KEY.get(parsed.key)
+    if slot is None:
+        return [f"{path}: unexpected hook slot {parsed.label}"]
     issues: list[str] = []
     if parsed.hook_type != "command":
         issues.append(
-            f"{path}: {spec.slot_id} has type {parsed.hook_type!r} (expected 'command')"
+            f"{path}: {slot.label} has type {parsed.hook_type!r} (expected 'command')"
         )
-    if parsed.quote_error is not None:
-        issues.append(
-            f"{path}: {spec.slot_id} has invalid shell quoting ({parsed.quote_error})"
-        )
+    if not parsed.valid_syntax:
+        issues.append(f"{path}: {slot.label} has invalid command quoting")
     if not _is_executable_target(parsed.target):
         issues.append(
-            f"{path}: {spec.slot_id} target is missing or not executable "
+            f"{path}: {slot.label} target is missing or not executable "
             f"({parsed.target})"
         )
-    if spec.async_rewake and not parsed.async_rewake:
-        issues.append(f"{path}: {spec.slot_id} is missing asyncRewake: true")
-    if not spec.matches_group(parsed.matcher):
+    if slot.async_rewake and not parsed.async_rewake:
+        issues.append(f"{path}: {slot.label} is missing asyncRewake: true")
+    if not slot.matches(parsed.matcher):
+        expected = "omitted or '*'" if slot.matcher is None else repr(slot.matcher)
         issues.append(
-            f"{path}: {spec.slot_id} {_matcher_mismatch(spec, parsed.matcher)}"
+            f"{path}: {slot.label} has matcher {parsed.matcher!r} (expected {expected})"
         )
-    if spec.async_rewake and parsed.quote_error is None:
-        issues.extend(_wake_timeout_issues(parsed, spec, path))
     return issues
 
 
-def _wake_timeout_issues(
-    parsed: _ParsedHook, spec: _HookSlotSpec, path: pathlib.Path
-) -> list[str]:
+def _missing_hooks_detail(
+    reports: Sequence[tuple[pathlib.Path, set[tuple[str, str]], list[str], bool]],
+) -> str:
+    def _missing(slots: set[tuple[str, str]]) -> str:
+        return ", ".join(s.label for s in _HOOK_SLOTS if s.key not in slots)
+
+    if len(reports) == 1:
+        path, slots, _, _ = reports[0]
+        return f"Missing hook(s) ({_missing(slots)}) in {path}; run 'ghark setup'."
+    per_file = "; ".join(f"{p} missing {_missing(s)}" for p, s, _, _ in reports)
+    return (
+        f"Incomplete hook wiring (no single settings file has all 4 hooks): "
+        f"{per_file}; run 'ghark setup'."
+    )
+
+
+def _check_mcp_server(
+    *,
+    project: bool,
+    cwd: pathlib.Path,
+    mcp_paths: Sequence[pathlib.Path] | None,
+) -> DoctorCheck:
+    paths = (
+        tuple(mcp_paths)
+        if mcp_paths is not None
+        else (
+            (cwd / ".mcp.json", pathlib.Path.home() / ".claude.json")
+            if project
+            else (pathlib.Path.home() / ".claude.json", cwd / ".mcp.json")
+        )
+    )
+    found: list[str] = []
     issues: list[str] = []
-    cli_timeout: float | None = DEFAULT_TIMEOUT
-    if parsed.cli_args:
-        cli_timeout = _parse_positive_timeout(parsed.cli_args[0])
-        if cli_timeout is None:
-            issues.append(
-                f"{path}: {spec.slot_id} has invalid CLI timeout {parsed.cli_args[0]!r}"
-            )
-    if not parsed.has_json_timeout:
-        return issues
-    json_timeout = _valid_json_timeout(parsed.json_timeout)
-    if json_timeout is None:
-        issues.append(
-            f"{path}: {spec.slot_id} has invalid timeout {parsed.json_timeout!r}"
-        )
-        return issues
-    if cli_timeout is not None and cli_timeout != json_timeout:
-        issues.append(
-            f"{path}: {spec.slot_id} CLI timeout ({cli_timeout:g}s) does not "
-            f"match hook timeout ({json_timeout:g}s)"
-        )
-    return issues
+    for path in paths:
+        try:
+            data = _load_json_object(path)
+        except ValueError as exc:
+            return DoctorCheck("mcp_server", "fail", str(exc))
+        for label, entry in _mcp_ghark_entries(path, data, cwd=cwd, project=project):
+            command = entry.get("command") if isinstance(entry, dict) else None
+            if not isinstance(command, str) or not _is_executable_target(command):
+                issues.append(
+                    f"{label} command is missing or not executable ({command!r})"
+                )
+            else:
+                found.append(label)
+    if issues:
+        return DoctorCheck("mcp_server", "fail", "; ".join(issues))
+    if found:
+        return DoctorCheck("mcp_server", "ok", f"Registered in {', '.join(found)}.")
+    return DoctorCheck(
+        "mcp_server",
+        "warn",
+        "ghark MCP server not registered in Claude Code config; run 'ghark setup'.",
+    )
 
 
-def _parse_positive_timeout(raw: str) -> float | None:
-    try:
-        value = float(raw)
-    except ValueError:
-        return None
-    return value if math.isfinite(value) and value > 0 else None
-
-
-def _valid_json_timeout(raw: Any) -> float | None:
-    if type(raw) not in (int, float):
-        return None
-    value = float(raw)
-    return value if math.isfinite(value) and value > 0 else None
-
-
-def _matcher_mismatch(spec: _HookSlotSpec, actual: Any) -> str:
-    if spec.matcher is None:
-        return f"has matcher {actual!r} (expected omitted or '*')"
-    if actual is None:
-        return f"is missing matcher (expected {spec.matcher!r})"
-    return f"has matcher {actual!r} (expected {spec.matcher!r})"
+def _mcp_ghark_entries(
+    path: pathlib.Path,
+    data: Mapping[str, Any],
+    *,
+    cwd: pathlib.Path,
+    project: bool,
+) -> list[tuple[str, Any]]:
+    matches: list[tuple[str, Any]] = []
+    is_user_claude = path.name == ".claude.json"
+    if not (project and is_user_claude):
+        servers = data.get("mcpServers")
+        if isinstance(servers, dict) and "ghark" in servers:
+            matches.append((str(path), servers["ghark"]))
+    if is_user_claude and isinstance(projects := data.get("projects"), dict):
+        project_entry = projects.get(str(cwd))
+        if (
+            isinstance(project_entry, dict)
+            and isinstance(local_servers := project_entry.get("mcpServers"), dict)
+            and "ghark" in local_servers
+        ):
+            matches.append((f"{path} (project {cwd})", local_servers["ghark"]))
+    return matches
 
 
 def _is_executable_target(target: str) -> bool:
@@ -678,27 +684,9 @@ def _is_executable_target(target: str) -> bool:
         try:
             path = pathlib.Path(target).expanduser()
             return path.is_file() and os.access(path, os.X_OK)
-        except OSError, RuntimeError:
+        except (OSError, RuntimeError):
             return False
     return shutil.which(target) is not None
-
-
-def _missing_hooks_detail(reports: Sequence[_FileHookReport]) -> str:
-    if len(reports) == 1:
-        report = reports[0]
-        missing = ", ".join(report.missing_slots)
-        return f"Missing hook(s) ({missing}) in {report.path}; run 'ghark setup'."
-    if not any(report.valid_slots for report in reports):
-        locations = ", ".join(str(report.path) for report in reports)
-        missing = ", ".join(spec.slot_id for spec in _HOOK_SLOT_SPECS)
-        return f"Missing hook(s) ({missing}) in {locations}; run 'ghark setup'."
-    per_file = "; ".join(
-        f"{report.path} missing {', '.join(report.missing_slots)}" for report in reports
-    )
-    return (
-        "Incomplete hook wiring (no single settings file has all 4 hooks): "
-        f"{per_file}; run 'ghark setup'."
-    )
 
 
 def _check_state_dir(state_dir: pathlib.Path | None) -> DoctorCheck:
@@ -712,8 +700,9 @@ def _check_state_dir(state_dir: pathlib.Path | None) -> DoctorCheck:
 def _inspect_state_dir(directory: pathlib.Path) -> DoctorCheck:
     if directory.exists():
         if not directory.is_dir():
-            detail = f"{directory} exists but is not a directory."
-            return DoctorCheck("state_dir", "fail", detail)
+            return DoctorCheck(
+                "state_dir", "fail", f"{directory} exists but is not a directory."
+            )
         if not os.access(directory, os.W_OK | os.X_OK):
             return DoctorCheck("state_dir", "fail", f"{directory} is not writable.")
         leases = active_leases(state_dir=directory)
@@ -741,124 +730,52 @@ def _inspect_state_dir(directory: pathlib.Path) -> DoctorCheck:
 
 
 def _format_leases(leases: Sequence[LiveLease]) -> str:
-    count = len(leases)
-    noun = "lease" if count == 1 else "leases"
+    noun = "lease" if len(leases) == 1 else "leases"
     if not leases:
         return f"0 active {noun}"
     items = [
         f"{lease.session} (pid {lease.pid})" if lease.pid is not None else lease.session
         for lease in leases
     ]
-    return f"{count} active {noun}: {', '.join(items)}"
+    return f"{len(leases)} active {noun}: {', '.join(items)}"
 
 
-# --- Internal hook specs & constants ------------------------------------------
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _HookSlotSpec:
-    event: str
-    binary: str
-    matcher: str | None = None
-    if_filter: str | None = None
-    async_rewake: bool = False
-    timeout: int = DEFAULT_TIMEOUT
-
-    @property
-    def slot_key(self) -> tuple[str, str]:
-        return (self.event, self.binary)
-
-    @property
-    def slot_id(self) -> str:
-        return f"{self.event}:{self.binary}"
-
-    def matches_group(self, matcher: Any) -> bool:
-        if self.matcher is None:
-            return matcher in (None, "", "*")
-        return matcher == self.matcher
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _ParsedHook:
-    event: str
-    binary: str
-    command: str
-    target: str
-    legacy_uv: bool
-    matcher: Any
-    async_rewake: bool
-    hook_type: Any = None
-    quote_error: str | None = None
-    cli_args: tuple[str, ...] = ()
-    has_json_timeout: bool = False
-    json_timeout: Any = None
-
-    @property
-    def slot_key(self) -> tuple[str, str]:
-        return (self.event, self.binary)
-
-    @property
-    def slot_id(self) -> str:
-        return f"{self.event}:{self.binary}"
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _FileHookReport:
-    path: pathlib.Path
-    valid_slots: frozenset[tuple[str, str]]
-    issues: tuple[str, ...]
-    legacy_uv: bool
-
-    @property
-    def is_complete(self) -> bool:
-        return not self.issues and self.valid_slots >= _REQUIRED_SLOT_KEYS
-
-    @property
-    def missing_slots(self) -> tuple[str, ...]:
-        return tuple(
-            spec.slot_id
-            for spec in _HOOK_SLOT_SPECS
-            if spec.slot_key not in self.valid_slots
-        )
-
+# --- Constants ----------------------------------------------------------------
 
 _BASH_HOOK_TIMEOUT = 30
-_ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
-_HOOK_SLOT_SPECS: tuple[_HookSlotSpec, ...] = (
-    _HookSlotSpec(
-        event="PreToolUse",
-        binary="ghark-hook-signature",
-        matcher="Bash",
-        if_filter="Bash(gh *)",
-        timeout=_BASH_HOOK_TIMEOUT,
+_HOOK_SLOTS: tuple[_HookSlot, ...] = (
+    _HookSlot(
+        "PreToolUse",
+        "ghark-hook-signature",
+        "Bash",
+        "Bash(gh *)",
+        False,
+        _BASH_HOOK_TIMEOUT,
     ),
-    _HookSlotSpec(
-        event="SessionStart",
-        binary="ghark-hook-wake",
-        async_rewake=True,
-        timeout=DEFAULT_TIMEOUT,
+    _HookSlot("SessionStart", "ghark-hook-wake", None, None, True, DEFAULT_TIMEOUT),
+    _HookSlot(
+        "PostToolUse",
+        "ghark-hook-wake",
+        "mcp__ghark__pending_events",
+        None,
+        True,
+        DEFAULT_TIMEOUT,
     ),
-    _HookSlotSpec(
-        event="PostToolUse",
-        binary="ghark-hook-wake",
-        matcher="mcp__ghark__pending_events",
-        async_rewake=True,
-        timeout=DEFAULT_TIMEOUT,
-    ),
-    _HookSlotSpec(
-        event="PostToolUse",
-        binary="ghark-hook-subscribe",
-        matcher="Bash",
-        if_filter="Bash(gh *)",
-        timeout=_BASH_HOOK_TIMEOUT,
+    _HookSlot(
+        "PostToolUse",
+        "ghark-hook-subscribe",
+        "Bash",
+        "Bash(gh *)",
+        False,
+        _BASH_HOOK_TIMEOUT,
     ),
 )
-_MANAGED_HOOK_EVENTS = tuple(dict.fromkeys(spec.event for spec in _HOOK_SLOT_SPECS))
-_GHARK_HOOK_BINARIES = frozenset(spec.binary for spec in _HOOK_SLOT_SPECS)
-_SPEC_BY_SLOT: Mapping[tuple[str, str], _HookSlotSpec] = {
-    spec.slot_key: spec for spec in _HOOK_SLOT_SPECS
+_MANAGED_HOOK_EVENTS = tuple(dict.fromkeys(slot.event for slot in _HOOK_SLOTS))
+_GHARK_HOOK_BINARIES = frozenset(slot.binary for slot in _HOOK_SLOTS)
+_SLOT_BY_KEY: Mapping[tuple[str, str], _HookSlot] = {
+    slot.key: slot for slot in _HOOK_SLOTS
 }
-_REQUIRED_SLOT_KEYS = frozenset(_SPEC_BY_SLOT)
+_REQUIRED_SLOTS = frozenset(_SLOT_BY_KEY)
 _STATUS_LABELS: Mapping[str, str] = {
     "ok": "[OK]  ",
     "warn": "[WARN]",

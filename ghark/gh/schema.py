@@ -30,6 +30,7 @@ from ..models import (
     LifecycleDetail,
     Mergeability,
     MergeState,
+    ObservedReviewComment,
     PullRequestRef,
     PullRequestSnapshot,
     PullRequestStatus,
@@ -50,10 +51,12 @@ __all__ = [
     "PageInfo",
     "PullRequestPayload",
     "gql_has_pull_request",
+    "gql_parse_check_contexts",
     "gql_parse_errors",
     "gql_parse_failed_checks",
     "gql_parse_pull_request",
     "gql_parse_timeline",
+    "gql_parse_timeline_with_timestamps",
     "gql_parse_viewer_login",
     "gql_parse_viewer_pull_requests",
     "rest_parse_review_comments",
@@ -77,7 +80,7 @@ def gql_parse_viewer_login(data: Mapping[str, Any]) -> str:
 
 def gql_parse_viewer_pull_requests(
     data: Mapping[str, Any],
-) -> _ViewerPullRequestsPage:
+) -> "_ViewerPullRequestsPage":
     """Extract one page of authored PRs from ``gql_viewer_pull_requests()``."""
     connection = _ViewerPullRequests.model_validate(data).pull_requests
     authored = _parse_items(
@@ -94,7 +97,7 @@ def gql_parse_viewer_pull_requests(
 
 def gql_parse_pull_request(
     data: Mapping[str, Any], *, alias: str = "repository"
-) -> PullRequestPayload | None:
+) -> "PullRequestPayload | None":
     """Extract and validate ``data[alias].pullRequest``, or ``None`` if absent."""
     raw_pr = _pull_request_node(data, alias)
     return PullRequestPayload.model_validate(raw_pr) if raw_pr is not None else None
@@ -104,27 +107,52 @@ def gql_parse_failed_checks(
     data: Mapping[str, Any], *, alias: str = "repository"
 ) -> tuple[CheckFailure, ...]:
     """Extract failing check runs and status contexts from a failed-checks response."""
+    failures, _ = gql_parse_check_contexts(data, alias=alias)
+    return failures
+
+
+def gql_parse_check_contexts(
+    data: Mapping[str, Any], *, alias: str = "repository"
+) -> tuple[tuple[CheckFailure, ...], bool]:
+    """Extract failing checks and whether any check contexts are still pending."""
     raw_pr = _pull_request_node(data, alias)
     if raw_pr is None:
-        return ()
+        return (), False
     nodes = _FailedChecksPayload.model_validate(raw_pr).context_nodes()
     parsed = _parse_items(
         _CHECK_CONTEXT_ADAPTER.validate_python, nodes, label="check context", quiet=True
     )
-    return tuple(f for item in parsed if (f := item.to_failure()) is not None)
+    failures = tuple(f for item in parsed if (f := item.to_failure()) is not None)
+    has_pending = any(item.is_pending for item in parsed)
+    return failures, has_pending
 
 
 def gql_parse_timeline(
     nodes: Sequence[Any], *, pr: PullRequestRef | None = None
 ) -> tuple[TimelineDetail, ...]:
     """Project timeline nodes, skipping unreadable/unknown items to advance cursors."""
+    details, _ = gql_parse_timeline_with_timestamps(nodes, pr=pr)
+    return details
+
+
+def gql_parse_timeline_with_timestamps(
+    nodes: Sequence[Any], *, pr: PullRequestRef | None = None
+) -> tuple[tuple[TimelineDetail, ...], tuple[datetime.datetime | None, ...]]:
+    """Project timeline nodes along with their optional UTC event timestamps."""
     parsed = _parse_items(
         _TIMELINE_ADAPTER.validate_python, nodes, label="timeline item", pr=pr
     )
-    return tuple(d for item in parsed if (d := item.to_detail()) is not None)
+    details: list[TimelineDetail] = []
+    timestamps: list[datetime.datetime | None] = []
+    for item in parsed:
+        detail = item.to_detail()
+        if detail is not None:
+            details.append(detail)
+            timestamps.append(item.event_timestamp)
+    return tuple(details), tuple(timestamps)
 
 
-def gql_parse_errors(raw_errors: Any) -> tuple[GraphqlError, ...]:
+def gql_parse_errors(raw_errors: Any) -> "tuple[GraphqlError, ...]":
     """Normalize the ``errors`` field of a GraphQL response."""
     if not raw_errors:
         return ()
@@ -139,12 +167,12 @@ def gql_parse_errors(raw_errors: Any) -> tuple[GraphqlError, ...]:
 
 def rest_parse_review_comments(
     records: Sequence[Any], *, pr: PullRequestRef | None = None
-) -> tuple[ThreadCommentDetail, ...]:
+) -> tuple[ObservedReviewComment, ...]:
     """Project REST review comments, skipping malformed records with a warning."""
     parsed = _parse_items(
         _ReviewCommentNode.model_validate, records, label="review comment", pr=pr
     )
-    return tuple(item.to_detail() for item in parsed)
+    return tuple(item.to_observed() for item in parsed)
 
 
 # --- Wire models --------------------------------------------------------------
@@ -251,6 +279,13 @@ class GraphqlError(_WireModel):
     @property
     def is_rate_limited(self) -> bool:
         return self.type == "RATE_LIMITED" or "rate limit" in self.message.lower()
+
+    @property
+    def is_transient(self) -> bool:
+        if self.is_rate_limited or self.type in _TRANSIENT_GQL_ERROR_TYPES:
+            return True
+        lowered = self.message.lower()
+        return any(hint in lowered for hint in _TRANSIENT_GQL_ERROR_HINTS)
 
 
 class PullRequestPayload(_WireModel):
@@ -374,6 +409,13 @@ class _PullRequestCommitNode(_WireModel):
     actor: _Str = Field(
         default="", validation_alias=AliasPath("commit", "author", "name")
     )
+    committed_at: _OptIsoUtc = Field(
+        default=None, validation_alias=AliasPath("commit", "committedDate")
+    )
+
+    @property
+    def event_timestamp(self) -> datetime.datetime | None:
+        return self.committed_at
 
     def to_detail(self) -> CommitDetail:
         return CommitDetail(headline=self.headline, actor=self.actor)
@@ -389,6 +431,12 @@ class _PullRequestReviewNode(_WireModel):
     body: _Str = ""
     url: _Str = ""
     actor: _Str = Field(default="", validation_alias=AliasPath("author", "login"))
+    submitted_at: _OptIsoUtc = Field(default=None, alias="submittedAt")
+    created_at: _OptIsoUtc = Field(default=None, alias="createdAt")
+
+    @property
+    def event_timestamp(self) -> datetime.datetime | None:
+        return self.submitted_at or self.created_at
 
     def to_detail(self) -> ReviewDetail | None:
         if self.state is ReviewState.PENDING:
@@ -408,6 +456,11 @@ class _IssueCommentNode(_WireModel):
     body: _Str = ""
     url: _Str = ""
     actor: _Str = Field(default="", validation_alias=AliasPath("author", "login"))
+    created_at: _OptIsoUtc = Field(default=None, alias="createdAt")
+
+    @property
+    def event_timestamp(self) -> datetime.datetime | None:
+        return self.created_at
 
     def to_detail(self) -> CommentDetail:
         return CommentDetail(
@@ -420,6 +473,11 @@ class _LifecycleEventNode(_WireModel):
         alias="__typename"
     )
     actor: _Str = Field(default="", validation_alias=AliasPath("actor", "login"))
+    created_at: _OptIsoUtc = Field(default=None, alias="createdAt")
+
+    @property
+    def event_timestamp(self) -> datetime.datetime | None:
+        return self.created_at
 
     def to_detail(self) -> LifecycleDetail:
         return LifecycleDetail(_LIFECYCLE_EVENTS[self.typename], self.actor)
@@ -441,6 +499,11 @@ class _ReviewRequestedEventNode(_WireModel):
         _RequestedReviewer,
         BeforeValidator(lambda v: v if isinstance(v, Mapping) else {}),
     ] = Field(default_factory=_RequestedReviewer, alias="requestedReviewer")
+    created_at: _OptIsoUtc = Field(default=None, alias="createdAt")
+
+    @property
+    def event_timestamp(self) -> datetime.datetime | None:
+        return self.created_at
 
     def to_detail(self) -> ReviewRequestedDetail:
         return ReviewRequestedDetail(
@@ -452,6 +515,11 @@ class _ReviewRequestedEventNode(_WireModel):
 class _ReadyForReviewEventNode(_WireModel):
     typename: Literal["ReadyForReviewEvent"] = Field(alias="__typename")
     actor: _Str = Field(default="", validation_alias=AliasPath("actor", "login"))
+    created_at: _OptIsoUtc = Field(default=None, alias="createdAt")
+
+    @property
+    def event_timestamp(self) -> datetime.datetime | None:
+        return self.created_at
 
     def to_detail(self) -> ReadyForReviewDetail:
         return ReadyForReviewDetail(actor=self.actor)
@@ -461,6 +529,11 @@ class _LabeledEventNode(_WireModel):
     typename: Literal["LabeledEvent"] = Field(alias="__typename")
     actor: _Str = Field(default="", validation_alias=AliasPath("actor", "login"))
     label: _Str = Field(default="", validation_alias=AliasPath("label", "name"))
+    created_at: _OptIsoUtc = Field(default=None, alias="createdAt")
+
+    @property
+    def event_timestamp(self) -> datetime.datetime | None:
+        return self.created_at
 
     def to_detail(self) -> LabeledDetail:
         return LabeledDetail(label=self.label, actor=self.actor)
@@ -469,8 +542,13 @@ class _LabeledEventNode(_WireModel):
 class _CheckRunNode(_WireModel):
     typename: Literal["CheckRun"] = Field(alias="__typename")
     name: _Str = ""
+    status: _Str = ""
     conclusion: _Str = ""
     details_url: _Str = Field(default="", alias="detailsUrl")
+
+    @property
+    def is_pending(self) -> bool:
+        return bool(self.status) and self.status != "COMPLETED"
 
     def to_failure(self) -> CheckFailure | None:
         if self.conclusion not in _FAILED_CHECK_CONCLUSIONS:
@@ -485,6 +563,10 @@ class _StatusContextNode(_WireModel):
     context: _Str = ""
     state: _Str = ""
     target_url: _Str = Field(default="", alias="targetUrl")
+
+    @property
+    def is_pending(self) -> bool:
+        return self.state in _PENDING_STATUS_STATES
 
     def to_failure(self) -> CheckFailure | None:
         if self.state not in _FAILED_STATUS_STATES:
@@ -508,17 +590,19 @@ class _ReviewCommentNode(_WireModel):
     in_reply_to_id: _OptInt = None
     html_url: _Str = ""
 
-    def to_detail(self) -> ThreadCommentDetail:
-        return ThreadCommentDetail(
-            comment_id=self.id,
-            body=self.body,
-            actor=self.actor,
-            review_id=self.pull_request_review_id,
-            in_reply_to_id=self.in_reply_to_id,
-            path=self.path,
-            line=self.line if self.line is not None else self.original_line,
-            diff_hunk=self.diff_hunk,
-            url=self.html_url,
+    def to_observed(self) -> ObservedReviewComment:
+        return ObservedReviewComment(
+            comment=ThreadCommentDetail(
+                comment_id=self.id,
+                body=self.body,
+                actor=self.actor,
+                review_id=self.pull_request_review_id,
+                in_reply_to_id=self.in_reply_to_id,
+                path=self.path,
+                line=self.line if self.line is not None else self.original_line,
+                diff_hunk=self.diff_hunk,
+                url=self.html_url,
+            ),
             created_at=self.created_at,
             updated_at=self.updated_at,
         )
@@ -629,6 +713,15 @@ _FAILED_CHECK_CONCLUSIONS = frozenset(
     {"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "CANCELLED"}
 )
 _FAILED_STATUS_STATES = frozenset({"FAILURE", "ERROR"})
+_PENDING_STATUS_STATES = frozenset({"PENDING", "EXPECTED"})
+_TRANSIENT_GQL_ERROR_TYPES = frozenset({"INTERNAL", "SERVICE_UNAVAILABLE", "TIMEOUT"})
+_TRANSIENT_GQL_ERROR_HINTS = (
+    "something went wrong",
+    "timeout",
+    "timed out",
+    "temporarily unavailable",
+    "try again",
+)
 _LIFECYCLE_EVENTS: dict[str, ActivityKind] = {
     "ClosedEvent": ActivityKind.CLOSED,
     "ReopenedEvent": ActivityKind.REOPENED,

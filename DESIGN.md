@@ -62,12 +62,14 @@ Permanent architectural invariants:
   (including policy updates, which preserve uncommitted cursors), `unsubscribe`,
   and `pending_events` drain—never during `poll()`.
 - **Single agent-signature predicate**: Both the server (`models`) and the
-  signature hook (`hooks.py`) share `has_agent_signature` /
-  `contains_agent_signature` on the last non-empty, non-quoted line so quoting
-  an earlier signed comment never masks an unsigned reply.
-- **Complexity boundaries on peripheral tooling**: `hooks.py` and `cli.py`
-  should stay scoped to fail-open advisory checks and straightforward settings
-  management rather than growing into full shell or config linters.
+  signature hook (`hooks.py`) share `has_agent_signature` on the last non-empty,
+  non-quoted line—matching a standalone Claude Code signature line or a
+  trailing `<!-- ghark:agent -->` marker—so quoting an earlier signed comment
+  or mentioning the phrase in prose never masks an unsigned human reply.
+- **Complexity boundaries on peripheral tooling**: `hooks.py` uses stdlib
+  `shlex` with lightweight heredoc extraction as a fail-open advisory guard,
+  and `cli.py` sticks to straightforward settings/MCP management and health
+  checks rather than growing into a full Bash or config linter.
 
 ## State boundary
 
@@ -135,9 +137,10 @@ lists, `'none'`, or `+`/`-` deltas against defaults) and optional per-PR
 `wake_on` overrides on `subscribe`:
 
 - **Default triggers (ON)**: `review`, `merged`, `closed`, `ci_failure`, and
-  `conflict`. `ci_failure` and `conflict` wake at most once per `head_oid`
-  transition so repeated polls or extra failing jobs on the same broken commit
-  do not re-wake the session.
+  `conflict`. `ci_failure` and `conflict` suppress repeated wakes for the same
+  `head_oid` until checks recover to `SUCCESS` or mergeability clears back to
+  `MERGEABLE`; while in-progress checks remain on a failing commit, subsequent
+  polls re-query failed checks so newly failing jobs are reported.
 - **Workflow opt-in triggers (OFF by default)**: `approved`, `ci_success`,
   `behind`, `reopened`, `review_requested`, `ready_for_review`, `labeled`, and
   `comment_edited`.
@@ -172,21 +175,24 @@ Lifecycle and reviewer rules:
 ## Delivery and wake protocol
 
 Channel messages stay compact (180-character event summaries), while
-`pending_events` returns bounded context: full comment and review bodies (capped
-at 8,000 characters), inline thread metadata (`comment_id`, `in_reply_to_id`,
-`review_id`, `path`, `line`, trailing `diff_hunk` capped at 20 lines / 2,000
-characters, `comment_url`, `review_state`), and `failed_checks` details.
+`pending_events` returns bounded context: `wake_triggers`, UTC `timestamp`
+when available, full comment and review bodies (capped at 8,000 characters),
+inline thread metadata (`comment_id`, `in_reply_to_id`, `review_id`, `path`,
+`line`, trailing `diff_hunk` capped at 20 lines / 2,000 characters,
+`comment_url`, `review_state`), and `failed_checks` details.
 Comments by anyone other than a configured reviewer are untrusted input; the
 server never performs write actions on a PR.
 
 Because channels can be disabled by policy, waking uses three per-session files
 in the state directory:
 
-- `<session ID>.alive`: exclusive `flock` held for the server's lifetime
-  (released automatically by the kernel on exit or `SIGKILL`). Stores versioned
-  JSON (`version`, server `pid`, and up to two `ancestors` PIDs so an outer
-  Claude Code process is not matched). Legacy line-per-PID `.alive` leases from
-  older servers remain readable during in-place upgrades.
+- `<session ID>.alive`: exclusive `flock` (inode-verified after acquisition to
+  prevent unlink races during sweeps) held for the server's lifetime (released
+  automatically by the kernel on exit or `SIGKILL`). Stores versioned JSON
+  (`version`, server `pid`, and up to six `ancestors` PIDs, nearest first,
+  covering wrapper shims such as `uv`, `mise`, or `direnv`). Legacy
+  line-per-PID `.alive` leases from older servers remain readable during
+  in-place upgrades.
 - `<session ID>.pending`: level-triggered flag raised atomically after polls
   when unread wake triggers exist and lowered on `pending_events` drain. Stores
   versioned JSON (`version`, `lease_pid`, and `triggers` mapping trigger names
@@ -198,9 +204,9 @@ in the state directory:
 
 `/resume` switches the conversation without restarting MCP servers, so hooks
 receive the resumed `session_id` while the server keeps its startup ID. When a
-waiter finds no live lease under its own session ID, it falls back to a live
-lease whose `ancestors` include `CLAUDE_PID` and caches that lease until it
-drops or a server starts under its own session ID.
+waiter finds no live lease under its own session ID, it falls back to the live
+lease whose `ancestors` match `CLAUDE_PID` at the shallowest depth and caches
+that lease until it drops or a server starts under its own session ID.
 
 The waiter (`ghark-hook-wake`, an `asyncRewake` hook armed on `SessionStart`
 and `PostToolUse` for `pending_events`) checks the lease and flag every two
@@ -210,12 +216,13 @@ lock or no server holds the lease for five minutes. Before its hook `timeout`
 expires (by a tenth of the timeout, at most five minutes), it wakes Claude to
 call `pending_events` and re-arm.
 
-`ghark setup` idempotently writes `ghark`'s four Claude Code hooks using direct
-console-script paths, preserving unrelated settings and hooks via atomic
-replace. `ghark doctor` checks the GitHub host, token source, optional live API
-connectivity (`--offline` to skip), `gh` CLI, hook wiring (including verifying
-that wake hook CLI timeouts match their JSON `timeout`), and state-directory
-permissions and active leases.
+`ghark setup` idempotently writes `ghark`'s four Claude Code hooks and
+registers the `ghark` stdio MCP server (`~/.claude.json` or `./.mcp.json`)
+using direct console-script paths, preserving unrelated settings, hooks, and
+MCP servers via atomic replace. `ghark doctor` checks the GitHub host, token
+source, optional live API connectivity (`--offline` to skip), `gh` CLI, hook
+wiring, Claude Code MCP server registration, and state-directory permissions
+and active leases.
 
 Lease and waiter files are never unlinked while locked. At startup the server
 sweeps unlocked state files older than 30 days (including `.state.json`, `.tmp`,
@@ -269,7 +276,8 @@ server. `subscriptions` waits up to 30 seconds for startup discovery to finish.
 - The unread queue holds up to 1,000 events, dropping oldest events on overflow
   and reporting the dropped count in `pending_events`.
 - The server logs to both stderr and a rotating log file, using a re-entrant-safe
-  `os.write` inside signal handlers before re-raising the signal.
+  `os.write` inside signal handlers to record a timestamped, PID-tagged entry
+  to both stderr and the log file before re-raising the signal.
 
 ## Security
 

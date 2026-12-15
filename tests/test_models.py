@@ -422,11 +422,13 @@ class DomainRecordTests(unittest.TestCase):
             diff_hunk=long_hunk,
             in_reply_to_id=17,
             url="https://github.com/owner/repo/pull/12#discussion_r42",
-            created_at=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
         )
 
         event = ghark.models.ActivityEvent(
-            pr, _snapshot(), comment.bounded()
+            pr,
+            _snapshot(),
+            comment.bounded(),
+            timestamp=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
         ).for_reviewers(frozenset({"reviewer"}))
         payload = event.as_dict()
         (message,) = ghark.channel.ChannelMessage.from_events((event,))
@@ -444,6 +446,8 @@ class DomainRecordTests(unittest.TestCase):
             "https://github.com/owner/repo/pull/12#discussion_r42",
         )
         self.assertTrue(payload["actionable"])
+        self.assertEqual(payload["wake_triggers"], ["review"])
+        self.assertEqual(payload["timestamp"], "2026-01-01T00:00:00Z")
         self.assertNotIn("created_at", payload)
         self.assertNotIn("review_state", payload)
         self.assertNotIn("failed_checks", payload)
@@ -455,19 +459,28 @@ class DomainRecordTests(unittest.TestCase):
         self.assertNotIn(long_body, message.content)
 
     def test_thread_comment_rejects_bad_id_or_naive_created_at(self) -> None:
-        now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
         for bad_id in (0, -1, True, False):
             with self.subTest(comment_id=bad_id), self.assertRaises(ValueError):
                 ghark.models.ThreadCommentDetail(
-                    comment_id=bad_id, body="note", actor="alice", created_at=now
+                    comment_id=bad_id, body="note", actor="alice"
                 )
+        comment = ghark.models.ThreadCommentDetail(
+            comment_id=1, body="note", actor="alice"
+        )
         with self.assertRaises(ValueError):
-            ghark.models.ThreadCommentDetail(
-                comment_id=1,
-                body="note",
-                actor="alice",
+            ghark.models.ObservedReviewComment(
+                comment=comment,
                 created_at=datetime.datetime(2026, 1, 1),
             )
+        with self.assertRaises(ValueError):
+            ghark.models.ObservedReviewComment(
+                comment=comment,
+                created_at=datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
+                updated_at=datetime.datetime(2026, 1, 2),
+            )
+        edited = comment.as_edited()
+        self.assertIsInstance(edited, ghark.models.CommentEditedDetail)
+        self.assertEqual(edited.kind, ghark.models.ActivityKind.COMMENT_EDITED)
 
     def test_review_and_comment_as_dict_fields(self) -> None:
         pr = ghark.models.PullRequestRef("owner", "repo", 12)
@@ -493,6 +506,7 @@ class DomainRecordTests(unittest.TestCase):
                 "summary": "CHANGES_REQUESTED: Fix the edge case. See tests.",
                 "actor": "reviewer",
                 "actionable": True,
+                "wake_triggers": [ghark.models.WakeTrigger.REVIEW],
                 "body": "Fix the edge case.\n\nSee tests.",
                 "comment_url": "https://github.com/owner/repo/pull/12#pullrequestreview-1",
                 "review_state": ghark.models.ReviewState.CHANGES_REQUESTED,
@@ -547,6 +561,7 @@ class DomainRecordTests(unittest.TestCase):
                 "summary": "Line 1 Line 2",
                 "actor": "reviewer",
                 "actionable": True,
+                "wake_triggers": [ghark.models.WakeTrigger.REVIEW],
                 "body": "Line 1\n\nLine 2",
                 "comment_url": "https://github.com/owner/repo/pull/12#issuecomment-5",
             },
@@ -586,6 +601,7 @@ class DomainRecordTests(unittest.TestCase):
                 "summary": "Checks: PENDING → FAILURE",
                 "actor": "",
                 "actionable": False,
+                "wake_triggers": [],
                 "failed_checks": [
                     {
                         "name": "unit-tests",
@@ -604,7 +620,16 @@ class DomainRecordTests(unittest.TestCase):
                 ghark.models.CheckState.FAILURE, ghark.models.CheckState.SUCCESS
             ),
         )
-        base_keys = {"pr", "url", "title", "kind", "summary", "actor", "actionable"}
+        base_keys = {
+            "pr",
+            "url",
+            "title",
+            "kind",
+            "summary",
+            "actor",
+            "actionable",
+            "wake_triggers",
+        }
         self.assertEqual(set(passing_event.as_dict()), base_keys)
 
         # Non-CHECKS changes and non-body timeline events omit optional fields.
@@ -650,6 +675,9 @@ class DomainRecordTests(unittest.TestCase):
             f"> {sig}",
             f"> {sig}\n\nFixed.",
             f"Fixed.\n\n{sig}\n\nOne more unsigned line.",
+            "Why does has_agent_signature match Generated with [Claude Code]?",
+            'Please tighten the "Generated with [Claude Code]" substring check.',
+            "Check <!-- ghark:agent --> handling in primitives.py.",
         ):
             with self.subTest(unsigned=unsigned):
                 self.assertFalse(ghark.models.has_agent_signature(unsigned))
@@ -814,8 +842,6 @@ class AgentMarkerAndEnterpriseHostTests(unittest.IsolatedAsyncioTestCase):
         reviewers = frozenset({"reviewer"})
         all_triggers = frozenset(ghark.models.WakeTrigger)
         marker = ghark.models.AGENT_MARKER
-        created = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
-        updated = created + datetime.timedelta(minutes=5)
 
         signed_events = (
             ghark.models.ActivityEvent.from_timeline(
@@ -848,19 +874,15 @@ class AgentMarkerAndEnterpriseHostTests(unittest.IsolatedAsyncioTestCase):
                     comment_id=10,
                     actor="reviewer",
                     body=f"Fixed inline.\n\n{marker}",
-                    created_at=created,
                 ).bounded(),
             ),
             ghark.models.ActivityEvent(
                 pr,
                 snap,
-                ghark.models.ThreadCommentDetail(
+                ghark.models.CommentEditedDetail(
                     comment_id=11,
                     actor="reviewer",
                     body=f"Edited inline.\n\n{marker}",
-                    created_at=created,
-                    updated_at=updated,
-                    edited=True,
                 ).bounded(),
             ),
         )
